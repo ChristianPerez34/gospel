@@ -135,9 +135,6 @@ static HIDDEN_ALLOWLIST: LazyLock<GlobSet> = LazyLock::new(|| {
         ".opencode/**",
         ".gospel",
         ".gospel/**",
-        // ponytail: .worktrees is a source checkout container, not control data.
-        // Nested hidden parts (.git/secrets) are still blocked via component checks below.
-        ".worktrees",
         ".gitignore",
         ".gitattributes",
         ".gitmodules",
@@ -161,6 +158,10 @@ const HIDDEN_ALLOWLISTED_FILENAMES: &[&str] = &[
     ".nvmrc",
     ".tool-versions",
 ];
+
+// `.worktrees` is a source checkout container directory, not control data;
+// nested hidden paths inside a worktree (such as `.git` or `.env`) stay blocked.
+const WORKTREES_CONTAINER_DIR: &str = ".worktrees";
 
 #[derive(Debug, Error)]
 pub enum WorkspaceToolError {
@@ -2000,6 +2001,10 @@ pub(crate) fn source_edit_blocked_path_reason(path: &Path) -> Option<String> {
         return Some("Secret-like files are blocked from source edits.".to_string());
     }
 
+    if has_git_metadata_component(path) {
+        return Some("Git metadata is blocked from source edits.".to_string());
+    }
+
     if has_hidden_directory_component(path) {
         return Some("Hidden control directories are blocked from source edits.".to_string());
     }
@@ -2079,18 +2084,28 @@ fn diff_text_lines(text: &str) -> Vec<&str> {
     }
 }
 
+fn is_hidden_control_part(part: &std::ffi::OsStr, is_dir: bool) -> bool {
+    let text = part.to_string_lossy();
+    text.starts_with('.') && !(is_dir && text == WORKTREES_CONTAINER_DIR)
+}
+
+fn has_git_metadata_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(part) if part == ".git"))
+}
+
 fn has_hidden_directory_component(path: &Path) -> bool {
-    let components: Vec<_> = path.components().collect();
-    components
-        .iter()
-        .take(components.len().saturating_sub(1))
-        .any(|component| match component {
-            // ponytail: .worktrees is a checkout container, not control data.
-            Component::Normal(part) => {
-                part.to_string_lossy().starts_with('.') && part.to_string_lossy() != ".worktrees"
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_some() {
+            if let Component::Normal(part) = component {
+                if is_hidden_control_part(part, true) {
+                    return true;
+                }
             }
-            _ => false,
-        })
+        }
+    }
+    false
 }
 
 fn is_lockfile(path: &Path) -> bool {
@@ -2224,7 +2239,7 @@ fn blocked_path_reason(path: &Path, kind: PathKind, broad_tool: bool) -> Option<
         return Some("Secret-like files are blocked from chat tools.".to_string());
     }
 
-    if has_hidden_component(path) && !is_hidden_allowlisted_path(path) {
+    if has_hidden_component(path, kind) && !is_hidden_allowlisted_path(path) {
         return Some("Hidden path is blocked by the workspace safety policy.".to_string());
     }
 
@@ -2244,14 +2259,42 @@ fn blocked_path_reason(path: &Path, kind: PathKind, broad_tool: bool) -> Option<
     None
 }
 
-fn has_hidden_component(path: &Path) -> bool {
-    path.components().any(|component| match component {
-        // ponytail: .worktrees is a checkout container, not control data.
-        Component::Normal(part) => {
-            part.to_string_lossy().starts_with('.') && part.to_string_lossy() != ".worktrees"
+fn has_hidden_component(path: &Path, kind: PathKind) -> bool {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        if let Component::Normal(part) = component {
+            let is_dir = components.peek().is_some() || kind == PathKind::Directory;
+            if is_hidden_control_part(part, is_dir) {
+                return true;
+            }
         }
-        _ => false,
-    })
+    }
+    false
+}
+
+fn worktree_checkout_subpath(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components().peekable();
+    match components.next()? {
+        Component::Normal(part) if part == WORKTREES_CONTAINER_DIR => {}
+        _ => return None,
+    }
+
+    let mut saw_worktree_dir = false;
+    while let Some(part) = components.peek().copied() {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        if name.to_string_lossy().starts_with('.') {
+            if !saw_worktree_dir {
+                return None;
+            }
+            return Some(components.collect());
+        }
+        saw_worktree_dir = true;
+        components.next();
+    }
+
+    None
 }
 
 fn is_hidden_allowlisted_path(path: &Path) -> bool {
@@ -2259,25 +2302,26 @@ fn is_hidden_allowlisted_path(path: &Path) -> bool {
         return true;
     }
 
-    let file_name = path.file_name().map(|name| name.to_string_lossy());
+    if let Some(in_worktree) = worktree_checkout_subpath(path) {
+        if HIDDEN_ALLOWLIST.is_match(path_to_slash(&in_worktree)) {
+            return true;
+        }
+    }
+
+    let mut components = path.components().peekable();
     let mut allowed_hidden_file = false;
 
-    for component in path.components() {
+    while let Some(component) = components.next() {
         let Component::Normal(part) = component else {
             continue;
         };
-        let part = part.to_string_lossy();
-        // ponytail: .worktrees is a checkout container, not control data.
-        if part == ".worktrees" {
-            continue;
-        }
-        if !part.starts_with('.') {
+        let is_dir = components.peek().is_some();
+        if !is_hidden_control_part(part, is_dir) {
             continue;
         }
 
-        if file_name.as_deref() == Some(part.as_ref())
-            && HIDDEN_ALLOWLISTED_FILENAMES.contains(&part.as_ref())
-        {
+        let part_str = part.to_string_lossy();
+        if !is_dir && HIDDEN_ALLOWLISTED_FILENAMES.contains(&part_str.as_ref()) {
             allowed_hidden_file = true;
             continue;
         }
@@ -2636,7 +2680,7 @@ fn walk_search_directory(
         }
 
         if entry.is_directory() {
-            if !entry.is_symlink {
+            if !entry.is_symlink && entry.name != WORKTREES_CONTAINER_DIR {
                 walk_search_directory(access, &entry.absolute_path, state)?;
             }
             continue;
@@ -2713,7 +2757,7 @@ fn walk_find_directory(
         }
 
         if entry.is_directory() {
-            if !entry.is_symlink {
+            if !entry.is_symlink && entry.name != WORKTREES_CONTAINER_DIR {
                 walk_find_directory(access, &entry.absolute_path, state)?;
             }
             continue;
@@ -2787,7 +2831,7 @@ fn walk_list_directory(
             return Ok(());
         }
 
-        if entry.is_directory() && !entry.is_symlink {
+        if entry.is_directory() && !entry.is_symlink && entry.name != WORKTREES_CONTAINER_DIR {
             walk_list_directory(access, &entry.absolute_path, depth - 1, state)?;
         }
     }
@@ -2843,7 +2887,7 @@ fn walk_external_list_directory(
             return Ok(());
         }
 
-        if entry.is_directory() && !entry.is_symlink {
+        if entry.is_directory() && !entry.is_symlink && entry.name != WORKTREES_CONTAINER_DIR {
             walk_external_list_directory(root, &entry.absolute_path, depth - 1, state)?;
         }
     }
@@ -3263,25 +3307,269 @@ mod tests {
 
     #[test]
     fn worktrees_container_is_readable_but_nested_hidden_stays_blocked() {
+        assert!(
+            blocked_path_reason(Path::new(".worktrees"), PathKind::Directory, true).is_none(),
+            ".worktrees directory should be allowed"
+        );
+        assert!(
+            blocked_path_reason(Path::new(".worktrees"), PathKind::File, false).is_some(),
+            "regular file named .worktrees should remain blocked"
+        );
+
         for path in [
-            ".worktrees",
             ".worktrees/issue-740/packages/api/src/turnstile.ts",
+            ".worktrees/issue-740/.gitignore",
+            ".worktrees/issue-740/.github/workflows/ci.yml",
+            ".worktrees/fix/issue-740/.cargo/config.toml",
         ] {
             assert!(
                 blocked_path_reason(Path::new(path), PathKind::File, false).is_none(),
                 "{path} should be allowed"
             );
         }
-        assert!(blocked_path_reason(
-            Path::new(".worktrees/issue-740/.git/config"),
-            PathKind::File,
-            false,
-        )
-        .is_some());
-        assert!(source_edit_blocked_path_reason(Path::new(
+
+        for path in [
+            ".worktrees/issue-740/.git",
+            ".worktrees/issue-740/.git/config",
+            ".worktrees/issue-740/.env",
+            ".worktrees/issue-740/.hidden/.github/workflows/ci.yml",
+            ".worktrees/.github/workflows/ci.yml",
+        ] {
+            assert!(
+                blocked_path_reason(Path::new(path), PathKind::File, false).is_some(),
+                "{path} should be blocked"
+            );
+        }
+
+        for path in [
+            ".worktrees/issue-740/packages/api/src/turnstile.ts",
+            ".worktrees/issue-740/.gitignore",
+        ] {
+            assert!(
+                source_edit_blocked_path_reason(Path::new(path)).is_none(),
+                "{path} should be editable"
+            );
+        }
+
+        for path in [
+            ".git",
+            ".worktrees/issue-740/.git",
+            ".worktrees/issue-740/.git/config",
+            ".worktrees/issue-740/.env",
+            ".worktrees/issue-740/.github/workflows/ci.yml",
+            ".worktrees/issue-740/.gospel/PLAN.md",
+        ] {
+            assert!(
+                source_edit_blocked_path_reason(Path::new(path)).is_some(),
+                "{path} should be blocked from source_edit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn worktrees_tools_allow_scoped_access_without_polluting_root_walks() {
+        let dir = tempdir().unwrap();
+        write_file(
+            &dir.path().join("src/turnstile.ts"),
+            b"export const turnstile = 1;\n",
+        );
+        write_file(
+            &dir.path()
+                .join(".worktrees/issue-740/packages/api/src/turnstile.ts"),
+            b"export const turnstile = 2;\n",
+        );
+        write_file(
+            &dir.path().join(".worktrees/issue-740/.git"),
+            b"gitdir: /repo/.git/worktrees/issue-740\n",
+        );
+        write_file(
+            &dir.path()
+                .join(".worktrees/issue-740/.github/workflows/ci.yml"),
+            b"name: ci\n",
+        );
+        write_file(
+            &dir.path().join(".worktrees/issue-740/.env"),
+            b"TURNSTILE_SECRET=abc\n",
+        );
+
+        let read_tool = create_read_file_tool(dir.path().to_path_buf());
+        let ok_read = read_tool
+            .call(
+                &mut ToolContext::default(),
+                ReadFileArgs {
+                    path: ".worktrees/issue-740/packages/api/src/turnstile.ts".to_string(),
+                    start_line: None,
+                    end_line: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(ok_read.success);
+
+        let ci_read = read_tool
+            .call(
+                &mut ToolContext::default(),
+                ReadFileArgs {
+                    path: ".worktrees/issue-740/.github/workflows/ci.yml".to_string(),
+                    start_line: None,
+                    end_line: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(ci_read.success);
+
+        for blocked in [".worktrees/issue-740/.git", ".worktrees/issue-740/.env"] {
+            let res = read_tool
+                .call(
+                    &mut ToolContext::default(),
+                    ReadFileArgs {
+                        path: blocked.to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!res.success, "{blocked} read should fail");
+            assert_eq!(res.reason.as_deref(), Some("blocked"));
+        }
+
+        let edit_tool = create_source_edit_tool(dir.path().to_path_buf());
+        let git_edit = edit_tool
+            .call(
+                &mut ToolContext::default(),
+                SourceEditArgs {
+                    path: ".worktrees/issue-740/.git".to_string(),
+                    old_text: "gitdir:".to_string(),
+                    new_text: "hijacked:".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!git_edit.success);
+        assert_eq!(git_edit.reason.as_deref(), Some("blocked"));
+
+        let ok_edit = edit_tool
+            .call(
+                &mut ToolContext::default(),
+                SourceEditArgs {
+                    path: ".worktrees/issue-740/packages/api/src/turnstile.ts".to_string(),
+                    old_text: "turnstile = 2".to_string(),
+                    new_text: "turnstile = 3".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(ok_edit.success);
+
+        let find_tool = create_find_files_tool(dir.path().to_path_buf());
+        let root_find = find_tool
+            .call(
+                &mut ToolContext::default(),
+                FindFilesArgs {
+                    glob: "**/*.ts".to_string(),
+                    path: None,
+                    max_results: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(root_find.success);
+        assert_eq!(root_find.files, vec!["src/turnstile.ts"]);
+
+        let scoped_find = find_tool
+            .call(
+                &mut ToolContext::default(),
+                FindFilesArgs {
+                    glob: "**/*.ts".to_string(),
+                    path: Some(".worktrees/issue-740".to_string()),
+                    max_results: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(scoped_find.success);
+        assert_eq!(
+            scoped_find.files,
+            vec![".worktrees/issue-740/packages/api/src/turnstile.ts"]
+        );
+
+        let search_tool = create_search_code_tool(dir.path().to_path_buf());
+        let root_search = search_tool
+            .call(
+                &mut ToolContext::default(),
+                SearchCodeArgs {
+                    pattern: "turnstile".to_string(),
+                    path: None,
+                    include_glob: None,
+                    max_results: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(root_search.success);
+        assert_eq!(root_search.matches.len(), 1);
+        assert_eq!(root_search.matches[0].path, "src/turnstile.ts");
+
+        let scoped_search = search_tool
+            .call(
+                &mut ToolContext::default(),
+                SearchCodeArgs {
+                    pattern: "turnstile|TURNSTILE|gitdir".to_string(),
+                    path: Some(".worktrees/issue-740".to_string()),
+                    include_glob: None,
+                    max_results: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(scoped_search.success);
+        assert_eq!(scoped_search.matches.len(), 1);
+        assert_eq!(
+            scoped_search.matches[0].path,
             ".worktrees/issue-740/packages/api/src/turnstile.ts"
-        ))
-        .is_none());
+        );
+
+        let list_tool = create_list_directory_tool(dir.path().to_path_buf());
+        let root_list = list_tool
+            .call(
+                &mut ToolContext::default(),
+                ListDirectoryArgs {
+                    path: None,
+                    depth: Some(3),
+                    max_entries: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(root_list.success);
+        assert!(root_list.entries.iter().any(|e| e.path == ".worktrees"));
+        assert!(root_list
+            .entries
+            .iter()
+            .all(|e| !e.path.starts_with(".worktrees/")));
+
+        let worktrees_list = list_tool
+            .call(
+                &mut ToolContext::default(),
+                ListDirectoryArgs {
+                    path: Some(".worktrees".to_string()),
+                    depth: Some(1),
+                    max_entries: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(worktrees_list.success);
+        assert_eq!(
+            worktrees_list
+                .entries
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![".worktrees/issue-740"]
+        );
     }
 
     #[test]
