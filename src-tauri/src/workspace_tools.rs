@@ -135,6 +135,9 @@ static HIDDEN_ALLOWLIST: LazyLock<GlobSet> = LazyLock::new(|| {
         ".opencode/**",
         ".gospel",
         ".gospel/**",
+        // ponytail: .worktrees is a source checkout container, not control data.
+        // Nested hidden parts (.git/secrets) are still blocked via component checks below.
+        ".worktrees",
         ".gitignore",
         ".gitattributes",
         ".gitmodules",
@@ -2082,7 +2085,10 @@ fn has_hidden_directory_component(path: &Path) -> bool {
         .iter()
         .take(components.len().saturating_sub(1))
         .any(|component| match component {
-            Component::Normal(part) => part.to_string_lossy().starts_with('.'),
+            // ponytail: .worktrees is a checkout container, not control data.
+            Component::Normal(part) => {
+                part.to_string_lossy().starts_with('.') && part.to_string_lossy() != ".worktrees"
+            }
             _ => false,
         })
 }
@@ -2240,7 +2246,10 @@ fn blocked_path_reason(path: &Path, kind: PathKind, broad_tool: bool) -> Option<
 
 fn has_hidden_component(path: &Path) -> bool {
     path.components().any(|component| match component {
-        Component::Normal(part) => part.to_string_lossy().starts_with('.'),
+        // ponytail: .worktrees is a checkout container, not control data.
+        Component::Normal(part) => {
+            part.to_string_lossy().starts_with('.') && part.to_string_lossy() != ".worktrees"
+        }
         _ => false,
     })
 }
@@ -2258,6 +2267,10 @@ fn is_hidden_allowlisted_path(path: &Path) -> bool {
             continue;
         };
         let part = part.to_string_lossy();
+        // ponytail: .worktrees is a checkout container, not control data.
+        if part == ".worktrees" {
+            continue;
+        }
         if !part.starts_with('.') {
             continue;
         }
@@ -3246,6 +3259,29 @@ mod tests {
             blocked_path_reason(Path::new("src/.hidden/.gitignore"), PathKind::File, false,)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn worktrees_container_is_readable_but_nested_hidden_stays_blocked() {
+        for path in [
+            ".worktrees",
+            ".worktrees/issue-740/packages/api/src/turnstile.ts",
+        ] {
+            assert!(
+                blocked_path_reason(Path::new(path), PathKind::File, false).is_none(),
+                "{path} should be allowed"
+            );
+        }
+        assert!(blocked_path_reason(
+            Path::new(".worktrees/issue-740/.git/config"),
+            PathKind::File,
+            false,
+        )
+        .is_some());
+        assert!(source_edit_blocked_path_reason(Path::new(
+            ".worktrees/issue-740/packages/api/src/turnstile.ts"
+        ))
+        .is_none());
     }
 
     #[test]
