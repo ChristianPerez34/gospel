@@ -2001,7 +2001,7 @@ pub(crate) fn source_edit_blocked_path_reason(path: &Path) -> Option<String> {
         return Some("Secret-like files are blocked from source edits.".to_string());
     }
 
-    if has_git_metadata_component(path) {
+    if path.file_name().is_some_and(|name| name == ".git") {
         return Some("Git metadata is blocked from source edits.".to_string());
     }
 
@@ -2089,23 +2089,11 @@ fn is_hidden_control_part(part: &std::ffi::OsStr, is_dir: bool) -> bool {
     text.starts_with('.') && !(is_dir && text == WORKTREES_CONTAINER_DIR)
 }
 
-fn has_git_metadata_component(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::Normal(part) if part == ".git"))
-}
-
 fn has_hidden_directory_component(path: &Path) -> bool {
-    let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
-        if components.peek().is_some() {
-            if let Component::Normal(part) = component {
-                if is_hidden_control_part(part, true) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    path.parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .any(|c| matches!(c, Component::Normal(part) if is_hidden_control_part(part, true)))
 }
 
 fn is_lockfile(path: &Path) -> bool {
@@ -2260,41 +2248,10 @@ fn blocked_path_reason(path: &Path, kind: PathKind, broad_tool: bool) -> Option<
 }
 
 fn has_hidden_component(path: &Path, kind: PathKind) -> bool {
-    let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
-        if let Component::Normal(part) = component {
-            let is_dir = components.peek().is_some() || kind == PathKind::Directory;
-            if is_hidden_control_part(part, is_dir) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn worktree_checkout_subpath(path: &Path) -> Option<PathBuf> {
-    let mut components = path.components().peekable();
-    match components.next()? {
-        Component::Normal(part) if part == WORKTREES_CONTAINER_DIR => {}
-        _ => return None,
-    }
-
-    let mut saw_worktree_dir = false;
-    while let Some(part) = components.peek().copied() {
-        let Component::Normal(name) = part else {
-            return None;
-        };
-        if name.to_string_lossy().starts_with('.') {
-            if !saw_worktree_dir {
-                return None;
-            }
-            return Some(components.collect());
-        }
-        saw_worktree_dir = true;
-        components.next();
-    }
-
-    None
+    has_hidden_directory_component(path)
+        || path
+            .file_name()
+            .is_some_and(|part| is_hidden_control_part(part, kind == PathKind::Directory))
 }
 
 fn is_hidden_allowlisted_path(path: &Path) -> bool {
@@ -2302,34 +2259,22 @@ fn is_hidden_allowlisted_path(path: &Path) -> bool {
         return true;
     }
 
-    if let Some(in_worktree) = worktree_checkout_subpath(path) {
-        if HIDDEN_ALLOWLIST.is_match(path_to_slash(&in_worktree)) {
+    if let Ok(rest) = path.strip_prefix(WORKTREES_CONTAINER_DIR) {
+        let tail: PathBuf = rest
+            .components()
+            .skip_while(
+                |c| matches!(c, Component::Normal(p) if !p.to_string_lossy().starts_with('.')),
+            )
+            .collect();
+        if tail != rest && HIDDEN_ALLOWLIST.is_match(path_to_slash(&tail)) {
             return true;
         }
     }
 
-    let mut components = path.components().peekable();
-    let mut allowed_hidden_file = false;
-
-    while let Some(component) = components.next() {
-        let Component::Normal(part) = component else {
-            continue;
-        };
-        let is_dir = components.peek().is_some();
-        if !is_hidden_control_part(part, is_dir) {
-            continue;
-        }
-
-        let part_str = part.to_string_lossy();
-        if !is_dir && HIDDEN_ALLOWLISTED_FILENAMES.contains(&part_str.as_ref()) {
-            allowed_hidden_file = true;
-            continue;
-        }
-
-        return false;
-    }
-
-    allowed_hidden_file
+    !has_hidden_directory_component(path)
+        && path
+            .file_name()
+            .is_some_and(|n| HIDDEN_ALLOWLISTED_FILENAMES.contains(&n.to_string_lossy().as_ref()))
 }
 
 fn has_ignored_directory_component(path: &Path) -> bool {
@@ -3393,31 +3338,23 @@ mod tests {
         );
 
         let read_tool = create_read_file_tool(dir.path().to_path_buf());
-        let ok_read = read_tool
-            .call(
-                &mut ToolContext::default(),
-                ReadFileArgs {
-                    path: ".worktrees/issue-740/packages/api/src/turnstile.ts".to_string(),
-                    start_line: None,
-                    end_line: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(ok_read.success);
-
-        let ci_read = read_tool
-            .call(
-                &mut ToolContext::default(),
-                ReadFileArgs {
-                    path: ".worktrees/issue-740/.github/workflows/ci.yml".to_string(),
-                    start_line: None,
-                    end_line: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(ci_read.success);
+        for allowed in [
+            ".worktrees/issue-740/packages/api/src/turnstile.ts",
+            ".worktrees/issue-740/.github/workflows/ci.yml",
+        ] {
+            let res = read_tool
+                .call(
+                    &mut ToolContext::default(),
+                    ReadFileArgs {
+                        path: allowed.to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(res.success, "{allowed} read should succeed");
+        }
 
         for blocked in [".worktrees/issue-740/.git", ".worktrees/issue-740/.env"] {
             let res = read_tool
