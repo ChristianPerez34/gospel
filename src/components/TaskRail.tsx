@@ -184,14 +184,19 @@ export function TaskRail({
     );
   };
 
-  const renderStatusSection = (kind: "needs-you" | "running", label: string, items: Session[]) => {
+  const renderSection = (label: string, items: Session[], kind?: "needs-you" | "running") => {
     if (items.length === 0) return null;
     return (
       <section className="task-rail-group">
-        <header className={`task-rail-group-head is-${kind}`}>
-          <span className="task-rail-group-dot" aria-hidden="true" />
+        <header className={kind ? `task-rail-group-head is-${kind}` : "task-rail-group-head"}>
+          {kind && <span className="task-rail-group-dot" aria-hidden="true" />}
           <span className="task-rail-group-name">{label}</span>
-          <span className="task-rail-group-count">{items.length}</span>
+          <span
+            className="task-rail-group-count"
+            title={`${items.length} ${items.length === 1 ? "task" : "tasks"}`}
+          >
+            {items.length}
+          </span>
         </header>
         <ul className="task-rail-rows" aria-label={label}>
           {items.map((session) => renderRow(session))}
@@ -267,21 +272,9 @@ export function TaskRail({
             {search ? "No tasks match." : "Your tasks will appear here."}
           </div>
         )}
-        {renderStatusSection("needs-you", "Needs you", layout.needsYou)}
-        {renderStatusSection("running", "Running", layout.running)}
-        {layout.recent.length > 0 && (
-          <section className="task-rail-group">
-            <header className="task-rail-group-head">
-              <span className="task-rail-group-name">Recent</span>
-              <span className="task-rail-group-count" title={`${layout.recent.length} tasks`}>
-                {layout.recent.length}
-              </span>
-            </header>
-            <ul className="task-rail-rows" aria-label="Recent">
-              {layout.recent.map((session) => renderRow(session))}
-            </ul>
-          </section>
-        )}
+        {renderSection("Needs you", layout.needsYou, "needs-you")}
+        {renderSection("Running", layout.running, "running")}
+        {renderSection("Recent", layout.recent)}
       </div>
 
       <div className="task-rail-footer">

@@ -118,6 +118,30 @@ describe("TaskRail", () => {
     }
   });
 
+  it("renders unscoped and seen failed sessions in Recent with their labels", () => {
+    const unscoped = makeSession({
+      id: "s-unscoped",
+      title: "Quick scratch",
+      timestamp: new Date("2026-01-01T10:04:00"),
+    });
+    render(
+      rail({
+        sessions: [unscoped, sessions[0]],
+        activityBySession: { "s-1": { state: "failed", needsYou: false } },
+      })
+    );
+
+    expect(railListNames()).toEqual(["Recent"]);
+    const rows = within(railList("Recent")).getAllByRole("button");
+    expect(rows.map((row) => row.getAttribute("title"))).toEqual([
+      "Quick scratch — Unscoped",
+      "Fix auth loop — Alpha — Failed",
+    ]);
+    expect(within(rows[0]).getByText("Unscoped")).toBeDefined();
+    expect(within(rows[1]).getByText("Failed")).toBeDefined();
+    expect(within(rows[1]).getByText("Alpha")).toBeDefined();
+  });
+
   it("lifts sessions that need you and running sessions above Recent", () => {
     render(
       rail({
