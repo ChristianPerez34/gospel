@@ -27,9 +27,24 @@ function makeSession(overrides: Partial<Session> & { id: string }): Session {
 }
 
 const sessions: Session[] = [
-  makeSession({ id: "s-1", title: "Fix auth loop", workspaceId: "ws-1" }),
-  makeSession({ id: "s-2", title: "Add billing page", workspaceId: "ws-2" }),
-  makeSession({ id: "s-3", title: "Refactor inbox", workspaceId: "ws-1" }),
+  makeSession({
+    id: "s-1",
+    title: "Fix auth loop",
+    workspaceId: "ws-1",
+    timestamp: new Date("2026-01-01T10:03:00"),
+  }),
+  makeSession({
+    id: "s-2",
+    title: "Add billing page",
+    workspaceId: "ws-2",
+    timestamp: new Date("2026-01-01T10:02:00"),
+  }),
+  makeSession({
+    id: "s-3",
+    title: "Refactor inbox",
+    workspaceId: "ws-1",
+    timestamp: new Date("2026-01-01T10:00:00"),
+  }),
 ];
 
 function rail(overrides: Partial<ComponentProps<typeof TaskRail>> = {}) {
@@ -68,19 +83,66 @@ describe("TaskRail", () => {
     vi.useRealTimers();
   });
 
-  it("groups idle tasks under their project with their model and age", () => {
+  it("lists idle tasks under Recent by most recent timestamp with their model, age, and project", () => {
     render(rail());
 
-    expect(railListNames()).toEqual(["Alpha", "Beta"]);
-    expect(within(railList("Alpha")).getByText("Fix auth loop")).toBeDefined();
-    expect(within(railList("Alpha")).getByText("Refactor inbox")).toBeDefined();
-    const beta = railList("Beta");
-    expect(within(beta).getByText("Add billing page")).toBeDefined();
-    expect(within(beta).getByText("gpt-4o")).toBeDefined();
-    expect(within(beta).getByText("5m")).toBeDefined();
+    expect(railListNames()).toEqual(["Recent"]);
+    const rows = within(railList("Recent")).getAllByRole("button");
+    expect(rows.map((row) => row.getAttribute("title"))).toEqual([
+      "Fix auth loop — Alpha",
+      "Add billing page — Beta",
+      "Refactor inbox — Alpha",
+    ]);
+    expect(within(rows[0]).getByText("gpt-4o")).toBeDefined();
+    expect(within(rows[0]).getByText("2m")).toBeDefined();
+    expect(within(rows[0]).getByText("Alpha")).toBeDefined();
+    expect(within(rows[1]).getByText("3m")).toBeDefined();
+    expect(within(rows[1]).getByText("Beta")).toBeDefined();
+    expect(within(rows[2]).getByText("5m")).toBeDefined();
+    expect(within(rows[2]).getByText("Alpha")).toBeDefined();
   });
 
-  it("lifts sessions that need you and running sessions above the projects", () => {
+  it("shows the project name on rows even when every session is in one workspace", () => {
+    render(
+      rail({
+        sessions: [sessions[0], sessions[2]],
+        workspaces: [workspaces[0]],
+        workspaceNames: { "ws-1": "Alpha" },
+      })
+    );
+
+    const rows = within(railList("Recent")).getAllByRole("button");
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(within(row).getByText("Alpha")).toBeDefined();
+    }
+  });
+
+  it("renders unscoped and seen failed sessions in Recent with their labels", () => {
+    const unscoped = makeSession({
+      id: "s-unscoped",
+      title: "Quick scratch",
+      timestamp: new Date("2026-01-01T10:04:00"),
+    });
+    render(
+      rail({
+        sessions: [unscoped, sessions[0]],
+        activityBySession: { "s-1": { state: "failed", needsYou: false } },
+      })
+    );
+
+    expect(railListNames()).toEqual(["Recent"]);
+    const rows = within(railList("Recent")).getAllByRole("button");
+    expect(rows.map((row) => row.getAttribute("title"))).toEqual([
+      "Quick scratch — Unscoped",
+      "Fix auth loop — Alpha — Failed",
+    ]);
+    expect(within(rows[0]).getByText("Unscoped")).toBeDefined();
+    expect(within(rows[1]).getByText("Failed")).toBeDefined();
+    expect(within(rows[1]).getByText("Alpha")).toBeDefined();
+  });
+
+  it("lifts sessions that need you and running sessions above Recent", () => {
     render(
       rail({
         activityBySession: {
@@ -90,16 +152,18 @@ describe("TaskRail", () => {
       })
     );
 
-    expect(railListNames()).toEqual(["Needs you", "Running", "Alpha"]);
+    expect(railListNames()).toEqual(["Needs you", "Running", "Recent"]);
     const needsYou = railList("Needs you");
     expect(within(needsYou).getByText("Refactor inbox")).toBeDefined();
     expect(within(needsYou).getByText("New reply")).toBeDefined();
-    // Status sections mix projects, so their rows name the project.
     expect(within(needsYou).getByText("Alpha")).toBeDefined();
     const running = railList("Running");
     expect(within(running).getByText("Add billing page")).toBeDefined();
     expect(within(running).getByText("Running · 1m 12s")).toBeDefined();
     expect(within(running).getByText("Beta")).toBeDefined();
+    const recent = railList("Recent");
+    expect(within(recent).getByText("Fix auth loop")).toBeDefined();
+    expect(within(recent).getByText("Alpha")).toBeDefined();
     expect(screen.getByTitle("Refactor inbox — Alpha — New reply")).toBeDefined();
     expect(screen.getByTitle("Add billing page — Beta — Running")).toBeDefined();
   });
@@ -142,12 +206,12 @@ describe("TaskRail", () => {
 
     rerender(rail({ activityBySession: { "s-3": { state: "new-reply", needsYou: true } } }));
 
-    expect(railListNames()).toEqual(["Alpha", "Beta"]);
-    expect(within(railList("Alpha")).getByText("New reply")).toBeDefined();
+    expect(railListNames()).toEqual(["Recent"]);
+    expect(within(railList("Recent")).getByText("New reply")).toBeDefined();
 
     fireEvent.pointerLeave(row);
 
-    expect(railListNames()).toEqual(["Needs you", "Alpha", "Beta"]);
+    expect(railListNames()).toEqual(["Needs you", "Recent"]);
     expect(within(railList("Needs you")).getByText("Refactor inbox")).toBeDefined();
   });
 
@@ -177,8 +241,8 @@ describe("TaskRail", () => {
     render(rail({ onDisplayedOrderChange }));
     expect(onDisplayedOrderChange).toHaveBeenLastCalledWith([
       sessions[0],
-      sessions[2],
       sessions[1],
+      sessions[2],
     ]);
 
     fireEvent.change(screen.getByLabelText("Search tasks"), {
