@@ -121,12 +121,6 @@ function sessionTime(session: Session): number {
   return Number.isNaN(time) ? -Infinity : time;
 }
 
-function compareByRecency(left: Session, right: Session): number {
-  const leftTime = sessionTime(left);
-  const rightTime = sessionTime(right);
-  return rightTime === leftTime ? 0 : rightTime - leftTime;
-}
-
 /**
  * Sessions waiting on the user come first (approvals ahead of replies), then
  * running sessions, then recent sessions, each ordered most recent first and
@@ -138,7 +132,7 @@ export function buildRailLayout(sessions: Session[], activity: SessionActivityMa
   const running: Session[] = [];
   const recent: Session[] = [];
 
-  for (const session of [...sessions].sort(compareByRecency)) {
+  for (const session of [...sessions].sort((a, b) => sessionTime(b) - sessionTime(a) || 0)) {
     const { state, needsYou } = activityFor(activity, session.id);
     if (needsYou) {
       (state === "needs-approval" ? approvals : otherNeedsYou).push(session);
@@ -176,14 +170,6 @@ export function holdRailLayout(held: RailLayout, next: RailLayout): RailLayout {
     running: refresh(held.running),
     recent: refresh(held.recent),
   };
-}
-
-/** Sessions that need you, then running sessions, then recent sessions. */
-export function rankSessionsByActivity(
-  sessions: Session[],
-  activity: SessionActivityMap
-): Session[] {
-  return railOrder(buildRailLayout(sessions, activity));
 }
 
 /** The session one step away from the current one, wrapping at either end. */

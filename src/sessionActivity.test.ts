@@ -7,7 +7,6 @@ import {
   holdRailLayout,
   nextSessionNeedingYou,
   railOrder,
-  rankSessionsByActivity,
   type SessionActivityInput,
   type SessionActivityMap,
   sessionActivityPreview,
@@ -173,29 +172,16 @@ describe("buildRailLayout", () => {
       "invalid-1",
       "invalid-2",
     ]);
-  });
-
-  it("ranks sessions for the palette by priority then recency", () => {
-    const at = (time: string) => new Date(`2026-01-01T${time}:00Z`);
-    const mixed = [
-      { ...makeSession("idle-old", "ws-1"), timestamp: at("09:00") },
-      { ...makeSession("reply", "ws-1"), timestamp: at("09:10") },
-      { ...makeSession("run", "ws-2"), timestamp: at("09:20") },
-      { ...makeSession("idle-new", "ws-2"), timestamp: at("10:00") },
-      { ...makeSession("approval", "ws-1"), timestamp: at("09:05") },
-    ];
-    const mixedActivity: SessionActivityMap = {
-      reply: { state: "new-reply", needsYou: true },
-      run: { state: "running", needsYou: false },
-      approval: { state: "needs-approval", needsYou: true },
-    };
-
-    expect(ids(rankSessionsByActivity(mixed, mixedActivity))).toEqual([
-      "approval",
-      "reply",
-      "run",
+    expect(ids(railOrder(layout))).toEqual([
+      "approval-new",
+      "approval-old",
+      "run-new",
+      "run-old",
+      "failed-seen",
       "idle-new",
       "idle-old",
+      "invalid-1",
+      "invalid-2",
     ]);
   });
 });

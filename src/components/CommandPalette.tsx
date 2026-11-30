@@ -4,8 +4,9 @@ import { shortcutLabel } from "../hooks/useSessionShortcuts";
 import {
   ACTIVITY_LABELS,
   activityFor,
+  buildRailLayout,
   needsYouLabel,
-  rankSessionsByActivity,
+  railOrder,
   type SessionActivityMap,
   sessionModelLabel,
 } from "../sessionActivity";
@@ -121,7 +122,7 @@ export function CommandPalette({
     };
 
     const rankedSessions = activityBySession
-      ? rankSessionsByActivity(sessions, activityBySession)
+      ? railOrder(buildRailLayout(sessions, activityBySession))
       : sessions;
     const sessionResults = rankedSessions
       .slice(0, query ? rankedSessions.length : 5)
