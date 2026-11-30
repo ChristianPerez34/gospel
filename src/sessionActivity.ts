@@ -110,30 +110,35 @@ export function deriveSessionActivity(
   return activity;
 }
 
-export interface RailProjectGroup {
-  key: string;
-  items: Session[];
-}
-
 export interface RailLayout {
   needsYou: Session[];
   running: Session[];
-  projects: RailProjectGroup[];
+  recent: Session[];
+}
+
+function sessionTime(session: Session): number {
+  const time = session.timestamp.getTime();
+  return Number.isNaN(time) ? -Infinity : time;
+}
+
+function compareByRecency(left: Session, right: Session): number {
+  const leftTime = sessionTime(left);
+  const rightTime = sessionTime(right);
+  return rightTime === leftTime ? 0 : rightTime - leftTime;
 }
 
 /**
  * Sessions waiting on the user come first (approvals ahead of replies), then
- * running sessions, then the rest grouped by project. Each section keeps the
- * input order, which callers pass newest first.
+ * running sessions, then recent sessions, each ordered most recent first and
+ * preserving input order on equal timestamps.
  */
 export function buildRailLayout(sessions: Session[], activity: SessionActivityMap): RailLayout {
   const approvals: Session[] = [];
   const otherNeedsYou: Session[] = [];
   const running: Session[] = [];
-  const projects: RailProjectGroup[] = [];
-  const projectByKey = new Map<string, RailProjectGroup>();
+  const recent: Session[] = [];
 
-  for (const session of sessions) {
+  for (const session of [...sessions].sort(compareByRecency)) {
     const { state, needsYou } = activityFor(activity, session.id);
     if (needsYou) {
       (state === "needs-approval" ? approvals : otherNeedsYou).push(session);
@@ -143,26 +148,15 @@ export function buildRailLayout(sessions: Session[], activity: SessionActivityMa
       running.push(session);
       continue;
     }
-    const key = session.workspaceId ?? "";
-    let group = projectByKey.get(key);
-    if (!group) {
-      group = { key, items: [] };
-      projectByKey.set(key, group);
-      projects.push(group);
-    }
-    group.items.push(session);
+    recent.push(session);
   }
 
-  return { needsYou: [...approvals, ...otherNeedsYou], running, projects };
+  return { needsYou: [...approvals, ...otherNeedsYou], running, recent };
 }
 
 /** Top-to-bottom order of the rail, used for keyboard navigation. */
 export function railOrder(layout: RailLayout): Session[] {
-  return [
-    ...layout.needsYou,
-    ...layout.running,
-    ...layout.projects.flatMap((group) => group.items),
-  ];
+  return [...layout.needsYou, ...layout.running, ...layout.recent];
 }
 
 /**
@@ -180,18 +174,16 @@ export function holdRailLayout(held: RailLayout, next: RailLayout): RailLayout {
   return {
     needsYou: refresh(held.needsYou),
     running: refresh(held.running),
-    projects: held.projects.map((group) => ({ key: group.key, items: refresh(group.items) })),
+    recent: refresh(held.recent),
   };
 }
 
-/** Sessions that need you, then running sessions, then the rest in input order. */
+/** Sessions that need you, then running sessions, then recent sessions. */
 export function rankSessionsByActivity(
   sessions: Session[],
   activity: SessionActivityMap
 ): Session[] {
-  const { needsYou, running } = buildRailLayout(sessions, activity);
-  const ranked = new Set([...needsYou, ...running].map((session) => session.id));
-  return [...needsYou, ...running, ...sessions.filter((session) => !ranked.has(session.id))];
+  return railOrder(buildRailLayout(sessions, activity));
 }
 
 /** The session one step away from the current one, wrapping at either end. */

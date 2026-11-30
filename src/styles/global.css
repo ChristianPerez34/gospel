@@ -392,14 +392,6 @@ summary,
   white-space: nowrap;
 }
 
-.task-rail-project-active {
-  font-size: 10px;
-  font-family: var(--font-mono);
-  color: var(--accent-structure);
-  text-transform: none;
-  letter-spacing: normal;
-}
-
 .task-rail-group-count {
   font-family: var(--font-mono);
   font-size: 10px;
