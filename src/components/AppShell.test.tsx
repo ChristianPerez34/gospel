@@ -1038,4 +1038,179 @@ describe("AppShell task flow", () => {
       expect(topBarToggle.textContent).toContain("Ask");
     });
   });
+  describe("workspace last model memory", () => {
+    const twoModelAvailability = {
+      providers: [
+        {
+          provider: "openai",
+          display_name: "OpenAI",
+          auth_type: "api_key",
+          credentialed: true,
+          visible: true,
+          model_fetch_status: "success",
+          model_count: 1,
+        },
+        {
+          provider: "anthropic",
+          display_name: "Anthropic",
+          auth_type: "api_key",
+          credentialed: true,
+          visible: true,
+          model_fetch_status: "success",
+          model_count: 1,
+        },
+      ],
+      available_models: [
+        { provider: "openai", model: "gpt-4o" },
+        { provider: "anthropic", model: "claude-sonnet" },
+      ],
+      warnings: [],
+    };
+
+    let originalLocalStorage: PropertyDescriptor | undefined;
+
+    function seedMemory(memory: Record<string, unknown>) {
+      window.localStorage.setItem("gospel.workspaceLastModel", JSON.stringify(memory));
+    }
+
+    function readMemory() {
+      return JSON.parse(window.localStorage.getItem("gospel.workspaceLastModel") ?? "{}");
+    }
+
+    beforeEach(() => {
+      originalLocalStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
+      const store = new Map<string, string>();
+      Object.defineProperty(window, "localStorage", {
+        value: {
+          getItem: (key: string) => store.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+          clear: () => store.clear(),
+        },
+        writable: true,
+        configurable: true,
+      });
+    });
+
+    afterEach(() => {
+      if (originalLocalStorage) {
+        Object.defineProperty(window, "localStorage", originalLocalStorage);
+      } else {
+        delete (window as { localStorage?: unknown }).localStorage;
+      }
+    });
+
+    it("creates the task with the workspace's remembered model instead of the startup default", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "get_model_availability") return twoModelAvailability;
+        if (cmd === "create_session") return { id: "remembered-model-task" };
+        return handleCommonInvoke(cmd, args);
+      });
+      seedMemory({
+        "ws-1": { provider: "anthropic", model: "claude-sonnet", variant: null },
+      });
+
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(
+          "create_session",
+          expect.objectContaining({
+            workspaceId: "ws-1",
+            provider: "anthropic",
+            model: "claude-sonnet",
+          })
+        )
+      );
+      // Merely launching the app must not rewrite the workspace's memory.
+      expect(readMemory()["ws-1"]).toEqual({
+        provider: "anthropic",
+        model: "claude-sonnet",
+        variant: null,
+      });
+    });
+
+    it("restores the remembered model after switching workspaces in the draft view", async () => {
+      let activeWorkspace = sampleWorkspace;
+      const workspaces = [sampleWorkspace, otherWorkspace];
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "get_model_availability") return twoModelAvailability;
+        if (cmd === "create_session") return { id: "switched-workspace-task" };
+        return handleCommonInvoke(cmd, args, {
+          workspaces,
+          getActiveWorkspace: () => activeWorkspace,
+          setActiveWorkspace: (id) => {
+            activeWorkspace =
+              workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
+          },
+        });
+      });
+      seedMemory({
+        "ws-2": { provider: "anthropic", model: "claude-sonnet", variant: null },
+      });
+
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
+          sampleWorkspace.name
+        )
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+      const otherWorkspaceButton = await screen.findByRole("button", { name: /^Other Workspace/ });
+      await act(async () => {
+        fireEvent.click(otherWorkspaceButton);
+      });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
+          otherWorkspace.name
+        )
+      );
+
+      fireEvent.click(
+        within(screen.getByTestId("task-rail")).getByRole("button", { name: "New task" })
+      );
+      await waitFor(() =>
+        expect(
+          (screen.getByRole("button", { name: "Continue to chat" }) as HTMLButtonElement).disabled
+        ).toBe(false)
+      );
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(
+          "create_session",
+          expect.objectContaining({
+            workspaceId: "ws-2",
+            provider: "anthropic",
+            model: "claude-sonnet",
+          })
+        )
+      );
+      // The other workspace's memory must survive the round trip untouched.
+      expect(readMemory()["ws-2"]).toEqual({
+        provider: "anthropic",
+        model: "claude-sonnet",
+        variant: null,
+      });
+    });
+  });
 });

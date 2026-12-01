@@ -359,10 +359,6 @@ function AppShellContent() {
         remembered && !sameModelSelection(selectedModelRef.current, remembered)
           ? remembered
           : undefined;
-      if (modelOverride) {
-        setSelectedModel(modelOverride);
-        selectedModelRef.current = modelOverride;
-      }
       await session.createTask("New chat", workspaceId, modelOverride);
       sessionLoadGenerationRef.current += 1;
       requestAnimationFrame(() => {
@@ -841,14 +837,9 @@ function AppShellContent() {
     setSelectedModel,
   ]);
 
-  // Remember the last model used per workspace so a new task defaults to it.
-  useEffect(() => {
-    if (!selectedModel) return;
-    const workspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
-    if (!workspaceId) return;
-    saveWorkspaceLastModel(workspaceId, selectedModel);
-  }, [selectedModel, activeSession?.workspaceId, activeWorkspace?.id]);
-
+  // Restore the workspace's last used model for the draft view. Writes happen
+  // where a model is actually used (picker selection, task creation) — never
+  // here, or the write would clobber the memory before this read.
   const restoredWorkspaceRef = useRef<string | null>(null);
   useEffect(() => {
     if (activeSessionId) return;
@@ -916,6 +907,8 @@ function AppShellContent() {
       const previousSelection = selectedModel ?? next;
       setSelectedModel(next);
       selectedModelRef.current = next;
+      const workspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
+      if (workspaceId) saveWorkspaceLastModel(workspaceId, next);
 
       if (!activeSession || session.isStreaming) return;
 
@@ -952,6 +945,7 @@ function AppShellContent() {
     },
     [
       activeSession,
+      activeWorkspace?.id,
       models,
       rollbackOptimisticModelSelection,
       selectedModel,
@@ -968,6 +962,8 @@ function AppShellContent() {
       const previousSelection = selectedModel;
       setSelectedModel(next);
       selectedModelRef.current = next;
+      const variantWorkspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
+      if (variantWorkspaceId) saveWorkspaceLastModel(variantWorkspaceId, next);
 
       if (!activeSession || session.isStreaming) return;
 
@@ -995,6 +991,7 @@ function AppShellContent() {
     },
     [
       activeSession,
+      activeWorkspace?.id,
       rollbackOptimisticModelSelection,
       selectedModel,
       session.isStreaming,

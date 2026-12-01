@@ -18,7 +18,7 @@ import type {
   TurnBlock,
 } from "../types";
 import { type ModelVariantWarningPayload, useChatStream } from "./useChatStream";
-import type { SelectedModel } from "./useModelAvailability";
+import { type SelectedModel, saveWorkspaceLastModel } from "./useModelAvailability";
 
 export interface SessionManagerStreamOptions {
   provider: string;
@@ -83,7 +83,11 @@ export interface UseSessionManagerResult {
   /** Begins fetching a session's first transcript page on intent signals
    * (hover/focus) so the eventual select resolves instantly. */
   prefetchSession: (session: Session) => void;
-  createTask: (title: string, workspaceId: string, modelOverride?: SelectedModel) => Promise<Session>;
+  createTask: (
+    title: string,
+    workspaceId: string,
+    modelOverride?: SelectedModel
+  ) => Promise<Session>;
   messageActionsPending: boolean;
   retryMessage: (messageId: string) => Promise<void>;
   forkMessage: (messageId: string) => Promise<void>;
@@ -148,6 +152,15 @@ function transcriptPageToMessages(
  * session that was focused before it. */
 function draftStatus(current: AgentStatus): AgentStatus {
   return isRunningStatus(current) ? "connected" : current;
+}
+
+function isModelAvailable(models: ModelOption[], selection: SelectedModel): boolean {
+  return models.some(
+    (model) =>
+      model.provider.toLowerCase() === selection.provider.toLowerCase() &&
+      model.model === selection.model &&
+      model.configured !== false
+  );
 }
 
 export function useSessionManager({
@@ -393,15 +406,7 @@ export function useSessionManager({
 
   // One availability rule for every prompt-sending path: the selected model
   // must be listed and its provider must be credentialed.
-  const selectedModelAvailable = Boolean(
-    selectedModel &&
-      models.some(
-        (model) =>
-          model.provider.toLowerCase() === selectedModel.provider.toLowerCase() &&
-          model.model === selectedModel.model &&
-          model.configured !== false
-      )
-  );
+  const selectedModelAvailable = Boolean(selectedModel && isModelAvailable(models, selectedModel));
 
   useEffect(() => {
     if (statusRef.current === "thinking" || statusRef.current === "acting") return;
@@ -989,16 +994,7 @@ export function useSessionManager({
     async (title: string, workspaceId: string, modelOverride?: SelectedModel): Promise<Session> => {
       if (!title.trim() || !workspaceId) throw new Error("A task name and workspace are required.");
       const candidate = modelOverride ?? selectedModel;
-      const candidateAvailable = Boolean(
-        candidate &&
-          models.some(
-            (model) =>
-              model.provider.toLowerCase() === candidate.provider.toLowerCase() &&
-              model.model === candidate.model &&
-              model.configured !== false
-          )
-      );
-      if (!candidate || !candidateAvailable) {
+      if (!candidate || !isModelAvailable(models, candidate)) {
         throw new Error("Select an available model before creating a task.");
       }
       const switchPromise = switchToWorkspace(workspaceId);
@@ -1028,6 +1024,7 @@ export function useSessionManager({
         status: "idle",
         backendCreated: true,
       };
+      saveWorkspaceLastModel(workspaceId, candidate);
       onSessionsChange((previous) => [task, ...previous]);
       latestSelectedSessionRef.current = task.id;
       setActiveSessionId(task.id);
@@ -1037,14 +1034,7 @@ export function useSessionManager({
       setStatus("connected");
       return task;
     },
-    [
-      agentId,
-      models,
-      onSessionsChange,
-      selectedModel,
-      setHistoryPending,
-      switchToWorkspace,
-    ]
+    [agentId, models, onSessionsChange, selectedModel, setHistoryPending, switchToWorkspace]
   );
 
   const cursor = activeSessionId ? historyCursors[activeSessionId] : undefined;

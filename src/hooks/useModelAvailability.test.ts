@@ -195,9 +195,28 @@ describe("workspace last model", () => {
     ).toBeNull();
   });
 
+  it("ignores a remembered model whose provider is no longer configured", () => {
+    const available: AvailableModel[] = [{ provider: "openai", model: "gpt-4o" }];
+    const unconfigured = [{ provider: "openai", model: "gpt-4o", configured: false }];
+
+    expect(
+      resolveWorkspaceLastModel(
+        { provider: "openai", model: "gpt-4o", variant: null },
+        unconfigured
+      )
+    ).toBeNull();
+    expect(
+      resolveWorkspaceLastModel({ provider: "openai", model: "gpt-4o", variant: null }, available)
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });
+  });
+
   it("matches providers case-insensitively and drops unknown variants", () => {
     const available: AvailableModel[] = [
-      { provider: "openai", model: "gpt-4o", variants: [{ id: "v1", name: "V1", description: "" }] },
+      {
+        provider: "openai",
+        model: "gpt-4o",
+        variants: [{ id: "v1", name: "V1", description: "" }],
+      },
     ];
 
     expect(

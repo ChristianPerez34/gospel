@@ -45,11 +45,13 @@ function isStoredModel(value: unknown): value is SelectedModel {
   return (
     typeof candidate.provider === "string" &&
     typeof candidate.model === "string" &&
-    (candidate.variant === undefined || candidate.variant === null || typeof candidate.variant === "string")
+    (candidate.variant === undefined ||
+      candidate.variant === null ||
+      typeof candidate.variant === "string")
   );
 }
 
-export function readWorkspaceLastModels(): StoredModelMap {
+function readWorkspaceLastModels(): StoredModelMap {
   if (typeof window === "undefined") return {};
   try {
     const raw = window.localStorage.getItem(WORKSPACE_LAST_MODEL_KEY);
@@ -90,11 +92,19 @@ export function saveWorkspaceLastModel(workspaceId: string, selection: SelectedM
 
 export function resolveWorkspaceLastModel(
   stored: SelectedModel | null,
-  available: Array<{ provider: string; model: string; variants?: AvailableModelVariant[] }>
+  available: Array<{
+    provider: string;
+    model: string;
+    variants?: AvailableModelVariant[];
+    configured?: boolean;
+  }>
 ): SelectedModel | null {
   if (!stored) return null;
   const match = available.find(
-    (item) => item.model === stored.model && item.provider.toLowerCase() === stored.provider.toLowerCase()
+    (item) =>
+      item.model === stored.model &&
+      item.provider.toLowerCase() === stored.provider.toLowerCase() &&
+      item.configured !== false
   );
   if (!match) return null;
   const variant =
