@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   applySubagentStepToTurn,
   applyVerificationStep,
@@ -287,7 +287,11 @@ function cancelFrameHandle(handle: FrameHandle | null) {
 }
 
 export function useChatStream(options: UseChatStreamOptions = {}) {
-  const [currentTurn, setCurrentTurn] = useState<CurrentTurn | null>(null);
+  const focusedSessionId = options.sessionId ?? null;
+  const [focusedTurn, setFocusedTurn] = useState<{
+    sessionId: string | null;
+    turn: CurrentTurn;
+  } | null>(null);
   const currentTurnRef = useRef<CurrentTurn | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
   /** All in-flight run ids (control-plane: multiple tasks may run at once). */
@@ -314,10 +318,16 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   const completedRunsRef = useRef<Map<string, { sessionId: string | null; messageId: string }>>(
     new Map()
   );
-  const prevFocusedSessionRef = useRef<string | null | undefined>(undefined);
+  const prevFocusedSessionRef = useRef(focusedSessionId);
   const turnSequenceRef = useRef(0);
   const optionsRef = useRef(options);
-  optionsRef.current = options;
+  useLayoutEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
+
+  const getFocusedSession = useCallback((): string | null => {
+    return optionsRef.current.sessionId ?? null;
+  }, []);
 
   const generateTurnId = useCallback(() => {
     turnSequenceRef.current += 1;
@@ -337,32 +347,28 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       const existing = currentTurnRef.current ?? createTurn();
       const next = updater(existing);
       currentTurnRef.current = next;
-      setCurrentTurn(next);
+      setFocusedTurn({ sessionId: getFocusedSession(), turn: next });
       return next;
     },
-    [createTurn]
+    [createTurn, getFocusedSession]
   );
 
-  const clearCurrentTurn = useCallback(() => {
-    // The visible turn belongs to the focused session; drop its pending
-    // buffer and frame. Read the prop directly (getFocusedSession is
-    // declared below) so this callback stays dep-free.
-    const focused = optionsRef.current.sessionId ?? null;
-    const frame = pendingFrameBySessionRef.current.get(focused);
+  const clearPendingForSession = useCallback((sessionId: string | null) => {
+    const frame = pendingFrameBySessionRef.current.get(sessionId);
     if (frame != null) {
       cancelFrameHandle(frame);
-      pendingFrameBySessionRef.current.delete(focused);
+      pendingFrameBySessionRef.current.delete(sessionId);
     }
-    pendingBySessionRef.current.delete(focused);
-    pendingSubagentTextRef.current.delete(focused);
-    currentTurnRef.current = null;
-    activeRunIdRef.current = null;
-    setCurrentTurn(null);
+    pendingBySessionRef.current.delete(sessionId);
+    pendingSubagentTextRef.current.delete(sessionId);
   }, []);
 
-  const getFocusedSession = useCallback((): string | null => {
-    return optionsRef.current.sessionId ?? null;
-  }, []);
+  const clearCurrentTurn = useCallback(() => {
+    clearPendingForSession(getFocusedSession());
+    currentTurnRef.current = null;
+    activeRunIdRef.current = null;
+    setFocusedTurn(null);
+  }, [clearPendingForSession, getFocusedSession]);
 
   const sessionForRun = useCallback(
     (runId: unknown): string | null => {
@@ -406,26 +412,16 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
    * (sessionForRun) or the known focused session — never a bare flush. */
   const flushPendingForSession = useCallback(
     (sessionId: string | null) => {
-      const frame = pendingFrameBySessionRef.current.get(sessionId);
-      if (frame != null) {
-        cancelFrameHandle(frame);
-        pendingFrameBySessionRef.current.delete(sessionId);
-      }
       const buffered = pendingBySessionRef.current.get(sessionId) ?? "";
       const subagentText = pendingSubagentTextRef.current.get(sessionId);
+      clearPendingForSession(sessionId);
       if (!buffered && !subagentText) return;
-      // Clear the buffers before applying so a reentrant event cannot
-      // duplicate text.
-      pendingBySessionRef.current.delete(sessionId);
-      pendingSubagentTextRef.current.delete(sessionId);
       const apply = (turn: CurrentTurn) => foldPendingIntoTurn(turn, buffered, subagentText);
-      if (sessionId === getFocusedSession()) {
-        updateCurrentTurn(apply);
-      } else {
-        updateBackgroundTurn(sessionId, apply);
-      }
+      return sessionId === getFocusedSession()
+        ? updateCurrentTurn(apply)
+        : updateBackgroundTurn(sessionId, apply);
     },
-    [getFocusedSession, updateCurrentTurn, updateBackgroundTurn]
+    [clearPendingForSession, getFocusedSession, updateCurrentTurn, updateBackgroundTurn]
   );
 
   const clearRun = useCallback((runId: string | null) => {
@@ -440,80 +436,31 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     }
   }, []);
 
-  // When the user switches tasks mid-stream, stash the visible live turn into
-  // the background map for the previous task and restore the new task's live
-  // turn (if any). This keeps free switching lossless. Stash only when the
-  // previous task actually has an in-flight run; otherwise the visible turn
-  // already belongs to the incoming task (new-task interim) and must stay.
-  useEffect(() => {
-    const focused = options.sessionId ?? null;
-    const prev = prevFocusedSessionRef.current;
-    if (prev === undefined) {
-      prevFocusedSessionRef.current = focused;
-      return;
-    }
-    if (prev === focused) return;
-    prevFocusedSessionRef.current = focused;
-    const prevHasActiveRun =
-      prev != null &&
-      Array.from(runSessionMapRef.current.entries()).some(
-        ([runId, mapped]) => mapped === prev && activeRunIdsRef.current.has(runId)
-      );
-    // Flush + stash outgoing only for a previously streaming task. Pending
-    // text is keyed by session, so only the outgoing session's buffer is
-    // read here — a token for another run can never be spliced into this
-    // stash.
-    const prevFrame = pendingFrameBySessionRef.current.get(prev);
-    if (prevFrame != null) {
-      cancelFrameHandle(prevFrame);
-      pendingFrameBySessionRef.current.delete(prev);
-    }
-    const outgoingText = pendingBySessionRef.current.get(prev) ?? "";
-    pendingBySessionRef.current.delete(prev);
-    const outgoingSubagentText = pendingSubagentTextRef.current.get(prev);
-    pendingSubagentTextRef.current.delete(prev);
-    const hasOutgoing = Boolean(outgoingText || outgoingSubagentText);
-    if (prevHasActiveRun && prev != null) {
-      if (hasOutgoing && currentTurnRef.current) {
-        const stashed = foldPendingIntoTurn(
-          currentTurnRef.current,
-          outgoingText,
-          outgoingSubagentText
-        );
-        backgroundTurnsRef.current.set(prev, stashed);
-        optionsRef.current.onLiveTurnForSession?.(prev, stashed);
-      } else if (currentTurnRef.current) {
-        backgroundTurnsRef.current.set(prev, currentTurnRef.current);
-        optionsRef.current.onLiveTurnForSession?.(prev, currentTurnRef.current);
+  // The rendered turn is checked against its owner even on the first commit
+  // after a switch. Move the turns and their buffers only once focus commits.
+  useLayoutEffect(() => {
+    const previous = prevFocusedSessionRef.current;
+    if (previous === focusedSessionId) return;
+    prevFocusedSessionRef.current = focusedSessionId;
+    const outgoing = currentTurnRef.current;
+    const incoming = backgroundTurnsRef.current.get(focusedSessionId) ?? null;
+    backgroundTurnsRef.current.delete(focusedSessionId);
+    currentTurnRef.current = incoming;
+    setFocusedTurn(incoming ? { sessionId: focusedSessionId, turn: incoming } : null);
+
+    const previousIsRunning = Array.from(runSessionMapRef.current.entries()).some(
+      ([runId, mapped]) => mapped === previous && activeRunIdsRef.current.has(runId)
+    );
+    if (previousIsRunning) {
+      if (outgoing) backgroundTurnsRef.current.set(previous, outgoing);
+      if (!flushPendingForSession(previous) && outgoing) {
+        optionsRef.current.onLiveTurnForSession?.(previous, outgoing);
       }
-      // Restore incoming — including any text buffered for it since the last
-      // frame (mirrors the outgoing fold). flushPendingForSession routes to
-      // the visible turn because `focused` is now focused.
-      const incoming = backgroundTurnsRef.current.get(focused) ?? null;
-      currentTurnRef.current = incoming;
-      setCurrentTurn(incoming);
-      flushPendingForSession(focused);
-    } else if (hasOutgoing && currentTurnRef.current) {
-      // No active run for prev (e.g. new-task interim with pending text):
-      // fold it into the visible turn without swapping views.
-      const next = foldPendingIntoTurn(currentTurnRef.current, outgoingText, outgoingSubagentText);
-      currentTurnRef.current = next;
-      setCurrentTurn(next);
+    } else {
+      clearPendingForSession(previous);
     }
-    // Otherwise (idle switch): leave the visible turn alone; incoming idle
-    // tasks correctly show null and incoming streaming tasks will populate
-    // via their background restore on their next event... except when the
-    // background turn already exists — restore it now, along with any text
-    // buffered for it.
-    if (!prevHasActiveRun) {
-      const incoming = backgroundTurnsRef.current.get(focused);
-      if (incoming) {
-        currentTurnRef.current = incoming;
-        setCurrentTurn(incoming);
-      }
-      flushPendingForSession(focused);
-    }
-  }, [options.sessionId, flushPendingForSession]);
+    flushPendingForSession(focusedSessionId);
+  }, [clearPendingForSession, flushPendingForSession, focusedSessionId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -544,13 +491,15 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         return !activeRunIdsRef.current.has(runId);
       };
       const isBackground = (runId: unknown): boolean => {
-        if (runId == null) return false;
         if (typeof runId !== "string") return false;
-        const focused = getFocusedSession();
-        // No focused task (draft/new-task interim): treat live events as
-        // foreground so the just-started run renders immediately.
-        if (focused == null) return false;
+        const focused = optionsRef.current.sessionId;
+        // Standalone callers can omit session routing. An explicit null,
+        // however, means the task picker or overview is open: any run for a
+        // saved task must still update that task's own turn.
+        if (focused === undefined) return false;
         const mapped = runSessionMapRef.current.get(runId);
+        // Defensive-only: every string-runId caller checks isStale first,
+        // which drops unmapped ids, so this is unreachable in practice.
         if (mapped === undefined) return false;
         return mapped !== focused;
       };
@@ -639,10 +588,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           options.onMessages?.((prev) => updateMessageById(prev, target.messageId, update));
         }
       };
-      // NOTE: approval handlers below branch on `isBackground(runId)` (not
-      // `sid === focused`) so the draft case (`focused == null` renders
-      // foreground, matching `llm-token`) stays consistent, and they drop
-      // stale runIds via `isStale` instead of falling back to focused.
       try {
         await Promise.all([
           track(
@@ -1264,13 +1209,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       // background turn for that session so a stale live view cannot resurface.
       if (runSessionId === getFocusedSession()) {
         backgroundTurnsRef.current.delete(runSessionId);
-        pendingBySessionRef.current.delete(runSessionId);
-        pendingSubagentTextRef.current.delete(runSessionId);
-        const frame = pendingFrameBySessionRef.current.get(runSessionId);
-        if (frame != null) {
-          cancelFrameHandle(frame);
-          pendingFrameBySessionRef.current.delete(runSessionId);
-        }
+        clearPendingForSession(runSessionId);
         optionsRef.current.onLiveTurnForSession?.(runSessionId, null);
       }
       await invoke<string>("complete_streaming", {
@@ -1286,7 +1225,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       });
       return runId;
     },
-    [getFocusedSession]
+    [clearPendingForSession, getFocusedSession]
   );
 
   const cancelStreamForSession = useCallback(
@@ -1391,22 +1330,16 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   }, []);
 
   const resetStream = useCallback(() => {
-    const focused = optionsRef.current.sessionId ?? null;
-    const frame = pendingFrameBySessionRef.current.get(focused);
-    if (frame != null) {
-      cancelFrameHandle(frame);
-      pendingFrameBySessionRef.current.delete(focused);
-    }
-    pendingBySessionRef.current.delete(focused);
-    pendingSubagentTextRef.current.delete(focused);
+    const focused = getFocusedSession();
+    clearPendingForSession(focused);
     currentTurnRef.current = null;
-    setCurrentTurn(null);
+    setFocusedTurn(null);
     backgroundTurnsRef.current.delete(focused);
     optionsRef.current.onLiveTurnForSession?.(focused, null);
-  }, []);
+  }, [clearPendingForSession, getFocusedSession]);
 
   return {
-    currentTurn,
+    currentTurn: focusedTurn?.sessionId === focusedSessionId ? focusedTurn.turn : null,
     startStream,
     resetStream,
     cancelStream,
