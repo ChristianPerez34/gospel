@@ -315,6 +315,10 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     new Map()
   );
   const prevFocusedSessionRef = useRef<string | null | undefined>(undefined);
+  /** Live-turn publishes queued by render-phase focus reconciliation.
+   * Callbacks that update parent state must not run during render; a
+   * passive effect drains this queue after commit. */
+  const pendingLiveTurnPublishesRef = useRef<Array<[string | null, CurrentTurn]>>([]);
   const turnSequenceRef = useRef(0);
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -445,15 +449,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   // turn (if any). This keeps free switching lossless. Stash only when the
   // previous task actually has an in-flight run; otherwise the visible turn
   // already belongs to the incoming task (new-task interim) and must stay.
-  useEffect(() => {
-    const focused = options.sessionId ?? null;
-    const prev = prevFocusedSessionRef.current;
-    if (prev === undefined) {
-      prevFocusedSessionRef.current = focused;
-      return;
-    }
-    if (prev === focused) return;
-    prevFocusedSessionRef.current = focused;
+  const reconcileFocusSwitch = (prev: string | null, focused: string | null) => {
     const prevHasActiveRun =
       prev != null &&
       Array.from(runSessionMapRef.current.entries()).some(
@@ -473,6 +469,11 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     const outgoingSubagentText = pendingSubagentTextRef.current.get(prev);
     pendingSubagentTextRef.current.delete(prev);
     const hasOutgoing = Boolean(outgoingText || outgoingSubagentText);
+    // Publishing updates parent state, which React forbids during render;
+    // queue it for the drain effect below.
+    const publishStash = (turn: CurrentTurn) => {
+      pendingLiveTurnPublishesRef.current.push([prev, turn]);
+    };
     if (prevHasActiveRun && prev != null) {
       if (hasOutgoing && currentTurnRef.current) {
         const stashed = foldPendingIntoTurn(
@@ -481,10 +482,10 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           outgoingSubagentText
         );
         backgroundTurnsRef.current.set(prev, stashed);
-        optionsRef.current.onLiveTurnForSession?.(prev, stashed);
+        publishStash(stashed);
       } else if (currentTurnRef.current) {
         backgroundTurnsRef.current.set(prev, currentTurnRef.current);
-        optionsRef.current.onLiveTurnForSession?.(prev, currentTurnRef.current);
+        publishStash(currentTurnRef.current);
       }
       // Restore incoming — including any text buffered for it since the last
       // frame (mirrors the outgoing fold). flushPendingForSession routes to
@@ -513,7 +514,33 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       }
       flushPendingForSession(focused);
     }
-  }, [options.sessionId, flushPendingForSession]);
+  };
+
+  // Reconcile focus switches synchronously during render — not in a passive
+  // effect — so no committed frame can pair the newly focused task with the
+  // previous task's live turn, and no stream event can observe the new focus
+  // while the visible turn still belongs to the previous task. setCurrentTurn
+  // during render re-renders before anything commits (React's "adjust state
+  // during render" pattern); the guard keeps this idempotent under
+  // StrictMode's double render.
+  const focusedSessionId = options.sessionId ?? null;
+  const prevFocusedSessionId = prevFocusedSessionRef.current;
+  if (prevFocusedSessionId === undefined) {
+    prevFocusedSessionRef.current = focusedSessionId;
+  } else if (prevFocusedSessionId !== focusedSessionId) {
+    prevFocusedSessionRef.current = focusedSessionId;
+    reconcileFocusSwitch(prevFocusedSessionId, focusedSessionId);
+  }
+
+  // Drain live-turn publishes queued during render-phase reconciliation.
+  useEffect(() => {
+    const pending = pendingLiveTurnPublishesRef.current;
+    if (pending.length === 0) return;
+    pendingLiveTurnPublishesRef.current = [];
+    for (const [sessionId, turn] of pending) {
+      optionsRef.current.onLiveTurnForSession?.(sessionId, turn);
+    }
+  });
 
   useEffect(() => {
     let cancelled = false;
