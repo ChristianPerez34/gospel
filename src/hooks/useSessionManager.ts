@@ -18,7 +18,11 @@ import type {
   TurnBlock,
 } from "../types";
 import { type ModelVariantWarningPayload, useChatStream } from "./useChatStream";
-import { type SelectedModel, saveWorkspaceLastModel } from "./useModelAvailability";
+import {
+  resolveWorkspaceLastModel,
+  type SelectedModel,
+  saveWorkspaceLastModel,
+} from "./useModelAvailability";
 
 export interface SessionManagerStreamOptions {
   provider: string;
@@ -152,15 +156,6 @@ function transcriptPageToMessages(
  * session that was focused before it. */
 function draftStatus(current: AgentStatus): AgentStatus {
   return isRunningStatus(current) ? "connected" : current;
-}
-
-function isModelAvailable(models: ModelOption[], selection: SelectedModel): boolean {
-  return models.some(
-    (model) =>
-      model.provider.toLowerCase() === selection.provider.toLowerCase() &&
-      model.model === selection.model &&
-      model.configured !== false
-  );
 }
 
 export function useSessionManager({
@@ -406,7 +401,7 @@ export function useSessionManager({
 
   // One availability rule for every prompt-sending path: the selected model
   // must be listed and its provider must be credentialed.
-  const selectedModelAvailable = Boolean(selectedModel && isModelAvailable(models, selectedModel));
+  const selectedModelAvailable = Boolean(resolveWorkspaceLastModel(selectedModel, models));
 
   useEffect(() => {
     if (statusRef.current === "thinking" || statusRef.current === "acting") return;
@@ -999,7 +994,7 @@ export function useSessionManager({
     async (title: string, workspaceId: string, modelOverride?: SelectedModel): Promise<Session> => {
       if (!title.trim() || !workspaceId) throw new Error("A task name and workspace are required.");
       const candidate = modelOverride ?? selectedModel;
-      if (!candidate || !isModelAvailable(models, candidate)) {
+      if (!candidate || !resolveWorkspaceLastModel(candidate, models)) {
         throw new Error("Select an available model before creating a task.");
       }
       const switchPromise = switchToWorkspace(workspaceId);

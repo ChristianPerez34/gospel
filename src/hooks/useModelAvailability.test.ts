@@ -149,33 +149,18 @@ describe("useModelAvailability", () => {
 });
 
 describe("workspace last model", () => {
-  let originalLocalStorage: PropertyDescriptor | undefined;
-
   beforeEach(() => {
-    originalLocalStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
     const store = new Map<string, string>();
-    Object.defineProperty(window, "localStorage", {
-      value: {
-        getItem: (key: string) => store.get(key) ?? null,
-        setItem: (key: string, value: string) => {
-          store.set(key, value);
-        },
-        removeItem: (key: string) => {
-          store.delete(key);
-        },
-        clear: () => store.clear(),
-      },
-      writable: true,
-      configurable: true,
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+      clear: () => store.clear(),
     });
   });
 
   afterEach(() => {
-    if (originalLocalStorage) {
-      Object.defineProperty(window, "localStorage", originalLocalStorage);
-    } else {
-      delete (window as { localStorage?: unknown }).localStorage;
-    }
+    vi.unstubAllGlobals();
   });
 
   it("returns null when no model was remembered for the workspace", () => {

@@ -1067,8 +1067,6 @@ describe("AppShell task flow", () => {
       warnings: [],
     };
 
-    let originalLocalStorage: PropertyDescriptor | undefined;
-
     function seedMemory(memory: Record<string, unknown>) {
       window.localStorage.setItem("gospel.workspaceLastModel", JSON.stringify(memory));
     }
@@ -1077,31 +1075,57 @@ describe("AppShell task flow", () => {
       return JSON.parse(window.localStorage.getItem("gospel.workspaceLastModel") ?? "{}");
     }
 
-    beforeEach(() => {
-      originalLocalStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
-      const store = new Map<string, string>();
-      Object.defineProperty(window, "localStorage", {
-        value: {
-          getItem: (key: string) => store.get(key) ?? null,
-          setItem: (key: string, value: string) => {
-            store.set(key, value);
-          },
-          removeItem: (key: string) => {
-            store.delete(key);
-          },
-          clear: () => store.clear(),
+    function workspaceContext() {
+      let activeWorkspace = sampleWorkspace;
+      const workspaces = [sampleWorkspace, otherWorkspace];
+      return {
+        workspaces,
+        getActiveWorkspace: () => activeWorkspace,
+        setActiveWorkspace: (id: string) => {
+          activeWorkspace = workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
         },
-        writable: true,
-        configurable: true,
+      };
+    }
+
+    async function switchWorkspaceAndStartTask(workspaceName: string) {
+      fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+      const targetButton = await screen.findByRole("button", {
+        name: new RegExp(`^${workspaceName}`),
+      });
+      await act(async () => {
+        fireEvent.click(targetButton);
+      });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
+          workspaceName
+        )
+      );
+
+      fireEvent.click(
+        within(screen.getByTestId("task-rail")).getByRole("button", { name: "New task" })
+      );
+      await waitFor(() =>
+        expect(
+          (screen.getByRole("button", { name: "Continue to chat" }) as HTMLButtonElement).disabled
+        ).toBe(false)
+      );
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+    }
+
+    beforeEach(() => {
+      const store = new Map<string, string>();
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => store.set(key, value),
+        removeItem: (key: string) => store.delete(key),
+        clear: () => store.clear(),
       });
     });
 
     afterEach(() => {
-      if (originalLocalStorage) {
-        Object.defineProperty(window, "localStorage", originalLocalStorage);
-      } else {
-        delete (window as { localStorage?: unknown }).localStorage;
-      }
+      vi.unstubAllGlobals();
     });
 
     it("creates the task with the workspace's remembered model instead of the startup default", async () => {
@@ -1143,19 +1167,11 @@ describe("AppShell task flow", () => {
     });
 
     it("restores the remembered model after switching workspaces in the draft view", async () => {
-      let activeWorkspace = sampleWorkspace;
-      const workspaces = [sampleWorkspace, otherWorkspace];
+      const ctx = workspaceContext();
       vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "get_model_availability") return twoModelAvailability;
         if (cmd === "create_session") return { id: "switched-workspace-task" };
-        return handleCommonInvoke(cmd, args, {
-          workspaces,
-          getActiveWorkspace: () => activeWorkspace,
-          setActiveWorkspace: (id) => {
-            activeWorkspace =
-              workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
-          },
-        });
+        return handleCommonInvoke(cmd, args, ctx);
       });
       seedMemory({
         "ws-2": { provider: "anthropic", model: "claude-sonnet", variant: null },
@@ -1172,28 +1188,7 @@ describe("AppShell task flow", () => {
         )
       );
 
-      fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
-      const otherWorkspaceButton = await screen.findByRole("button", { name: /^Other Workspace/ });
-      await act(async () => {
-        fireEvent.click(otherWorkspaceButton);
-      });
-      await waitFor(() =>
-        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
-          otherWorkspace.name
-        )
-      );
-
-      fireEvent.click(
-        within(screen.getByTestId("task-rail")).getByRole("button", { name: "New task" })
-      );
-      await waitFor(() =>
-        expect(
-          (screen.getByRole("button", { name: "Continue to chat" }) as HTMLButtonElement).disabled
-        ).toBe(false)
-      );
-      await act(async () =>
-        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
-      );
+      await switchWorkspaceAndStartTask(otherWorkspace.name);
 
       await waitFor(() =>
         expect(invoke).toHaveBeenCalledWith(
@@ -1214,8 +1209,7 @@ describe("AppShell task flow", () => {
     });
 
     it("restores ws-1's remembered model when returning after viewing a session in ws-2", async () => {
-      let activeWorkspace = sampleWorkspace;
-      const workspaces = [sampleWorkspace, otherWorkspace];
+      const ctx = workspaceContext();
       const otherSession = {
         id: "other-ws-session",
         title: "Other workspace task",
@@ -1240,14 +1234,7 @@ describe("AppShell task flow", () => {
           };
         }
         if (cmd === "create_session") return { id: "returned-ws1-task" };
-        return handleCommonInvoke(cmd, args, {
-          workspaces,
-          getActiveWorkspace: () => activeWorkspace,
-          setActiveWorkspace: (id) => {
-            activeWorkspace =
-              workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
-          },
-        });
+        return handleCommonInvoke(cmd, args, ctx);
       });
       seedMemory({
         "ws-1": { provider: "anthropic", model: "claude-sonnet", variant: null },
@@ -1280,28 +1267,7 @@ describe("AppShell task flow", () => {
       );
 
       // Switch back to ws-1 and start a new task; ws-1's remembered model should restore.
-      fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
-      const ws1Button = await screen.findByRole("button", { name: /^Test Workspace/ });
-      await act(async () => {
-        fireEvent.click(ws1Button);
-      });
-      await waitFor(() =>
-        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
-          sampleWorkspace.name
-        )
-      );
-
-      fireEvent.click(
-        within(screen.getByTestId("task-rail")).getByRole("button", { name: "New task" })
-      );
-      await waitFor(() =>
-        expect(
-          (screen.getByRole("button", { name: "Continue to chat" }) as HTMLButtonElement).disabled
-        ).toBe(false)
-      );
-      await act(async () =>
-        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
-      );
+      await switchWorkspaceAndStartTask(sampleWorkspace.name);
 
       await waitFor(() =>
         expect(invoke).toHaveBeenCalledWith(
@@ -1321,19 +1287,11 @@ describe("AppShell task flow", () => {
     });
 
     it("uses the target workspace's remembered model from NewTaskForm without clobbering the source workspace", async () => {
-      let activeWorkspace = sampleWorkspace;
-      const workspaces = [sampleWorkspace, otherWorkspace];
+      const ctx = workspaceContext();
       vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "get_model_availability") return twoModelAvailability;
         if (cmd === "create_session") return { id: "picker-other-ws-task" };
-        return handleCommonInvoke(cmd, args, {
-          workspaces,
-          getActiveWorkspace: () => activeWorkspace,
-          setActiveWorkspace: (id) => {
-            activeWorkspace =
-              workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
-          },
-        });
+        return handleCommonInvoke(cmd, args, ctx);
       });
       seedMemory({
         "ws-1": { provider: "openai", model: "gpt-4o", variant: null },

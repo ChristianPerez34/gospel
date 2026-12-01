@@ -37,45 +37,30 @@ export interface AvailableModel {
 
 const WORKSPACE_LAST_MODEL_KEY = "gospel.workspaceLastModel";
 
-type StoredModelMap = Record<string, SelectedModel>;
-
-function isStoredModel(value: unknown): value is SelectedModel {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const candidate = value as Partial<SelectedModel>;
-  return (
-    typeof candidate.provider === "string" &&
-    candidate.provider.length > 0 &&
-    typeof candidate.model === "string" &&
-    candidate.model.length > 0 &&
-    (candidate.variant === undefined ||
-      candidate.variant === null ||
-      typeof candidate.variant === "string")
-  );
-}
-
-function readWorkspaceLastModels(): StoredModelMap {
-  const empty = Object.create(null) as StoredModelMap;
-  if (typeof window === "undefined") return empty;
+function readWorkspaceLastModels(): Record<string, SelectedModel> {
+  const next = Object.create(null) as Record<string, SelectedModel>;
+  if (typeof window === "undefined") return next;
   try {
     const raw = window.localStorage.getItem(WORKSPACE_LAST_MODEL_KEY);
-    if (!raw) return empty;
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return empty;
-    const entries = Object.entries(parsed as Record<string, unknown>);
-    const next = Object.create(null) as StoredModelMap;
-    for (const [workspaceId, stored] of entries) {
-      if (isStoredModel(stored)) {
-        next[workspaceId] = {
-          provider: stored.provider,
-          model: stored.model,
-          variant: stored.variant ?? null,
-        };
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return next;
+    for (const [workspaceId, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const { provider, model, variant } = value as Partial<SelectedModel>;
+      if (
+        typeof provider === "string" &&
+        provider.length > 0 &&
+        typeof model === "string" &&
+        model.length > 0 &&
+        (variant === undefined || variant === null || typeof variant === "string")
+      ) {
+        next[workspaceId] = { provider, model, variant: variant ?? null };
       }
     }
-    return next;
   } catch {
-    return empty;
+    // Ignore malformed localStorage entries.
   }
+  return next;
 }
 
 export function getWorkspaceLastModel(workspaceId: string): SelectedModel | null {

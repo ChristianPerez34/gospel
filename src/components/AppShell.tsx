@@ -255,23 +255,13 @@ function AppShellContent() {
   const handleModelVariantFallback = useCallback(
     (warning: ModelVariantWarningPayload) => {
       if (warning.kind !== "missing") return;
-      const expected = {
-        provider: warning.provider,
-        model: warning.model,
-        variant: warning.variant,
-      };
       const current = selectedModelRef.current;
-      if (current && sameModelSelection(current, expected)) {
-        const fallback = { provider: current.provider, model: current.model, variant: null };
-        selectedModelRef.current = fallback;
-        const workspaceId = activeSessionRef.current?.workspaceId ?? activeWorkspaceIdRef.current;
-        if (workspaceId) saveWorkspaceLastModel(workspaceId, fallback);
-      }
-      setSelectedModel((prev) =>
-        prev && sameModelSelection(prev, expected)
-          ? { provider: prev.provider, model: prev.model, variant: null }
-          : prev
-      );
+      if (!current || !sameModelSelection(current, warning)) return;
+      const fallback = { provider: current.provider, model: current.model, variant: null };
+      selectedModelRef.current = fallback;
+      const workspaceId = activeSessionRef.current?.workspaceId ?? activeWorkspaceIdRef.current;
+      if (workspaceId) saveWorkspaceLastModel(workspaceId, fallback);
+      setSelectedModel(fallback);
     },
     [setSelectedModel]
   );
@@ -364,12 +354,11 @@ function AppShellContent() {
       // than the active one, whose last model differs from the current
       // selection. Resolve it synchronously so creation uses it even though
       // the restore effect only runs after the workspace switch lands.
-      const remembered = resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models);
-      const modelOverride =
-        remembered && !sameModelSelection(selectedModelRef.current, remembered)
-          ? remembered
-          : undefined;
-      await session.createTask("New chat", workspaceId, modelOverride);
+      await session.createTask(
+        "New chat",
+        workspaceId,
+        resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models) ?? undefined
+      );
       sessionLoadGenerationRef.current += 1;
       requestAnimationFrame(() => {
         document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
