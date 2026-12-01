@@ -382,6 +382,55 @@ describe("useSessionManager", () => {
       expect(result.current.activeSessionId).toBeNull();
     });
 
+    it("uses a model override when creating a task in another workspace", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "create_session") return { id: "other-task" };
+        return undefined;
+      });
+      const { result } = renderSessionManager({
+        activeWorkspaceId: "ws-current",
+        onSwitchWorkspace: vi.fn(async () => true),
+      });
+      await act(async () => {
+        await result.current.createTask("Task", "ws-other", {
+          provider: "anthropic",
+          model: "claude-3-5-sonnet",
+          variant: null,
+        });
+      });
+      expect(invoke).toHaveBeenCalledWith("create_session", {
+        title: "Task",
+        workspaceId: "ws-other",
+        provider: "anthropic",
+        model: "claude-3-5-sonnet",
+        variant: null,
+        agentId: null,
+      });
+      expect(result.current.sessions[0]).toMatchObject({
+        provider: "anthropic",
+        model: "claude-3-5-sonnet",
+      });
+    });
+
+    it("rejects an unavailable model override even when the active selection is valid", async () => {
+      const onSwitchWorkspace = vi.fn(async () => true);
+      const { result } = renderSessionManager({
+        activeWorkspaceId: "ws-current",
+        onSwitchWorkspace,
+      });
+
+      await expect(
+        result.current.createTask("Task", "ws-other", {
+          provider: "openai",
+          model: "gpt-99-removed",
+          variant: null,
+        })
+      ).rejects.toThrow("Select an available model before creating a task.");
+
+      expect(onSwitchWorkspace).not.toHaveBeenCalled();
+      expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "create_session")).toBe(false);
+    });
+
     it("creates a new session, sets activeSessionId, and adds the user message when sending without an active session", async () => {
       const { result } = renderSessionManager();
 

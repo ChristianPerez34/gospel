@@ -18,7 +18,11 @@ import type {
   TurnBlock,
 } from "../types";
 import { type ModelVariantWarningPayload, useChatStream } from "./useChatStream";
-import type { SelectedModel } from "./useModelAvailability";
+import {
+  resolveWorkspaceLastModel,
+  type SelectedModel,
+  saveWorkspaceLastModel,
+} from "./useModelAvailability";
 
 export interface SessionManagerStreamOptions {
   provider: string;
@@ -83,7 +87,11 @@ export interface UseSessionManagerResult {
   /** Begins fetching a session's first transcript page on intent signals
    * (hover/focus) so the eventual select resolves instantly. */
   prefetchSession: (session: Session) => void;
-  createTask: (title: string, workspaceId: string) => Promise<Session>;
+  createTask: (
+    title: string,
+    workspaceId: string,
+    modelOverride?: SelectedModel
+  ) => Promise<Session>;
   messageActionsPending: boolean;
   retryMessage: (messageId: string) => Promise<void>;
   forkMessage: (messageId: string) => Promise<void>;
@@ -393,15 +401,7 @@ export function useSessionManager({
 
   // One availability rule for every prompt-sending path: the selected model
   // must be listed and its provider must be credentialed.
-  const selectedModelAvailable = Boolean(
-    selectedModel &&
-      models.some(
-        (model) =>
-          model.provider.toLowerCase() === selectedModel.provider.toLowerCase() &&
-          model.model === selectedModel.model &&
-          model.configured !== false
-      )
-  );
+  const selectedModelAvailable = Boolean(resolveWorkspaceLastModel(selectedModel, models));
 
   useEffect(() => {
     if (statusRef.current === "thinking" || statusRef.current === "acting") return;
@@ -495,6 +495,7 @@ export function useSessionManager({
 
       let effectiveSessionId = activeSessionId;
       let streamSessionId: string | null = effectiveSessionId;
+      let targetWorkspaceId = activeWorkspaceId;
       if (!activeSessionId) {
         const title = userMsg.content.slice(0, 50) + (userMsg.content.length > 50 ? "..." : "");
 
@@ -538,7 +539,11 @@ export function useSessionManager({
         const existing = sessions.find((session) => session.id === activeSessionId);
         const isLocalOnly = existing?.backendCreated === false;
         streamSessionId = isLocalOnly ? null : effectiveSessionId;
+        targetWorkspaceId = existing?.workspaceId ?? activeWorkspaceId;
         markSessionStatus(effectiveSessionId, "thinking");
+      }
+      if (targetWorkspaceId) {
+        saveWorkspaceLastModel(targetWorkspaceId, selectedModel);
       }
 
       try {
@@ -986,9 +991,10 @@ export function useSessionManager({
   }, [resetStream, setHistoryPending]);
 
   const createTask = useCallback(
-    async (title: string, workspaceId: string): Promise<Session> => {
+    async (title: string, workspaceId: string, modelOverride?: SelectedModel): Promise<Session> => {
       if (!title.trim() || !workspaceId) throw new Error("A task name and workspace are required.");
-      if (!selectedModel || !selectedModelAvailable) {
+      const candidate = modelOverride ?? selectedModel;
+      if (!candidate || !resolveWorkspaceLastModel(candidate, models)) {
         throw new Error("Select an available model before creating a task.");
       }
       const switchPromise = switchToWorkspace(workspaceId);
@@ -999,9 +1005,9 @@ export function useSessionManager({
       const record = await invoke<{ id: string }>("create_session", {
         title: title.trim(),
         workspaceId,
-        provider: selectedModel.provider,
-        model: selectedModel.model,
-        variant: selectedModel.variant ?? null,
+        provider: candidate.provider,
+        model: candidate.model,
+        variant: candidate.variant ?? null,
         agentId: agentId ?? null,
       });
       if (!record?.id) throw new Error("The task could not be saved. Try again.");
@@ -1009,15 +1015,16 @@ export function useSessionManager({
         id: record.id,
         title: title.trim(),
         workspaceId,
-        provider: selectedModel.provider,
-        model: selectedModel.model,
-        variant: selectedModel.variant ?? null,
+        provider: candidate.provider,
+        model: candidate.model,
+        variant: candidate.variant ?? null,
         agentId,
         messages: [],
         timestamp: new Date(),
         status: "idle",
         backendCreated: true,
       };
+      saveWorkspaceLastModel(workspaceId, candidate);
       onSessionsChange((previous) => [task, ...previous]);
       latestSelectedSessionRef.current = task.id;
       setActiveSessionId(task.id);
@@ -1027,14 +1034,7 @@ export function useSessionManager({
       setStatus("connected");
       return task;
     },
-    [
-      agentId,
-      onSessionsChange,
-      selectedModel,
-      selectedModelAvailable,
-      setHistoryPending,
-      switchToWorkspace,
-    ]
+    [agentId, models, onSessionsChange, selectedModel, setHistoryPending, switchToWorkspace]
   );
 
   const cursor = activeSessionId ? historyCursors[activeSessionId] : undefined;
