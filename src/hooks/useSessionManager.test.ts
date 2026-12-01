@@ -412,6 +412,25 @@ describe("useSessionManager", () => {
       });
     });
 
+    it("rejects an unavailable model override even when the active selection is valid", async () => {
+      const onSwitchWorkspace = vi.fn(async () => true);
+      const { result } = renderSessionManager({
+        activeWorkspaceId: "ws-current",
+        onSwitchWorkspace,
+      });
+
+      await expect(
+        result.current.createTask("Task", "ws-other", {
+          provider: "openai",
+          model: "gpt-99-removed",
+          variant: null,
+        })
+      ).rejects.toThrow("Select an available model before creating a task.");
+
+      expect(onSwitchWorkspace).not.toHaveBeenCalled();
+      expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "create_session")).toBe(false);
+    });
+
     it("creates a new session, sets activeSessionId, and adds the user message when sending without an active session", async () => {
       const { result } = renderSessionManager();
 

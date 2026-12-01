@@ -246,22 +246,32 @@ function AppShellContent() {
   const [workspaceArchivePolicy, setWorkspaceArchivePolicy] = useState<ArchivePolicy | null>(null);
   const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
   const [archivePolicySaving, setArchivePolicySaving] = useState(false);
+  const activeWorkspaceIdRef = useRef(activeWorkspace?.id);
+  activeWorkspaceIdRef.current = activeWorkspace?.id;
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const activeSessionRef = useRef<Session | undefined>(undefined);
+
   const handleModelVariantFallback = useCallback(
     (warning: ModelVariantWarningPayload) => {
       if (warning.kind !== "missing") return;
-      setSelectedModel((current) => {
-        if (
-          !current ||
-          !sameModelSelection(current, {
-            provider: warning.provider,
-            model: warning.model,
-            variant: warning.variant,
-          })
-        ) {
-          return current;
-        }
-        return { provider: current.provider, model: current.model, variant: null };
-      });
+      const expected = {
+        provider: warning.provider,
+        model: warning.model,
+        variant: warning.variant,
+      };
+      const current = selectedModelRef.current;
+      if (current && sameModelSelection(current, expected)) {
+        const fallback = { provider: current.provider, model: current.model, variant: null };
+        selectedModelRef.current = fallback;
+        const workspaceId = activeSessionRef.current?.workspaceId ?? activeWorkspaceIdRef.current;
+        if (workspaceId) saveWorkspaceLastModel(workspaceId, fallback);
+      }
+      setSelectedModel((prev) =>
+        prev && sameModelSelection(prev, expected)
+          ? { provider: prev.provider, model: prev.model, variant: null }
+          : prev
+      );
     },
     [setSelectedModel]
   );
@@ -791,11 +801,8 @@ function AppShellContent() {
   const activeSessionProvider = activeSession?.provider;
   const activeSessionModel = activeSession?.model;
   const activeSessionVariant = activeSession?.variant ?? null;
-  const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
   const sessionTitleUpdateChainRef = useRef<Promise<void> | null>(null);
-  const selectedModelRef = useRef(selectedModel);
-  selectedModelRef.current = selectedModel;
   const sessionTitle = activeSession?.title || "New session";
   const selectedModelId = selectedModel
     ? modelOptionId(selectedModel.provider, selectedModel.model)
@@ -838,11 +845,14 @@ function AppShellContent() {
   ]);
 
   // Restore the workspace's last used model for the draft view. Writes happen
-  // where a model is actually used (picker selection, task creation) — never
-  // here, or the write would clobber the memory before this read.
+  // where a model is actually used (picker selection, task creation, sending)
+  // — never here, or the write would clobber the memory before this read.
   const restoredWorkspaceRef = useRef<string | null>(null);
   useEffect(() => {
-    if (activeSessionId) return;
+    if (activeSessionId) {
+      restoredWorkspaceRef.current = null;
+      return;
+    }
     const workspaceId = activeWorkspace?.id;
     if (!workspaceId || models.length === 0) return;
     if (restoredWorkspaceRef.current === workspaceId) return;
@@ -870,6 +880,11 @@ function AppShellContent() {
         return;
       }
 
+      const restoredSelection = {
+        provider: previousSelection.provider,
+        model: previousSelection.model,
+        variant: previousSelection.variant ?? null,
+      };
       setSessions((prev) =>
         prev.map((item) =>
           item.id === sessionId && sameModelSelection(item, optimistic)
@@ -883,14 +898,12 @@ function AppShellContent() {
         )
       );
       setSelectedModel((current) =>
-        sameModelSelection(current, optimistic)
-          ? {
-              provider: previousSelection.provider,
-              model: previousSelection.model,
-              variant: previousSelection.variant ?? null,
-            }
-          : current
+        sameModelSelection(current, optimistic) ? restoredSelection : current
       );
+      const rollbackWorkspaceId = latestActiveSession.workspaceId ?? activeWorkspaceIdRef.current;
+      if (rollbackWorkspaceId) {
+        saveWorkspaceLastModel(rollbackWorkspaceId, restoredSelection);
+      }
     },
     [setSelectedModel]
   );

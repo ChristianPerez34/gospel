@@ -500,6 +500,7 @@ export function useSessionManager({
 
       let effectiveSessionId = activeSessionId;
       let streamSessionId: string | null = effectiveSessionId;
+      let targetWorkspaceId = activeWorkspaceId;
       if (!activeSessionId) {
         const title = userMsg.content.slice(0, 50) + (userMsg.content.length > 50 ? "..." : "");
 
@@ -543,7 +544,11 @@ export function useSessionManager({
         const existing = sessions.find((session) => session.id === activeSessionId);
         const isLocalOnly = existing?.backendCreated === false;
         streamSessionId = isLocalOnly ? null : effectiveSessionId;
+        targetWorkspaceId = existing?.workspaceId ?? activeWorkspaceId;
         markSessionStatus(effectiveSessionId, "thinking");
+      }
+      if (targetWorkspaceId) {
+        saveWorkspaceLastModel(targetWorkspaceId, selectedModel);
       }
 
       try {

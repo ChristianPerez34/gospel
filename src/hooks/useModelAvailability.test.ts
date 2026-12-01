@@ -149,7 +149,10 @@ describe("useModelAvailability", () => {
 });
 
 describe("workspace last model", () => {
+  let originalLocalStorage: PropertyDescriptor | undefined;
+
   beforeEach(() => {
+    originalLocalStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
     const store = new Map<string, string>();
     Object.defineProperty(window, "localStorage", {
       value: {
@@ -167,8 +170,36 @@ describe("workspace last model", () => {
     });
   });
 
+  afterEach(() => {
+    if (originalLocalStorage) {
+      Object.defineProperty(window, "localStorage", originalLocalStorage);
+    } else {
+      delete (window as { localStorage?: unknown }).localStorage;
+    }
+  });
+
   it("returns null when no model was remembered for the workspace", () => {
     expect(getWorkspaceLastModel("ws-1")).toBeNull();
+  });
+
+  it("ignores non-object, empty, prototype, and extra fields from localStorage", () => {
+    window.localStorage.setItem("gospel.workspaceLastModel", JSON.stringify([]));
+    expect(getWorkspaceLastModel("0")).toBeNull();
+    expect(getWorkspaceLastModel("toString")).toBeNull();
+
+    window.localStorage.setItem(
+      "gospel.workspaceLastModel",
+      JSON.stringify({
+        "ws-empty": { provider: "", model: "gpt-4o", variant: null },
+        "ws-extra": { provider: "openai", model: "gpt-4o", variant: null, extra: "drop-me" },
+      })
+    );
+    expect(getWorkspaceLastModel("ws-empty")).toBeNull();
+    expect(getWorkspaceLastModel("ws-extra")).toEqual({
+      provider: "openai",
+      model: "gpt-4o",
+      variant: null,
+    });
   });
 
   it("round-trips the last model per workspace", () => {
@@ -210,18 +241,27 @@ describe("workspace last model", () => {
     ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });
   });
 
-  it("matches providers case-insensitively and drops unknown variants", () => {
+  it("matches providers case-insensitively and drops unknown or deprecated variants", () => {
     const available: AvailableModel[] = [
       {
         provider: "openai",
         model: "gpt-4o",
-        variants: [{ id: "v1", name: "V1", description: "" }],
+        variants: [
+          { id: "v1", name: "V1", description: "" },
+          { id: "v-old", name: "Legacy", description: "", deprecated: true },
+        ],
       },
     ];
 
     expect(
       resolveWorkspaceLastModel(
         { provider: "OpenAI", model: "gpt-4o", variant: "missing" },
+        available
+      )
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });
+    expect(
+      resolveWorkspaceLastModel(
+        { provider: "OpenAI", model: "gpt-4o", variant: "v-old" },
         available
       )
     ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });

@@ -40,11 +40,13 @@ const WORKSPACE_LAST_MODEL_KEY = "gospel.workspaceLastModel";
 type StoredModelMap = Record<string, SelectedModel>;
 
 function isStoredModel(value: unknown): value is SelectedModel {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const candidate = value as Partial<SelectedModel>;
   return (
     typeof candidate.provider === "string" &&
+    candidate.provider.length > 0 &&
     typeof candidate.model === "string" &&
+    candidate.model.length > 0 &&
     (candidate.variant === undefined ||
       candidate.variant === null ||
       typeof candidate.variant === "string")
@@ -52,37 +54,43 @@ function isStoredModel(value: unknown): value is SelectedModel {
 }
 
 function readWorkspaceLastModels(): StoredModelMap {
-  if (typeof window === "undefined") return {};
+  const empty = Object.create(null) as StoredModelMap;
+  if (typeof window === "undefined") return empty;
   try {
     const raw = window.localStorage.getItem(WORKSPACE_LAST_MODEL_KEY);
-    if (!raw) return {};
+    if (!raw) return empty;
     const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return {};
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return empty;
     const entries = Object.entries(parsed as Record<string, unknown>);
-    const next: StoredModelMap = {};
+    const next = Object.create(null) as StoredModelMap;
     for (const [workspaceId, stored] of entries) {
-      if (isStoredModel(stored)) next[workspaceId] = { ...stored, variant: stored.variant ?? null };
+      if (isStoredModel(stored)) {
+        next[workspaceId] = {
+          provider: stored.provider,
+          model: stored.model,
+          variant: stored.variant ?? null,
+        };
+      }
     }
     return next;
   } catch {
-    return {};
+    return empty;
   }
 }
 
 export function getWorkspaceLastModel(workspaceId: string): SelectedModel | null {
+  if (!workspaceId) return null;
   return readWorkspaceLastModels()[workspaceId] ?? null;
 }
 
 export function saveWorkspaceLastModel(workspaceId: string, selection: SelectedModel): void {
   if (typeof window === "undefined" || !workspaceId) return;
   try {
-    const next = {
-      ...readWorkspaceLastModels(),
-      [workspaceId]: {
-        provider: selection.provider,
-        model: selection.model,
-        variant: selection.variant ?? null,
-      },
+    const next = readWorkspaceLastModels();
+    next[workspaceId] = {
+      provider: selection.provider,
+      model: selection.model,
+      variant: selection.variant ?? null,
     };
     window.localStorage.setItem(WORKSPACE_LAST_MODEL_KEY, JSON.stringify(next));
   } catch {
@@ -108,7 +116,9 @@ export function resolveWorkspaceLastModel(
   );
   if (!match) return null;
   const variant =
-    stored.variant && match.variants?.some((v) => v.id === stored.variant) ? stored.variant : null;
+    stored.variant && match.variants?.some((v) => v.id === stored.variant && !v.deprecated)
+      ? stored.variant
+      : null;
   return { provider: match.provider, model: match.model, variant };
 }
 

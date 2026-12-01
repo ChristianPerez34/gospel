@@ -1212,5 +1212,203 @@ describe("AppShell task flow", () => {
         variant: null,
       });
     });
+
+    it("restores ws-1's remembered model when returning after viewing a session in ws-2", async () => {
+      let activeWorkspace = sampleWorkspace;
+      const workspaces = [sampleWorkspace, otherWorkspace];
+      const otherSession = {
+        id: "other-ws-session",
+        title: "Other workspace task",
+        provider: "openai",
+        model: "gpt-4o",
+        status: "active",
+        workspace_id: otherWorkspace.id,
+        updated_at: "2026-11-01 15:18:26",
+      };
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "get_model_availability") return twoModelAvailability;
+        if (cmd === "list_sessions") {
+          const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+          return workspaceId === otherWorkspace.id ? [otherSession] : [];
+        }
+        if (cmd === "get_session") {
+          return {
+            session_id: otherSession.id,
+            messages: [],
+            total_messages: 0,
+            transcript_start: 0,
+          };
+        }
+        if (cmd === "create_session") return { id: "returned-ws1-task" };
+        return handleCommonInvoke(cmd, args, {
+          workspaces,
+          getActiveWorkspace: () => activeWorkspace,
+          setActiveWorkspace: (id) => {
+            activeWorkspace =
+              workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
+          },
+        });
+      });
+      seedMemory({
+        "ws-1": { provider: "anthropic", model: "claude-sonnet", variant: null },
+      });
+
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
+          sampleWorkspace.name
+        )
+      );
+
+      // Open a session belonging to ws-2 (which switches active workspace to ws-2).
+      const overview = screen.getByRole("main", { name: "Command center" });
+      await act(async () => {
+        fireEvent.click(
+          await within(overview).findByRole("button", {
+            name: "Open Other workspace task in Other Workspace",
+          })
+        );
+      });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
+          otherWorkspace.name
+        )
+      );
+
+      // Switch back to ws-1 and start a new task; ws-1's remembered model should restore.
+      fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+      const ws1Button = await screen.findByRole("button", { name: /^Test Workspace/ });
+      await act(async () => {
+        fireEvent.click(ws1Button);
+      });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
+          sampleWorkspace.name
+        )
+      );
+
+      fireEvent.click(
+        within(screen.getByTestId("task-rail")).getByRole("button", { name: "New task" })
+      );
+      await waitFor(() =>
+        expect(
+          (screen.getByRole("button", { name: "Continue to chat" }) as HTMLButtonElement).disabled
+        ).toBe(false)
+      );
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(
+          "create_session",
+          expect.objectContaining({
+            workspaceId: "ws-1",
+            provider: "anthropic",
+            model: "claude-sonnet",
+          })
+        )
+      );
+      expect(readMemory()["ws-1"]).toEqual({
+        provider: "anthropic",
+        model: "claude-sonnet",
+        variant: null,
+      });
+    });
+
+    it("uses the target workspace's remembered model from NewTaskForm without clobbering the source workspace", async () => {
+      let activeWorkspace = sampleWorkspace;
+      const workspaces = [sampleWorkspace, otherWorkspace];
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "get_model_availability") return twoModelAvailability;
+        if (cmd === "create_session") return { id: "picker-other-ws-task" };
+        return handleCommonInvoke(cmd, args, {
+          workspaces,
+          getActiveWorkspace: () => activeWorkspace,
+          setActiveWorkspace: (id) => {
+            activeWorkspace =
+              workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
+          },
+        });
+      });
+      seedMemory({
+        "ws-1": { provider: "openai", model: "gpt-4o", variant: null },
+        "ws-2": { provider: "anthropic", model: "claude-sonnet", variant: null },
+      });
+
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      fireEvent.click(screen.getByRole("combobox", { name: "Workspace" }));
+      fireEvent.click(await screen.findByRole("option", { name: /Other Workspace/ }));
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(
+          "create_session",
+          expect.objectContaining({
+            workspaceId: "ws-2",
+            provider: "anthropic",
+            model: "claude-sonnet",
+          })
+        )
+      );
+      expect(readMemory()["ws-1"]).toEqual({
+        provider: "openai",
+        model: "gpt-4o",
+        variant: null,
+      });
+      expect(readMemory()["ws-2"]).toEqual({
+        provider: "anthropic",
+        model: "claude-sonnet",
+        variant: null,
+      });
+    });
+
+    it("rolls back workspace last model memory when update_session_model_selection fails", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "get_model_availability") return twoModelAvailability;
+        if (cmd === "create_session") return { id: "rollback-model-task" };
+        if (cmd === "update_session_model_selection") {
+          throw new Error("save failed");
+        }
+        return handleCommonInvoke(cmd, args);
+      });
+      seedMemory({
+        "ws-1": { provider: "openai", model: "gpt-4o", variant: null },
+      });
+
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      await screen.findByRole("textbox", { name: "Message input" });
+
+      fireEvent.click(screen.getByRole("button", { name: "Select model" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("option", { name: /claude-sonnet/ }));
+      });
+
+      await waitFor(() => expect(screen.getByText(/Failed to update session model/)).toBeDefined());
+      expect(readMemory()["ws-1"]).toEqual({
+        provider: "openai",
+        model: "gpt-4o",
+        variant: null,
+      });
+    });
   });
 });
