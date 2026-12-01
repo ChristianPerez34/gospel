@@ -7,7 +7,6 @@ import {
   holdRailLayout,
   nextSessionNeedingYou,
   railOrder,
-  rankSessionsByActivity,
   type SessionActivityInput,
   type SessionActivityMap,
   sessionActivityPreview,
@@ -125,33 +124,64 @@ describe("buildRailLayout", () => {
     approval: { state: "needs-approval", needsYou: true },
   };
 
-  it("puts approvals, then replies, then running sessions above the project groups", () => {
+  it("puts approvals, then replies, then running sessions above recent sessions", () => {
     const layout = buildRailLayout(sessions, activity);
 
     expect(ids(layout.needsYou)).toEqual(["approval", "reply"]);
     expect(ids(layout.running)).toEqual(["run"]);
-    expect(layout.projects.map((group) => [group.key, ids(group.items)])).toEqual([
-      ["ws-2", ["idle-2", "idle-3"]],
-      ["ws-1", ["idle-1"]],
-    ]);
+    expect(ids(layout.recent)).toEqual(["idle-2", "idle-1", "idle-3"]);
     expect(ids(railOrder(layout))).toEqual([
       "approval",
       "reply",
       "run",
       "idle-2",
-      "idle-3",
       "idle-1",
+      "idle-3",
     ]);
   });
 
-  it("ranks sessions for the palette without grouping the rest by project", () => {
-    expect(ids(rankSessionsByActivity(sessions, activity))).toEqual([
-      "approval",
-      "reply",
-      "run",
-      "idle-2",
-      "idle-1",
-      "idle-3",
+  it("sorts every section newest first and puts invalid timestamps last", () => {
+    const at = (time: string) => new Date(`2026-01-01T${time}:00Z`);
+    const timedSessions = [
+      { ...makeSession("idle-old"), timestamp: at("09:00") },
+      { ...makeSession("approval-new"), timestamp: at("10:04") },
+      { ...makeSession("run-old"), timestamp: at("09:45") },
+      { ...makeSession("failed-seen"), timestamp: at("10:02") },
+      { ...makeSession("idle-new"), timestamp: at("10:00") },
+      { ...makeSession("approval-old"), timestamp: at("09:30") },
+      { ...makeSession("run-new"), timestamp: at("10:03") },
+      { ...makeSession("invalid-1"), timestamp: new Date("not a date") },
+      { ...makeSession("invalid-2"), timestamp: new Date("still invalid") },
+    ];
+    const timedActivity: SessionActivityMap = {
+      "approval-new": { state: "needs-approval", needsYou: true },
+      "approval-old": { state: "needs-approval", needsYou: true },
+      "run-new": { state: "running", needsYou: false },
+      "run-old": { state: "running", needsYou: false },
+      "failed-seen": { state: "failed", needsYou: false },
+    };
+
+    const layout = buildRailLayout(timedSessions, timedActivity);
+
+    expect(ids(layout.needsYou)).toEqual(["approval-new", "approval-old"]);
+    expect(ids(layout.running)).toEqual(["run-new", "run-old"]);
+    expect(ids(layout.recent)).toEqual([
+      "failed-seen",
+      "idle-new",
+      "idle-old",
+      "invalid-1",
+      "invalid-2",
+    ]);
+    expect(ids(railOrder(layout))).toEqual([
+      "approval-new",
+      "approval-old",
+      "run-new",
+      "run-old",
+      "failed-seen",
+      "idle-new",
+      "idle-old",
+      "invalid-1",
+      "invalid-2",
     ]);
   });
 });
@@ -159,17 +189,28 @@ describe("buildRailLayout", () => {
 describe("holdRailLayout", () => {
   it("keeps the held order while the same sessions are present", () => {
     const a = makeSession("a");
-    const b = makeSession("b");
-    const held = buildRailLayout([a, b], { a: { state: "running", needsYou: false } });
-    const next = buildRailLayout([{ ...a, title: "Renamed" }, b], {
-      a: { state: "new-reply", needsYou: true },
-    });
+    const b = { ...makeSession("b"), timestamp: new Date("2026-01-01T09:00:00Z") };
+    const c = { ...makeSession("c"), timestamp: new Date("2026-01-01T08:00:00Z") };
+    const held = buildRailLayout([a, b, c], { a: { state: "running", needsYou: false } });
+    const next = buildRailLayout(
+      [
+        { ...a, title: "Renamed" },
+        { ...b, title: "Recent renamed" },
+        { ...c, title: "Bumped recent", timestamp: new Date("2026-01-01T11:00:00Z") },
+      ],
+      {
+        a: { state: "new-reply", needsYou: true },
+      }
+    );
 
     const kept = holdRailLayout(held, next);
 
     expect(ids(kept.needsYou)).toEqual([]);
     expect(ids(kept.running)).toEqual(["a"]);
     expect(kept.running[0]?.title).toBe("Renamed");
+    expect(ids(kept.recent)).toEqual(["b", "c"]);
+    expect(kept.recent[0]?.title).toBe("Recent renamed");
+    expect(kept.recent[1]?.title).toBe("Bumped recent");
   });
 
   it("releases the hold when a session is added or removed", () => {

@@ -116,8 +116,6 @@ export function TaskRail({
   // what the rail shows, including while a pointer hold freezes the order.
   const needsYouCount = layout.needsYou.length;
   const runningCount = layout.running.length;
-  const showProjectInSections = new Set(sessions.map((s) => s.workspaceId ?? "")).size > 1;
-
   useTicker(collapsed ? null : runningCount > 0 ? 1000 : 30_000);
 
   useEffect(() => {
@@ -145,7 +143,7 @@ export function TaskRail({
     .filter(Boolean)
     .join(", ");
 
-  const renderRow = (session: Session, inStatusSection: boolean) => {
+  const renderRow = (session: Session) => {
     const activity = activityFor(activityBySession, session.id);
     const isActive = !overviewOpen && session.id === activeSessionId;
     const title = session.title || "Untitled";
@@ -177,12 +175,8 @@ export function TaskRail({
             )}
             <span className="task-rail-meta">
               <span className="task-rail-state">{stateLine(session, activity, now)}</span>
-              {inStatusSection && showProjectInSections && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="task-rail-meta-project">{project}</span>
-                </>
-              )}
+              <span aria-hidden="true">·</span>
+              <span className="task-rail-meta-project">{project}</span>
             </span>
           </span>
         </button>
@@ -190,17 +184,22 @@ export function TaskRail({
     );
   };
 
-  const renderStatusSection = (kind: "needs-you" | "running", label: string, items: Session[]) => {
+  const renderSection = (label: string, items: Session[], kind?: "needs-you" | "running") => {
     if (items.length === 0) return null;
     return (
       <section className="task-rail-group">
-        <header className={`task-rail-group-head is-${kind}`}>
-          <span className="task-rail-group-dot" aria-hidden="true" />
+        <header className={kind ? `task-rail-group-head is-${kind}` : "task-rail-group-head"}>
+          {kind && <span className="task-rail-group-dot" aria-hidden="true" />}
           <span className="task-rail-group-name">{label}</span>
-          <span className="task-rail-group-count">{items.length}</span>
+          <span
+            className="task-rail-group-count"
+            title={`${items.length} ${items.length === 1 ? "task" : "tasks"}`}
+          >
+            {items.length}
+          </span>
         </header>
         <ul className="task-rail-rows" aria-label={label}>
-          {items.map((session) => renderRow(session, true))}
+          {items.map((session) => renderRow(session))}
         </ul>
       </section>
     );
@@ -273,27 +272,9 @@ export function TaskRail({
             {search ? "No tasks match." : "Your tasks will appear here."}
           </div>
         )}
-        {renderStatusSection("needs-you", "Needs you", layout.needsYou)}
-        {renderStatusSection("running", "Running", layout.running)}
-        {layout.projects.map((group) => (
-          <section key={group.key || "unscoped"} className="task-rail-group">
-            <header
-              className="task-rail-group-head"
-              title={projectPath(group.key) ?? projectLabel(group.key)}
-            >
-              <span className="task-rail-group-name">{projectLabel(group.key)}</span>
-              {group.key === activeWorkspaceId && (
-                <span className="task-rail-project-active">active</span>
-              )}
-              <span className="task-rail-group-count" title={`${group.items.length} tasks`}>
-                {group.items.length}
-              </span>
-            </header>
-            <ul className="task-rail-rows" aria-label={projectLabel(group.key)}>
-              {group.items.map((session) => renderRow(session, false))}
-            </ul>
-          </section>
-        ))}
+        {renderSection("Needs you", layout.needsYou, "needs-you")}
+        {renderSection("Running", layout.running, "running")}
+        {renderSection("Recent", layout.recent)}
       </div>
 
       <div className="task-rail-footer">

@@ -1,71 +1,11 @@
 use crate::text_utils::truncate_text_bytes;
 use rig::completion::message::{AssistantContent, Message, ToolResultContent, UserContent};
-use std::collections::HashMap;
-use std::sync::Mutex;
 
-const MAX_CONVERSATIONS: usize = 50;
-const MAX_MESSAGES_PER_CONVERSATION: usize = 50;
-const MAX_HISTORY_BYTES: usize = 64 * 1024;
-const MAX_TOOL_RESULT_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_MESSAGES_PER_CONVERSATION: usize = 50;
+pub(crate) const MAX_HISTORY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TOOL_RESULT_BYTES: usize = 8 * 1024;
 
-pub struct ConversationStore {
-    conversations: HashMap<String, Vec<Message>>,
-    access_order: Vec<String>,
-}
-
-impl ConversationStore {
-    pub fn new() -> Self {
-        Self {
-            conversations: HashMap::new(),
-            access_order: Vec::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn get_history(&mut self, session_id: &str) -> Vec<Message> {
-        self.get_history_if_present(session_id).unwrap_or_default()
-    }
-
-    pub fn get_history_if_present(&mut self, session_id: &str) -> Option<Vec<Message>> {
-        let history = self.conversations.get(session_id)?.clone();
-        if let Some(pos) = self.access_order.iter().position(|id| id == session_id) {
-            self.access_order.remove(pos);
-        }
-        self.access_order.push(session_id.to_string());
-        Some(history)
-    }
-
-    pub fn seed_history(&mut self, session_id: &str, messages: Vec<Message>) {
-        if !self.conversations.contains_key(session_id) {
-            self.store_history(session_id, messages);
-        }
-    }
-
-    pub fn store_history(&mut self, session_id: &str, new_messages: Vec<Message>) {
-        if !self.conversations.contains_key(session_id)
-            && self.conversations.len() >= MAX_CONVERSATIONS
-        {
-            if let Some(evict_id) = self.access_order.first().cloned() {
-                self.conversations.remove(&evict_id);
-                self.access_order.remove(0);
-            }
-        }
-
-        if let Some(pos) = self.access_order.iter().position(|id| id == session_id) {
-            self.access_order.remove(pos);
-        }
-        self.access_order.push(session_id.to_string());
-
-        let new_messages = prune_history_for_storage(new_messages);
-        let entry = self
-            .conversations
-            .entry(session_id.to_string())
-            .or_default();
-        *entry = new_messages;
-    }
-}
-
-fn prune_history_for_storage(mut messages: Vec<Message>) -> Vec<Message> {
+pub(crate) fn prune_history_for_storage(mut messages: Vec<Message>) -> Vec<Message> {
     for message in &mut messages {
         truncate_tool_result_text(message);
     }
@@ -211,26 +151,45 @@ fn truncate_text_payload(text: &mut String, reduce_by: usize) -> bool {
     true
 }
 
-fn serialized_history_bytes(messages: &[Message]) -> usize {
+pub(crate) fn serialized_history_bytes(messages: &[Message]) -> usize {
     serde_json::to_vec(messages)
         .map(|bytes| bytes.len())
         .unwrap_or(usize::MAX)
 }
 
-pub struct ConversationState {
-    pub store: Mutex<ConversationStore>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::completion::message::{AssistantMessage, CallId, ToolCall, ToolFunction, ToolName};
+    use rig::completion::message::{AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent};
+
+    /// The cache died with the Conversation deepening; what these tests exercise
+    /// is purely the pruning pipeline that ran inside it. This harness is a
+    /// trivial passthrough so the cases survive verbatim.
+    struct PruneOnlyStore(Vec<Message>);
+
+    impl PruneOnlyStore {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        fn store_history(&mut self, _session_id: &str, messages: Vec<Message>) {
+            self.0 = prune_history_for_storage(messages);
+        }
+
+        fn get_history(&mut self, _session_id: &str) -> Vec<Message> {
+            self.0.clone()
+        }
+
+        fn get_history_if_present(&mut self, _session_id: &str) -> Option<Vec<Message>> {
+            Some(self.0.clone())
+        }
+    }
 
     fn make_user_message(text: &str) -> Message {
         Message::user(text)
     }
 
-    fn make_tool_result_message(id: &str, text: &str) -> Message {
+fn make_tool_result_message(id: &str, text: &str) -> Message {
         Message::tool_result(
             CallId::from_wire(id),
             ToolName::new("read_file").unwrap(),
@@ -238,7 +197,7 @@ mod tests {
         )
     }
 
-    fn make_tool_call_message(id: &str) -> Message {
+fn make_tool_call_message(id: &str) -> Message {
         Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
             ToolCall {
                 id: CallId::from_wire(id),
@@ -251,11 +210,11 @@ mod tests {
         )]))
     }
 
-    fn make_assistant_message(text: &str) -> Message {
+fn make_assistant_message(text: &str) -> Message {
         Message::assistant(text)
     }
 
-    fn make_tool_calls_message(ids: &[&str]) -> Message {
+fn make_tool_calls_message(ids: &[&str]) -> Message {
         Message::Assistant(AssistantMessage::new(
             ids.iter()
                 .map(|id| {
@@ -274,7 +233,7 @@ mod tests {
 
     #[test]
     fn count_pruning_never_splits_a_multi_call_batch() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         // 52 messages: the count cap would cut between the two results.
         let mut messages = vec![
             make_tool_calls_message(&["a", "b"]),
@@ -295,9 +254,9 @@ mod tests {
         assert_eq!(history[0], make_user_message("request 0"));
     }
 
-    #[test]
+#[test]
     fn byte_pruning_keeps_tool_calls_paired() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let payload = "x".repeat(MAX_TOOL_RESULT_BYTES - 512);
         let mut messages = Vec::new();
         for i in 0..15 {
@@ -316,9 +275,9 @@ mod tests {
         assert!(rig::conversation::pairing::validate(&history).is_ok());
     }
 
-    #[test]
+#[test]
     fn pruning_drops_history_made_only_of_orphaned_results() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         store.store_history(
             "s1",
             vec![
@@ -329,39 +288,10 @@ mod tests {
 
         assert_eq!(store.get_history_if_present("s1"), Some(Vec::new()));
     }
-    #[test]
-    fn store_replaces_history() {
-        let mut store = ConversationStore::new();
-        let msgs1 = vec![make_user_message("hello"), make_assistant_message("hi")];
-        store.store_history("s1", msgs1.clone());
-        let msgs2 = vec![
-            make_user_message("hello"),
-            make_assistant_message("hi"),
-            make_user_message("how are you"),
-        ];
-        store.store_history("s1", msgs2.clone());
-        let retrieved = store.get_history("s1");
-        assert_eq!(retrieved.len(), 3);
-        assert_eq!(retrieved[2], make_user_message("how are you"));
-    }
 
-    #[test]
-    fn lru_eviction_removes_oldest() {
-        let mut store = ConversationStore::new();
-        for i in 0..51 {
-            store.store_history(
-                &format!("s{}", i),
-                vec![make_user_message(&format!("msg {}", i))],
-            );
-        }
-        assert_eq!(store.conversations.len(), 50);
-        assert!(!store.conversations.contains_key("s0"));
-        assert!(store.conversations.contains_key("s50"));
-    }
-
-    #[test]
+#[test]
     fn message_cap_drops_oldest() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let mut msgs = vec![];
         for i in 0..60 {
             msgs.push(make_user_message(&format!("msg {}", i)));
@@ -371,9 +301,9 @@ mod tests {
         assert_eq!(retrieved.len(), 50);
     }
 
-    #[test]
+#[test]
     fn large_tool_results_are_truncated_before_storage() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let oversized = "a".repeat(MAX_TOOL_RESULT_BYTES * 2);
         store.store_history(
             "s1",
@@ -398,9 +328,9 @@ mod tests {
         assert!(text.text.contains("[truncated]"));
     }
 
-    #[test]
+#[test]
     fn byte_cap_drops_oldest_messages() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let large = "x".repeat(20 * 1024);
         let messages = vec![
             make_user_message(&format!("one-{large}")),
@@ -420,9 +350,9 @@ mod tests {
         );
     }
 
-    #[test]
+#[test]
     fn byte_cap_truncates_single_oversized_user_message() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let large = "x".repeat(MAX_HISTORY_BYTES * 2);
 
         store.store_history("s1", vec![make_user_message(&large)]);
@@ -441,11 +371,11 @@ mod tests {
         assert!(text.text.len() < large.len());
     }
 
-    #[test]
+#[test]
     fn large_json_tool_result_is_demoted_and_truncated_before_storage() {
         use rig::completion::message::ToolResult;
 
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let large = serde_json::json!({"output": "x".repeat(MAX_HISTORY_BYTES * 2)});
         let result = Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
@@ -473,72 +403,9 @@ mod tests {
         assert!(text.text.contains("[truncated]"));
     }
 
-    #[test]
-    fn access_order_updates_on_get() {
-        let mut store = ConversationStore::new();
-        store.store_history("s1", vec![make_user_message("a")]);
-        store.store_history("s2", vec![make_user_message("b")]);
-        let _ = store.get_history("s1");
-        store.store_history("s3", vec![make_user_message("c")]);
-        for i in 4..52 {
-            store.store_history(
-                &format!("s{}", i),
-                vec![make_user_message(&format!("m{}", i))],
-            );
-        }
-        assert!(!store.conversations.contains_key("s2"));
-        assert!(store.conversations.contains_key("s1"));
-    }
-
-    #[test]
-    fn export_conversation_round_trips() {
-        let mut store = ConversationStore::new();
-        let original = vec![
-            make_user_message("hello"),
-            make_assistant_message("hi there"),
-        ];
-        store.store_history("export-test", original.clone());
-
-        let json = serde_json::to_string_pretty(&store.get_history("export-test")).unwrap();
-        let restored: Vec<Message> = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(restored, original);
-    }
-
-    #[test]
-    fn export_conversation_not_found() {
-        let mut store = ConversationStore::new();
-        let history = store.get_history("non-existent-session");
-        assert!(history.is_empty());
-    }
-
-    #[test]
-    fn seeding_history_does_not_replace_a_newer_or_intentionally_empty_entry() {
-        let mut store = ConversationStore::new();
-        store.seed_history("fresh", vec![make_user_message("persisted")]);
-        assert_eq!(
-            store.get_history("fresh"),
-            vec![make_user_message("persisted")]
-        );
-        store.store_history("fresh", vec![make_user_message("newer")]);
-        store.seed_history("fresh", vec![make_user_message("stale")]);
-        assert_eq!(store.get_history("fresh"), vec![make_user_message("newer")]);
-        store.store_history("empty", Vec::new());
-        store.seed_history("empty", vec![make_user_message("stale")]);
-        assert_eq!(store.get_history_if_present("empty"), Some(Vec::new()));
-    }
-
-    #[test]
-    fn history_lookup_distinguishes_missing_from_stored_empty() {
-        let mut store = ConversationStore::new();
-        assert_eq!(store.get_history_if_present("missing"), None);
-        store.store_history("empty", Vec::new());
-        assert_eq!(store.get_history_if_present("empty"), Some(Vec::new()));
-    }
-
-    #[test]
+#[test]
     fn pruning_repairs_orphaned_tool_results_and_keeps_user_text() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         store.store_history(
             "s1",
             vec![
@@ -560,9 +427,9 @@ mod tests {
         assert!(rig::conversation::pairing::validate(&history).is_ok());
     }
 
-    #[test]
+#[test]
     fn count_pruning_keeps_tool_calls_paired() {
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let mut messages = vec![
             make_user_message("old request"),
             make_tool_call_message("old-call"),
@@ -580,11 +447,11 @@ mod tests {
         assert!(rig::conversation::pairing::validate(&history).is_ok());
     }
 
-    #[test]
+#[test]
     fn oversized_assistant_reasoning_is_truncated_under_history_cap() {
         use rig::completion::message::Reasoning;
 
-        let mut store = ConversationStore::new();
+        let mut store = PruneOnlyStore::new();
         let large = "z".repeat(MAX_HISTORY_BYTES * 2);
         let message = Message::from(AssistantContent::Reasoning(Reasoning::new(large)));
 

@@ -10,8 +10,9 @@ use crate::session_store::SessionNote;
 use crate::skills::{self, RunSkillScriptTool, Skill};
 use crate::subagent::{SubagentKind, SubagentStep};
 use crate::trace;
+use crate::trace::observable_tool_arguments;
 use crate::verification::{VerificationResult, VerificationStatus};
-use rig::completion::message::{AssistantContent, Message, ToolResultContent, UserContent};
+use rig::completion::message::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -19,6 +20,14 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
 };
+
+use crate::conversation::transcript::{FailedTurn, EMPTY_RESPONSE_FALLBACK};
+#[cfg(test)]
+use crate::conversation::transcript::{
+    failure_turn_persistence, merge_display_transcripts, successful_turn_persistence,
+};
+#[cfg(test)]
+use crate::conversation::transcript::build_display_transcript;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokedSkillRequest {
@@ -51,10 +60,12 @@ pub struct StreamingTurnRequest {
 pub type SessionTurnFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub struct StreamingTurnDependencies<'a> {
+    /// The concrete Session Store backing the Conversation. `None` only in
+    /// degraded/local-only operation, where nothing is persisted.
+    pub store: Option<&'a crate::session_store::SessionStore>,
     pub workspace: &'a dyn SessionTurnWorkspace,
     pub credentials: &'a dyn SessionTurnCredentials,
     pub sessions: &'a dyn SessionTurnSessions,
-    pub conversation: &'a dyn SessionTurnConversation,
     pub skills: &'a dyn SessionTurnSkills,
     pub agents: &'a dyn SessionTurnAgents,
     pub llm: &'a dyn SessionTurnLlm,
@@ -82,15 +93,6 @@ pub trait SessionTurnSessions: Send + Sync {
 
     fn unresolved_notes(&self, session_id: &str) -> Vec<SessionNote>;
 
-    fn persisted_snapshot(&self, session_id: &str) -> Option<SessionSnapshot>;
-
-    fn persist_turn(
-        &self,
-        session_id: &str,
-        display_transcript: &str,
-        model_history: Option<&str>,
-    ) -> Result<(), String>;
-
     fn update_model_selection(
         &self,
         session_id: &str,
@@ -99,57 +101,6 @@ pub trait SessionTurnSessions: Send + Sync {
         variant: Option<&str>,
     ) -> Result<(), String>;
 
-    fn update_status(&self, session_id: &str, status: &str) -> Result<(), String>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionSnapshot {
-    pub display_transcript: String,
-    pub model_history: Option<String>,
-}
-
-pub trait SessionTurnConversation: Send + Sync {
-    /// `None` means the session has no in-memory entry, not an empty history.
-    fn cached_history(&self, session_id: &str) -> Option<Vec<Message>>;
-    fn store_history(&self, session_id: &str, history: Vec<Message>);
-}
-
-/// Shown and persisted when a completed chat turn has no assistant text.
-pub const EMPTY_RESPONSE_FALLBACK: &str = "The agent ended this turn without a text response.";
-
-/// The in-memory Model History for a session, rehydrated from the persisted
-/// snapshot when the cache has no entry (e.g. after eviction or restart).
-pub fn load_chat_history(
-    sessions: &dyn SessionTurnSessions,
-    conversation: &dyn SessionTurnConversation,
-    session_id: Option<&str>,
-) -> Vec<Message> {
-    let Some(sid) = session_id else {
-        return Vec::new();
-    };
-    if let Some(history) = conversation.cached_history(sid) {
-        return history;
-    }
-    let Some(raw) = sessions
-        .persisted_snapshot(sid)
-        .and_then(|snapshot| snapshot.model_history)
-    else {
-        return Vec::new();
-    };
-    match crate::model_history::parse_model_history(&raw) {
-        Ok(history) => {
-            conversation.store_history(sid, history);
-            conversation.cached_history(sid).unwrap_or_default()
-        }
-        Err(error) => {
-            tracing::warn!(
-                "Failed to parse model history for session {}: {}",
-                sid,
-                error
-            );
-            Vec::new()
-        }
-    }
 }
 
 pub trait SessionTurnSkills: Send + Sync {
@@ -468,11 +419,15 @@ pub async fn run_streaming_turn(
             .map_err(|e| LlmError::ProviderError(e).to_dto())?;
     }
 
-    let chat_history = load_chat_history(
-        deps.sessions,
-        deps.conversation,
-        request.session_id.as_deref(),
-    );
+    let chat_history = request
+        .session_id
+        .as_deref()
+        .and_then(|sid| {
+            deps.store.map(|store| {
+                crate::conversation::Conversation::for_session(store, sid).continuation()
+            })
+        })
+        .unwrap_or_default();
 
     let all_skills = deps.skills.load_skills(workspace_path.as_deref());
     let session_agent = match request.agent_id.as_deref() {
@@ -761,35 +716,20 @@ pub async fn run_streaming_turn(
                 .trim()
                 .is_empty()
                 .then_some(EMPTY_RESPONSE_FALLBACK);
-            if let Some(sid) = &request.session_id {
-                if let Some(persistence) =
-                    successful_turn_persistence(stream_result.history.as_deref(), fallback)
+            if let (Some(sid), Some(store)) = (&request.session_id, deps.store) {
+                match crate::conversation::Conversation::for_session(store, sid)
+                    .record_turn_success(Some(&request.prompt), &stream_result)
                 {
-                    let display_transcript = merge_display_transcripts(
-                        deps.sessions
-                            .persisted_snapshot(sid)
-                            .map(|snapshot| snapshot.display_transcript)
-                            .as_deref()
-                            .unwrap_or("[]"),
-                        &persistence.display_transcript,
-                    );
-                    if let Err(e) = deps.sessions.persist_turn(
-                        sid,
-                        &display_transcript,
-                        persistence.model_history.as_deref(),
-                    ) {
-                        tracing::warn!("Failed to persist session {}: {}", sid, e);
-                    } else {
-                        if let Err(e) = deps.sessions.update_status(sid, "active") {
-                            tracing::warn!("Failed to update session {} status: {}", sid, e);
-                        }
-                        deps.conversation
-                            .store_history(sid, persistence.history.clone());
+                    Ok(Some(display_transcript)) => {
                         deps.memory.schedule_ingest(MemoryIngestJobRequest {
-                            display_transcript: display_transcript.clone(),
+                            display_transcript,
                             session_id: sid.clone(),
                             workspace_id: workspace_resolution.workspace_id.clone(),
                         });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("Failed to persist session {}: {}", sid, e);
                     }
                 }
             }
@@ -828,10 +768,12 @@ pub async fn run_streaming_turn(
                     model_prompt: &prompt_preparation.effective_prompt,
                     error: &e,
                 };
-                if let Err(error) =
-                    persist_failed_turn(deps.sessions, deps.conversation, sid, &failed_turn)
-                {
-                    tracing::warn!("Failed to persist failed session {} turn: {}", sid, error);
+                if let Some(store) = deps.store {
+                    if let Err(error) = crate::conversation::Conversation::for_session(store, sid)
+                        .record_failure(failed_turn)
+                    {
+                        tracing::warn!("Failed to persist failed session {} turn: {}", sid, error);
+                    }
                 }
             }
             deps.events.emit_error(&run_id, &e);
@@ -945,532 +887,6 @@ fn append_unresolved_notes(prompt: String, unresolved_notes: &[SessionNote]) -> 
         prompt,
         concerns_text.join("\n")
     )
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SuccessfulTurnPersistence {
-    pub display_transcript: String,
-    pub model_history: Option<String>,
-    pub history: Vec<Message>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FailureTurnPersistence {
-    pub display_transcript: String,
-    pub model_history: Option<String>,
-    /// The updated Model History, or `None` when it could not be parsed and
-    /// the persisted copy was left unchanged.
-    pub history: Option<Vec<Message>>,
-}
-
-/// A turn that ended in a provider error or Controlled Stop.
-pub struct FailedTurn<'a> {
-    /// The prompt as the user typed it, for the Display Transcript.
-    pub display_prompt: &'a str,
-    /// The prompt as sent to the model, for Model History.
-    pub model_prompt: &'a str,
-    pub error: &'a LlmError,
-}
-
-/// Record a failed turn in the persisted session and refresh the cached Model
-/// History from the same result, so the cache and SQLite cannot diverge.
-pub fn persist_failed_turn(
-    sessions: &dyn SessionTurnSessions,
-    conversation: &dyn SessionTurnConversation,
-    session_id: &str,
-    turn: &FailedTurn<'_>,
-) -> Result<(), String> {
-    let Some(snapshot) = sessions.persisted_snapshot(session_id) else {
-        return Ok(());
-    };
-    let persistence = failure_turn_persistence(
-        &snapshot.display_transcript,
-        snapshot.model_history.as_deref(),
-        turn,
-    );
-    sessions.persist_turn(
-        session_id,
-        &persistence.display_transcript,
-        persistence.model_history.as_deref(),
-    )?;
-    if let Some(history) = persistence.history {
-        conversation.store_history(session_id, history);
-    }
-    Ok(())
-}
-
-fn transcript_entry_role(entry: &serde_json::Value) -> Option<&str> {
-    entry.get("role").and_then(|role| role.as_str())
-}
-
-fn transcript_entry_flag(entry: &serde_json::Value, flag: &str) -> bool {
-    entry.get(flag).and_then(|value| value.as_bool()) == Some(true)
-}
-
-/// Set on a failure row whose prompt was appended to Model History. Failure
-/// rows written before ADR-0017 lack it: their prompt is display-only.
-const PROMPT_IN_MODEL_HISTORY: &str = "prompt_in_model_history";
-
-fn is_terminal_failure_entry(entry: &serde_json::Value) -> bool {
-    transcript_entry_flag(entry, "error") || transcript_entry_flag(entry, "controlled_stop")
-}
-
-/// How a persisted Display Transcript turn relates to Model History.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TranscriptTurnKind {
-    /// A completed turn; the rebuild regenerates it.
-    Completed,
-    /// A failed turn whose prompt is in Model History. The rebuild re-covers
-    /// it as a bare prompt, so the persisted turn (with its failure row) wins.
-    FailedInModelHistory,
-    /// A legacy failed turn that never reached Model History.
-    FailedDisplayOnly,
-}
-
-fn transcript_turn_kind(turn: &[serde_json::Value]) -> TranscriptTurnKind {
-    match turn.iter().find(|entry| is_terminal_failure_entry(entry)) {
-        None => TranscriptTurnKind::Completed,
-        Some(failure) if transcript_entry_flag(failure, PROMPT_IN_MODEL_HISTORY) => {
-            TranscriptTurnKind::FailedInModelHistory
-        }
-        Some(_) => TranscriptTurnKind::FailedDisplayOnly,
-    }
-}
-
-/// Each turn's span: a user entry up to (not including) the next one. Entries
-/// before the first user entry belong to no turn.
-fn user_turn_spans(entries: &[serde_json::Value]) -> Vec<std::ops::Range<usize>> {
-    let starts: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            (transcript_entry_role(entry) == Some("user")).then_some(index)
-        })
-        .collect();
-    starts
-        .iter()
-        .enumerate()
-        .map(|(position, &start)| start..starts.get(position + 1).copied().unwrap_or(entries.len()))
-        .collect()
-}
-
-/// An assistant entry rebuilt from a tool result whose call was pruned from
-/// Model History: empty content and a single unnamed tool block.
-fn is_orphan_transcript_block(entry: &serde_json::Value) -> bool {
-    if transcript_entry_role(entry) != Some("assistant")
-        || !entry
-            .get("content")
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .is_empty()
-    {
-        return false;
-    }
-    if let Some(blocks) = entry.get("blocks").and_then(|b| b.as_array()) {
-        if blocks.len() == 1 {
-            return blocks[0]
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or("")
-                .is_empty();
-        }
-    }
-    false
-}
-
-/// Drop everything before the first user entry — a transcript's initiating
-/// user message is always item 0 — and remove orphan tool-result residue.
-fn sanitize_transcript_entries(mut entries: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    if let Some(first_user) = entries
-        .iter()
-        .position(|entry| transcript_entry_role(entry) == Some("user"))
-    {
-        entries.drain(..first_user);
-    }
-    entries.retain(|entry| !is_orphan_transcript_block(entry));
-    entries
-}
-
-/// Merge a freshly rebuilt Display Transcript with the persisted one.
-///
-/// Model History is pruned on a token budget, so the rebuild only covers a
-/// suffix of the conversation while the persisted transcript records
-/// everything the user saw. The overlap is positional rather than
-/// content-matched: the rebuild's last user entry is the prompt whose turn
-/// just completed, so its earlier user entries re-cover exactly the last
-/// persisted turns whose prompts are in Model History. Identical repeated
-/// prompts therefore cannot merge wrongly. In the overlap, completed turns
-/// take the rebuilt entries; failed turns keep their persisted entries (the
-/// rebuild has only their bare prompt); legacy display-only failures stay
-/// where they were without consuming a rebuilt turn.
-pub fn merge_display_transcripts(existing_json: &str, new_json: &str) -> String {
-    let existing: Vec<serde_json::Value> = serde_json::from_str(existing_json).unwrap_or_default();
-    let new_entries: Vec<serde_json::Value> = serde_json::from_str(new_json).unwrap_or_default();
-
-    let rebuilt_turns = user_turn_spans(&new_entries);
-    if rebuilt_turns.is_empty() {
-        // The rebuild produced no user entry; keep history and append any
-        // non-orphan assistant entries it did produce.
-        let mut merged = sanitize_transcript_entries(existing);
-        merged.extend(new_entries.into_iter().filter(|entry| {
-            transcript_entry_role(entry) == Some("assistant") && !is_orphan_transcript_block(entry)
-        }));
-        return serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_string());
-    }
-    if existing.is_empty() {
-        return serde_json::to_string(&sanitize_transcript_entries(new_entries))
-            .unwrap_or_else(|_| "[]".to_string());
-    }
-
-    let rebuilt_prior_turns = rebuilt_turns.len() - 1;
-    let existing_turns = user_turn_spans(&existing);
-    let has_trailing_pending_prompt = existing
-        .last()
-        .is_some_and(|entry| transcript_entry_role(entry) == Some("user"));
-    let completed_existing_turns = if has_trailing_pending_prompt {
-        existing_turns.len().saturating_sub(1)
-    } else {
-        existing_turns.len()
-    };
-    let kinds: Vec<TranscriptTurnKind> = existing_turns[..completed_existing_turns]
-        .iter()
-        .map(|span| transcript_turn_kind(&existing[span.clone()]))
-        .collect();
-    let in_model_history: Vec<usize> = (0..completed_existing_turns)
-        .filter(|&turn| kinds[turn] != TranscriptTurnKind::FailedDisplayOnly)
-        .collect();
-
-    let overlap = rebuilt_prior_turns.min(in_model_history.len());
-    let first_overlapped_turn = if overlap == 0 {
-        completed_existing_turns
-    } else {
-        in_model_history[in_model_history.len() - overlap]
-    };
-    let cut = existing_turns
-        .get(first_overlapped_turn)
-        .map_or(existing.len(), |span| span.start);
-
-    let mut merged = sanitize_transcript_entries(existing[..cut].to_vec());
-    let rebuilt_turn = |index: usize| {
-        new_entries[rebuilt_turns[index].clone()]
-            .iter()
-            .filter(|entry| !is_orphan_transcript_block(entry))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-
-    let mut next_rebuilt = rebuilt_prior_turns - overlap;
-    for index in 0..next_rebuilt {
-        merged.extend(rebuilt_turn(index));
-    }
-    for (turn, span) in existing_turns[..completed_existing_turns]
-        .iter()
-        .enumerate()
-        .skip(first_overlapped_turn)
-    {
-        match kinds[turn] {
-            TranscriptTurnKind::Completed => {
-                let mut rebuilt = rebuilt_turn(next_rebuilt);
-                let has_assistant_text = rebuilt.iter().any(|entry| {
-                    transcript_entry_role(entry) == Some("assistant")
-                        && entry
-                            .get("content")
-                            .and_then(|c| c.as_str())
-                            .is_some_and(|c| !c.trim().is_empty())
-                });
-                if !has_assistant_text {
-                    if let Some(fallback) = existing[span.clone()].iter().rev().find_map(|entry| {
-                        if transcript_entry_role(entry) == Some("assistant") {
-                            entry
-                                .get("content")
-                                .and_then(|c| c.as_str())
-                                .filter(|c| !c.trim().is_empty())
-                        } else {
-                            None
-                        }
-                    }) {
-                        add_fallback_response(&mut rebuilt, fallback);
-                    }
-                }
-                merged.extend(rebuilt);
-                next_rebuilt += 1;
-            }
-            TranscriptTurnKind::FailedInModelHistory => {
-                merged.extend_from_slice(&existing[span.clone()]);
-                next_rebuilt += 1;
-            }
-            TranscriptTurnKind::FailedDisplayOnly => {
-                merged.extend_from_slice(&existing[span.clone()]);
-            }
-        }
-    }
-    for index in next_rebuilt..rebuilt_turns.len() {
-        merged.extend(rebuilt_turn(index));
-    }
-    serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_string())
-}
-
-/// `fallback` is shown as the assistant reply when the turn produced no text;
-/// it only touches the Display Transcript, never Model History.
-pub fn successful_turn_persistence(
-    history: Option<&[Message]>,
-    fallback: Option<&str>,
-) -> Option<SuccessfulTurnPersistence> {
-    let history = history?;
-    let mut display = build_display_transcript(history);
-    if let Some(fallback) = fallback {
-        add_fallback_response(&mut display, fallback);
-    }
-    let display_transcript = serde_json::to_string(&display).unwrap_or_else(|_| "[]".to_string());
-    let model_history = serde_json::to_string(history).ok();
-
-    Some(SuccessfulTurnPersistence {
-        display_transcript,
-        model_history,
-        history: history.to_vec(),
-    })
-}
-
-fn add_fallback_response(display: &mut Vec<serde_json::Value>, response: &str) {
-    let text_block = |id: String| json!({"kind": "text", "id": id, "text": response});
-    let last_entry = display.last_mut();
-    let Some(entry) = last_entry.filter(|entry| {
-        transcript_entry_role(entry) == Some("assistant")
-            && entry
-                .get("content")
-                .and_then(|content| content.as_str())
-                .is_none_or(|content| content.trim().is_empty())
-    }) else {
-        display.push(json!({
-            "role": "assistant",
-            "content": response,
-            "blocks": [text_block("text-0".to_string())],
-        }));
-        return;
-    };
-
-    entry["content"] = json!(response);
-    match entry
-        .get_mut("blocks")
-        .and_then(|blocks| blocks.as_array_mut())
-    {
-        Some(blocks) => {
-            let empty_text = blocks.iter_mut().find(|block| {
-                block.get("kind").and_then(|kind| kind.as_str()) == Some("text")
-                    && block
-                        .get("text")
-                        .and_then(|text| text.as_str())
-                        .is_none_or(|text| text.trim().is_empty())
-            });
-            match empty_text {
-                Some(block) => block["text"] = json!(response),
-                None => {
-                    let id = format!("text-{}", blocks.len());
-                    blocks.push(text_block(id));
-                }
-            }
-        }
-        None => entry["blocks"] = json!([text_block("text-0".to_string())]),
-    }
-}
-
-pub fn failure_turn_persistence(
-    existing_display_transcript: &str,
-    existing_model_history: Option<&str>,
-    turn: &FailedTurn<'_>,
-) -> FailureTurnPersistence {
-    let mut transcript: Vec<serde_json::Value> =
-        serde_json::from_str(existing_display_transcript).unwrap_or_default();
-    let (message, is_controlled_stop) = match turn.error {
-        LlmError::ControlledStop(message) => (message.clone(), true),
-        error => (format!("Error: {}", error.to_dto().message), false),
-    };
-
-    let history = match existing_model_history {
-        Some(raw) => match crate::model_history::parse_model_history(raw) {
-            Ok(history) => Some(history),
-            Err(error) => {
-                tracing::warn!("Failed to append failed prompt to model history: {}", error);
-                None
-            }
-        },
-        None => Some(Vec::new()),
-    }
-    .map(|mut history| {
-        history.push(Message::user(turn.model_prompt));
-        history
-    });
-    let appended = history
-        .as_ref()
-        .and_then(|history| serde_json::to_string(history).ok());
-    let prompt_in_model_history = appended.is_some();
-    let history = history.filter(|_| prompt_in_model_history);
-    let model_history = appended.or_else(|| existing_model_history.map(str::to_string));
-
-    // A retried prompt is already the transcript's last entry.
-    if !transcript.last().is_some_and(|entry| {
-        transcript_entry_role(entry) == Some("user")
-            && entry.get("content").and_then(|content| content.as_str())
-                == Some(turn.display_prompt)
-    }) {
-        transcript.push(json!({"role": "user", "content": turn.display_prompt}));
-    }
-    transcript.push(json!({
-        "role": "assistant",
-        "content": message,
-        "blocks": [],
-        "error": !is_controlled_stop,
-        "controlled_stop": is_controlled_stop,
-        (PROMPT_IN_MODEL_HISTORY): prompt_in_model_history,
-    }));
-
-    FailureTurnPersistence {
-        display_transcript: serde_json::to_string(&transcript).unwrap_or_else(|_| "[]".to_string()),
-        model_history,
-        history,
-    }
-}
-pub fn build_display_transcript(messages: &[Message]) -> Vec<serde_json::Value> {
-    // First pass: build assistant entries with ordered `blocks` (text + tool calls)
-    // and collect tool-result text keyed by tool-call id. Tool results in rig's
-    // history live on a following `Message::User { content: ToolResult }` entry,
-    // so a second pass stitches each result onto its matching `tool` block. Any
-    // unmatched tool result is emitted as its own block so nothing is lost.
-    let mut entries: Vec<serde_json::Value> = Vec::new();
-    let mut pending_tool_results: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-
-    for message in messages {
-        match message {
-            Message::User { content } => {
-                let mut text_parts: Vec<String> = Vec::new();
-                for item in content.iter() {
-                    match item {
-                        UserContent::Text(text) => text_parts.push(text.text.clone()),
-                        UserContent::ToolResult(tool_result) => {
-                            let result_text: String = tool_result
-                                .content
-                                .iter()
-                                .map(|part| match part {
-                                    ToolResultContent::Text(t) => t.text.clone(),
-                                    ToolResultContent::Json { value } => value.to_string(),
-                                    _ => String::new(),
-                                })
-                                .collect::<Vec<_>>()
-                                .join("");
-                            pending_tool_results.insert(tool_result.call.to_string(), result_text);
-                        }
-                        _ => {}
-                    }
-                }
-                if !text_parts.is_empty() {
-                    entries.push(json!({
-                        "role": "user",
-                        "content": text_parts.join(""),
-                    }));
-                }
-            }
-            Message::Assistant(message) => {
-                let mut blocks: Vec<serde_json::Value> = Vec::new();
-                let mut text_parts: Vec<String> = Vec::new();
-                for item in message.content.iter() {
-                    match item {
-                        AssistantContent::Text(text) => {
-                            text_parts.push(text.text.clone());
-                            blocks.push(json!({
-                                "kind": "text",
-                                "id": format!("text-{}", blocks.len()),
-                                "text": text.text.clone(),
-                            }));
-                        }
-                        AssistantContent::ToolCall(tool_call) => {
-                            blocks.push(json!({
-                                "kind": "tool",
-                                "id": tool_call.id.to_string(),
-                                "name": tool_call.function.name.as_str(),
-                                "arguments": observable_tool_arguments(
-                                    tool_call.function.name.as_str(),
-                                    &tool_call.function.arguments_value(),
-                                ),
-                                "result": null,
-                                "status": "completed",
-                            }));
-                        }
-                        _ => {}
-                    }
-                }
-                if blocks.is_empty() && !text_parts.is_empty() {
-                    // Defensive: shouldn't happen given the loop above, but keep
-                    // a sane fallback.
-                    blocks.push(json!({
-                        "kind": "text",
-                        "id": "text-0",
-                        "text": text_parts.join(""),
-                    }));
-                }
-                if blocks.is_empty() {
-                    continue;
-                }
-                entries.push(json!({
-                    "role": "assistant",
-                    "content": text_parts.join(""),
-                    "blocks": blocks,
-                }));
-            }
-            _ => {}
-        }
-    }
-
-    // Second pass: attach each collected tool result to its matching `tool`
-    // block by id. Unmatched results are appended as their own assistant-level
-    // tool block so no tool output is silently dropped.
-    if !pending_tool_results.is_empty() {
-        for entry in entries.iter_mut() {
-            if entry.get("role").and_then(|r| r.as_str()) != Some("assistant") {
-                continue;
-            }
-            if let Some(blocks) = entry.get_mut("blocks").and_then(|b| b.as_array_mut()) {
-                for block in blocks.iter_mut() {
-                    if block.get("kind").and_then(|k| k.as_str()) != Some("tool") {
-                        continue;
-                    }
-                    if let Some(id) = block.get("id").and_then(|i| i.as_str()) {
-                        if let Some(result) = pending_tool_results.remove(id) {
-                            block["result"] = serde_json::Value::String(result);
-                        }
-                    }
-                }
-            }
-        }
-        for (id, result) in pending_tool_results.drain() {
-            entries.push(json!({
-                "role": "assistant",
-                "content": "",
-                "blocks": [
-                    {
-                        "kind": "tool",
-                        "id": id,
-                        "name": "",
-                        "arguments": null,
-                        "result": result,
-                        "status": "completed",
-                    }
-                ],
-            }));
-        }
-    }
-
-    // A transcript starts at its first user message. Model History pruned for
-    // the token budget can begin mid-turn, leaving assistant blocks orphaned
-    // in front of the initiating prompt.
-    if let Some(first_user) = entries
-        .iter()
-        .position(|entry| entry.get("role").and_then(|r| r.as_str()) == Some("user"))
-    {
-        entries.drain(..first_user);
-    }
-
-    entries
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1792,39 +1208,25 @@ pub fn verification_job_request(
         return None;
     }
 
+    // External agent backends cannot run Rig verification loops; delegate to a
+    // fallback Rig provider when one is configured (ADR-0020), otherwise skip
+    // verification rather than faking it.
+    let (provider, model, api_key) = if crate::providers::is_acp_provider(provider) {
+        crate::providers::fallback_rig_credentials()?
+    } else {
+        (provider.to_string(), model.to_string(), api_key.to_string())
+    };
+
     Some(VerificationJobRequest {
-        provider: provider.to_string(),
-        model: model.to_string(),
-        api_key: api_key.to_string(),
+        provider,
+        model,
+        api_key,
         workspace: workspace.cloned()?,
         response_to_verify: response_to_verify.to_string(),
         user_prompt: user_prompt.to_string(),
         session_id: session_id.map(str::to_string),
         run_id: run_id.to_string(),
     })
-}
-
-fn observable_tool_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
-    if name != "source_edit" {
-        return arguments.clone();
-    }
-
-    let mut redacted = arguments.clone();
-    if let serde_json::Value::Object(map) = &mut redacted {
-        if map.contains_key("old_text") {
-            map.insert(
-                "old_text".to_string(),
-                serde_json::Value::String("[REDACTED]".to_string()),
-            );
-        }
-        if map.contains_key("new_text") {
-            map.insert(
-                "new_text".to_string(),
-                serde_json::Value::String("[REDACTED]".to_string()),
-            );
-        }
-    }
-    redacted
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1948,7 +1350,7 @@ pub fn resolve_active_workspace_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::completion::message::{CallId, ToolName};
+    use rig::completion::message::{AssistantContent, CallId, ToolName};
     use std::{future, sync::Mutex};
 
     type ModelUpdate = (String, String, String, Option<String>);
@@ -2035,13 +1437,7 @@ mod tests {
         },
     }
 
-    #[derive(Debug)]
-    struct PersistedTurn {
-        session_id: String,
-        display_transcript: String,
-        model_history: Option<String>,
-    }
-
+    
     #[derive(Debug)]
     struct CapturedStreamRequest {
         provider: String,
@@ -2066,11 +1462,6 @@ mod tests {
         api_key: String,
         validated_bindings: Mutex<Vec<(String, Option<String>)>>,
         unresolved_notes: Vec<SessionNote>,
-        persisted_snapshot: Mutex<Option<SessionSnapshot>>,
-        persisted_turns: Mutex<Vec<PersistedTurn>>,
-        statuses: Mutex<Vec<(String, String)>>,
-        cached_history: Option<Vec<Message>>,
-        stored_histories: Mutex<Vec<(String, Vec<Message>)>>,
         skills: Vec<Skill>,
         agents: Vec<AgentDefinition>,
         stream_result: Mutex<Option<Result<StreamCompletionResult, LlmError>>>,
@@ -2082,7 +1473,7 @@ mod tests {
         done_responses: Mutex<Vec<(String, String)>>,
         emitted_errors: Mutex<Vec<(String, String)>>,
         verifications: Mutex<Vec<VerificationJobRequest>>,
-        persist_result: Mutex<Result<(), String>>,
+        store: Option<crate::session_store::SessionStore>,
         recalled_section: Option<String>,
         recall_error: Option<String>,
         recall_requests: Mutex<Vec<MemoryRecallRequest>>,
@@ -2100,11 +1491,6 @@ mod tests {
                 api_key: "api-key".to_string(),
                 validated_bindings: Mutex::new(Vec::new()),
                 unresolved_notes: Vec::new(),
-                persisted_snapshot: Mutex::new(None),
-                persisted_turns: Mutex::new(Vec::new()),
-                statuses: Mutex::new(Vec::new()),
-                cached_history: None,
-                stored_histories: Mutex::new(Vec::new()),
                 skills: Vec::new(),
                 agents: Vec::new(),
                 stream_result: Mutex::new(Some(result)),
@@ -2116,7 +1502,7 @@ mod tests {
                 done_responses: Mutex::new(Vec::new()),
                 emitted_errors: Mutex::new(Vec::new()),
                 verifications: Mutex::new(Vec::new()),
-                persist_result: Mutex::new(Ok(())),
+                store: None,
                 recalled_section: None,
                 recall_error: None,
                 recall_requests: Mutex::new(Vec::new()),
@@ -2124,12 +1510,41 @@ mod tests {
             }
         }
 
+        /// Seed a real in-memory Session Store with one Session row plus any
+        /// prior persisted turn state, and hand it to the turn under test.
+        fn seed_store(
+            &mut self,
+            session_id: &str,
+            display_transcript: &str,
+            model_history: Option<&str>,
+        ) {
+            let store = crate::session_store::SessionStore::in_memory_for_test().unwrap();
+            store.insert_session_with_id_for_test(session_id);
+            if display_transcript != "[]" || model_history.is_some() {
+                store
+                    .persist_turn(session_id, display_transcript, model_history)
+                    .unwrap();
+            }
+            self.store = Some(store);
+        }
+
+        /// What actually landed in SQLite for the Session — the re-mounted
+        /// replacement for the old fake persistence recordings.
+        fn stored_detail(&self, session_id: &str) -> crate::session_store::SessionDetail {
+            self.store
+                .as_ref()
+                .unwrap()
+                .get_session(session_id)
+                .unwrap()
+                .unwrap()
+        }
+
         fn deps(&self) -> StreamingTurnDependencies<'_> {
             StreamingTurnDependencies {
+                store: self.store.as_ref(),
                 workspace: self,
                 credentials: self,
                 sessions: self,
-                conversation: self,
                 skills: self,
                 agents: self,
                 llm: self,
@@ -2173,25 +1588,6 @@ mod tests {
             self.unresolved_notes.clone()
         }
 
-        fn persisted_snapshot(&self, _session_id: &str) -> Option<SessionSnapshot> {
-            self.persisted_snapshot.lock().unwrap().clone()
-        }
-
-        fn persist_turn(
-            &self,
-            session_id: &str,
-            display_transcript: &str,
-            model_history: Option<&str>,
-        ) -> Result<(), String> {
-            self.persist_result.lock().unwrap().clone()?;
-            self.persisted_turns.lock().unwrap().push(PersistedTurn {
-                session_id: session_id.to_string(),
-                display_transcript: display_transcript.to_string(),
-                model_history: model_history.map(str::to_string),
-            });
-            Ok(())
-        }
-
         fn update_model_selection(
             &self,
             session_id: &str,
@@ -2208,34 +1604,9 @@ mod tests {
             Ok(())
         }
 
-        fn update_status(&self, session_id: &str, status: &str) -> Result<(), String> {
-            self.statuses
-                .lock()
-                .unwrap()
-                .push((session_id.to_string(), status.to_string()));
-            Ok(())
-        }
     }
 
-    impl SessionTurnConversation for FakeSessionTurnAdapters {
-        fn cached_history(&self, _session_id: &str) -> Option<Vec<Message>> {
-            self.stored_histories
-                .lock()
-                .unwrap()
-                .last()
-                .map(|(_, history)| history.clone())
-                .or_else(|| self.cached_history.clone())
-        }
-
-        fn store_history(&self, session_id: &str, history: Vec<Message>) {
-            self.stored_histories
-                .lock()
-                .unwrap()
-                .push((session_id.to_string(), history));
-        }
-    }
-
-    impl SessionTurnSkills for FakeSessionTurnAdapters {
+        impl SessionTurnSkills for FakeSessionTurnAdapters {
         fn load_skills(&self, _workspace_path: Option<&Path>) -> Vec<Skill> {
             self.skills.clone()
         }
@@ -3007,59 +2378,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_history_prefers_the_in_memory_cache() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(
-            LlmError::ProviderError("unused".to_string()),
-        ));
-        adapters.cached_history = Some(vec![user_message("cached")]);
-        *adapters.persisted_snapshot.lock().unwrap() = Some(SessionSnapshot {
-            display_transcript: "[]".to_string(),
-            model_history: Some(serde_json::to_string(&vec![user_message("stored")]).unwrap()),
-        });
-
-        let history = load_chat_history(&adapters, &adapters, Some("session-1"));
-
-        assert_eq!(history, vec![user_message("cached")]);
-        assert!(adapters.stored_histories.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn chat_history_rehydrates_persisted_model_history_on_cache_miss() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
-            "unused".to_string(),
-        )));
-        let stored = vec![user_message("before"), assistant_message("answer")];
-        *adapters.persisted_snapshot.lock().unwrap() = Some(SessionSnapshot {
-            display_transcript: "[]".to_string(),
-            model_history: Some(serde_json::to_string(&stored).unwrap()),
-        });
-
-        let history = load_chat_history(&adapters, &adapters, Some("session-1"));
-
-        assert_eq!(history, stored);
-        let stored_histories = adapters.stored_histories.lock().unwrap();
-        assert_eq!(
-            stored_histories.as_slice(),
-            &[("session-1".to_string(), stored)]
-        );
-    }
-
-    #[test]
-    fn chat_history_is_empty_when_persisted_model_history_is_unparsable() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
-            "unused".to_string(),
-        )));
-        *adapters.persisted_snapshot.lock().unwrap() = Some(SessionSnapshot {
-            display_transcript: "[]".to_string(),
-            model_history: Some("not json".to_string()),
-        });
-
-        assert!(load_chat_history(&adapters, &adapters, Some("session-1")).is_empty());
-        assert!(load_chat_history(&adapters, &adapters, None).is_empty());
-        assert!(adapters.stored_histories.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn provider_failure_appends_error_and_failed_prompt_to_history() {
         let mut history = vec![user_message("before"), assistant_message("answer")];
         let existing_history = serde_json::to_string(&history).unwrap();
@@ -3624,14 +2942,17 @@ mod tests {
             user_message("write code"),
             assistant_message("```rust\nfn main() {}\n```"),
         ];
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
             full_response: "```rust\nfn main() {}\n```".to_string(),
             history: Some(history.clone()),
             source_edit_succeeded: false,
             prompt_tokens: 18,
             response_tokens: 6,
             tool_calls: 1,
+            acp_session_id: None,
+            acp_turn_blocks: None,
         }));
+        adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
             adapters.deps(),
@@ -3720,17 +3041,9 @@ mod tests {
             "```rust\nfn main() {}\n```".to_string()
         );
 
-        let stored_histories = adapters.stored_histories.lock().unwrap();
-        assert_eq!(stored_histories.len(), 1);
-        assert_eq!(stored_histories[0].0, "session-1");
-        assert_eq!(stored_histories[0].1, history);
-        drop(stored_histories);
-
-        let persisted_turns = adapters.persisted_turns.lock().unwrap();
-        assert_eq!(persisted_turns.len(), 1);
-        assert_eq!(persisted_turns[0].session_id, "session-1");
+        let persisted = adapters.stored_detail("session-1");
         let display: serde_json::Value =
-            serde_json::from_str(&persisted_turns[0].display_transcript).unwrap();
+            serde_json::from_str(&persisted.display_transcript).unwrap();
         assert_eq!(
             display,
             json!([
@@ -3745,13 +3058,11 @@ mod tests {
             ])
         );
         let model_history: Vec<Message> =
-            serde_json::from_str(persisted_turns[0].model_history.as_ref().unwrap()).unwrap();
+            serde_json::from_str(persisted.model_history.as_ref().unwrap()).unwrap();
         assert_eq!(model_history, history);
-        drop(persisted_turns);
-
         assert_eq!(
-            *adapters.statuses.lock().unwrap(),
-            vec![("session-1".to_string(), "active".to_string())]
+            persisted.status, "active",
+            "persist_turn activates the draft in the same write"
         );
 
         let verifications = adapters.verifications.lock().unwrap();
@@ -3775,6 +3086,8 @@ mod tests {
             prompt_tokens: 1,
             response_tokens: 1,
             tool_calls: 0,
+            acp_session_id: None,
+            acp_turn_blocks: None,
         }));
 
         let result = run_streaming_turn(
@@ -3827,6 +3140,8 @@ mod tests {
             prompt_tokens: 4,
             response_tokens: 1,
             tool_calls: 0,
+            acp_session_id: None,
+            acp_turn_blocks: None,
         }));
 
         let result = run_streaming_turn(
@@ -3869,6 +3184,8 @@ mod tests {
             prompt_tokens: 3,
             response_tokens: 3,
             tool_calls: 0,
+            acp_session_id: None,
+            acp_turn_blocks: None,
         }));
 
         let result = run_streaming_turn(
@@ -3898,15 +3215,16 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_turn_failure_persists_controlled_stop_with_failed_prompt() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ControlledStop(
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ControlledStop(
             "Agent stopped".to_string(),
         )));
         let prior_history = vec![user_message("before"), assistant_message("answer")];
         let prior_history_json = serde_json::to_string(&prior_history).unwrap();
-        *adapters.persisted_snapshot.lock().unwrap() = Some(SessionSnapshot {
-            display_transcript: r#"[{"role":"user","content":"hi"}]"#.to_string(),
-            model_history: Some(prior_history_json),
-        });
+        adapters.seed_store(
+            "session-1",
+            r#"[{"role":"user","content":"hi"}]"#,
+            Some(&prior_history_json),
+        );
 
         let err = run_streaming_turn(
             adapters.deps(),
@@ -3945,11 +3263,9 @@ mod tests {
         assert!(adapters.done_responses.lock().unwrap().is_empty());
         assert!(adapters.verifications.lock().unwrap().is_empty());
 
-        let persisted_turns = adapters.persisted_turns.lock().unwrap();
-        assert_eq!(persisted_turns.len(), 1);
-        assert_eq!(persisted_turns[0].session_id, "session-1");
+        let persisted = adapters.stored_detail("session-1");
         let model_history: Vec<Message> =
-            serde_json::from_str(persisted_turns[0].model_history.as_deref().unwrap()).unwrap();
+            serde_json::from_str(persisted.model_history.as_deref().unwrap()).unwrap();
         assert_eq!(
             model_history,
             vec![
@@ -3959,16 +3275,11 @@ mod tests {
             ]
         );
         let display: serde_json::Value =
-            serde_json::from_str(&persisted_turns[0].display_transcript).unwrap();
+            serde_json::from_str(&persisted.display_transcript).unwrap();
         assert_eq!(display[0], json!({ "role": "user", "content": "hi" }));
         assert_eq!(display[1]["content"], "Agent stopped");
         assert_eq!(display[1]["error"], false);
         assert_eq!(display[1]["controlled_stop"], true);
-        // The first entry is the cache-miss rehydration before the turn.
-        let stored_histories = adapters.stored_histories.lock().unwrap();
-        assert_eq!(stored_histories.len(), 2);
-        assert_eq!(stored_histories[1].0, "session-1");
-        assert_eq!(stored_histories[1].1, model_history);
         assert!(adapters.ingests.lock().unwrap().is_empty());
     }
 
@@ -4000,6 +3311,8 @@ mod tests {
             prompt_tokens: 4,
             response_tokens: 2,
             tool_calls: 0,
+            acp_session_id: None,
+            acp_turn_blocks: None,
         }
     }
 
@@ -4049,10 +3362,11 @@ mod tests {
 
     #[tokio::test]
     async fn textless_turn_emits_and_persists_the_fallback_without_touching_model_history() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
             "do the task",
             "",
         )));
+        adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
             adapters.deps(),
@@ -4067,12 +3381,12 @@ mod tests {
             adapters.done_responses.lock().unwrap()[0].1,
             EMPTY_RESPONSE_FALLBACK
         );
-        let persisted_turns = adapters.persisted_turns.lock().unwrap();
+        let persisted = adapters.stored_detail("session-1");
         let display: serde_json::Value =
-            serde_json::from_str(&persisted_turns[0].display_transcript).unwrap();
+            serde_json::from_str(&persisted.display_transcript).unwrap();
         assert_eq!(display[1]["content"], EMPTY_RESPONSE_FALLBACK);
         let model_history: Vec<Message> =
-            serde_json::from_str(persisted_turns[0].model_history.as_deref().unwrap()).unwrap();
+            serde_json::from_str(persisted.model_history.as_deref().unwrap()).unwrap();
         assert_eq!(
             model_history,
             vec![user_message("do the task"), assistant_message("")]
@@ -4081,61 +3395,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_turn_caches_exactly_the_persisted_model_history() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
-            "boom".to_string(),
-        )));
-        // The cache is stale relative to SQLite; the persisted copy must win.
-        let mut adapters = adapters;
-        adapters.cached_history = Some(vec![user_message("stale")]);
-        let stored = vec![user_message("before"), assistant_message("answer")];
-        *adapters.persisted_snapshot.lock().unwrap() = Some(SessionSnapshot {
-            display_transcript: r#"[{"role":"user","content":"before"}]"#.to_string(),
-            model_history: Some(serde_json::to_string(&stored).unwrap()),
-        });
-
-        run_streaming_turn(
-            adapters.deps(),
-            streaming_request("run-fail-cache", "next", Some("session-1")),
-        )
-        .await
-        .unwrap_err();
-
-        let persisted_turns = adapters.persisted_turns.lock().unwrap();
-        let persisted: Vec<Message> =
-            serde_json::from_str(persisted_turns[0].model_history.as_deref().unwrap()).unwrap();
-        let stored_histories = adapters.stored_histories.lock().unwrap();
-        assert_eq!(stored_histories.len(), 1);
-        assert_eq!(stored_histories[0].1, persisted);
-        assert_eq!(persisted.last(), Some(&user_message("next")));
-    }
-
-    #[tokio::test]
-    async fn failed_turn_without_a_persisted_session_leaves_the_cache_alone() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ControlledStop(
-            "cancelled".to_string(),
-        )));
-
-        run_streaming_turn(
-            adapters.deps(),
-            streaming_request("run-no-session", "hi", Some("session-1")),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(adapters.persisted_turns.lock().unwrap().is_empty());
-        assert!(adapters.stored_histories.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn failed_delegated_turn_keeps_the_effective_prompt_in_model_history() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
             "boom".to_string(),
         )));
-        *adapters.persisted_snapshot.lock().unwrap() = Some(SessionSnapshot {
-            display_transcript: "[]".to_string(),
-            model_history: Some("[]".to_string()),
-        });
+        adapters.seed_store("session-1", "[]", Some("[]"));
         let mut request =
             streaming_request("run-delegated-fail", "original prompt", Some("session-1"));
         request.delegated_agent = Some(DelegatedAgentRequest {
@@ -4149,12 +3413,12 @@ mod tests {
 
         let sent_prompt = adapters.stream_requests.lock().unwrap()[0].prompt.clone();
         assert!(sent_prompt.contains("Delegated report from @missing"));
-        let persisted_turns = adapters.persisted_turns.lock().unwrap();
+        let persisted = adapters.stored_detail("session-1");
         let model_history: Vec<Message> =
-            serde_json::from_str(persisted_turns[0].model_history.as_deref().unwrap()).unwrap();
+            serde_json::from_str(persisted.model_history.as_deref().unwrap()).unwrap();
         assert_eq!(model_history, vec![user_message(&sent_prompt)]);
         let display: serde_json::Value =
-            serde_json::from_str(&persisted_turns[0].display_transcript).unwrap();
+            serde_json::from_str(&persisted.display_transcript).unwrap();
         assert_eq!(
             display[0],
             json!({"role": "user", "content": "original prompt"})
@@ -4339,10 +3603,11 @@ mod tests {
 
     #[tokio::test]
     async fn successful_persist_schedules_memory_ingest_once() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
             "write code",
             "```rust\nfn main() {}\n```",
         )));
+        adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
             adapters.deps(),
@@ -4376,11 +3641,13 @@ mod tests {
 
     #[tokio::test]
     async fn persist_failure_does_not_schedule_memory_ingest() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
             "write code",
             "```rust\nfn main() {}\n```",
         )));
-        *adapters.persist_result.lock().unwrap() = Err("disk full".to_string());
+        // A store without the session row makes every persist fail; the turn
+        // still completes but no Memory ingest may be scheduled.
+        adapters.store = Some(crate::session_store::SessionStore::in_memory_for_test().unwrap());
 
         let result = run_streaming_turn(
             adapters.deps(),
@@ -4393,22 +3660,28 @@ mod tests {
 
         assert_eq!(adapters.recall_requests.lock().unwrap().len(), 1);
         assert!(adapters.ingests.lock().unwrap().is_empty());
-        assert!(adapters.statuses.lock().unwrap().is_empty());
-        assert!(adapters.persisted_turns.lock().unwrap().is_empty());
+        assert!(adapters
+            .store
+            .as_ref()
+            .unwrap()
+            .get_session("session-1")
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
     async fn provider_failure_does_not_schedule_memory_ingest() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
             "boom".to_string(),
         )));
         let model_history =
             serde_json::to_string(&vec![user_message("prior"), assistant_message("answer")])
                 .unwrap();
-        *adapters.persisted_snapshot.lock().unwrap() = Some(SessionSnapshot {
-            display_transcript: r#"[{"role":"user","content":"hi"}]"#.to_string(),
-            model_history: Some(model_history),
-        });
+        adapters.seed_store(
+            "session-1",
+            r#"[{"role":"user","content":"hi"}]"#,
+            Some(&model_history),
+        );
 
         let err = run_streaming_turn(
             adapters.deps(),
@@ -4423,10 +3696,11 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_turn_recalls_and_schedules_memory_ingest() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
             "inspect",
             "looks fine",
         )));
+        adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
             adapters.deps(),
@@ -4454,6 +3728,7 @@ mod tests {
             successful_history_turn("hello", "hi there"),
         ));
         adapters.active_workspace = None;
+        adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
             adapters.deps(),
@@ -4479,14 +3754,17 @@ mod tests {
 
     #[tokio::test]
     async fn successful_stream_without_model_history_does_not_schedule_memory_ingest() {
-        let adapters = FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
             full_response: "done".to_string(),
             history: None,
             source_edit_succeeded: false,
             prompt_tokens: 1,
             response_tokens: 1,
             tool_calls: 0,
+            acp_session_id: None,
+            acp_turn_blocks: None,
         }));
+        adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
             adapters.deps(),
@@ -4499,7 +3777,11 @@ mod tests {
 
         assert_eq!(adapters.recall_requests.lock().unwrap().len(), 1);
         assert!(adapters.ingests.lock().unwrap().is_empty());
-        assert!(adapters.persisted_turns.lock().unwrap().is_empty());
+        assert_eq!(
+            adapters.stored_detail("session-1").model_history,
+            None,
+            "nothing is persisted without provider history"
+        );
     }
 
     #[tokio::test]
@@ -4627,6 +3909,8 @@ mod tests {
                 prompt_tokens: 10,
                 response_tokens: 15,
                 tool_calls: 0,
+                acp_session_id: None,
+                acp_turn_blocks: None,
             };
             Box::pin(async move { Ok(result) })
         }

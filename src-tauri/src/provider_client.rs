@@ -96,6 +96,11 @@ pub(crate) async fn completion_model(
                     .into(),
             }
         }
+        other if crate::providers::is_acp_provider(other) => {
+            return Err(ProviderClientError::Client(format!(
+                "Provider '{other}' uses ACP and does not support Rig completion operations."
+            )))
+        }
         other => match crate::providers::custom_provider(other) {
             Some(provider) => custom_openai_config(&provider.id, &provider.base_url, api_key)
                 .client()
@@ -515,7 +520,7 @@ mod tests {
 
         // Sessions store Model History as JSON between turns.
         let stored = serde_json::to_string(&first.history.unwrap()).unwrap();
-        let restored = crate::model_history::parse_model_history(&stored).unwrap();
+        let restored = crate::conversation::parse_model_history(&stored).unwrap();
 
         let second_http = sse_replies(&[FINAL_TURN]);
         crate::agent_runtime::run(

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+mod acp;
 mod app_config;
 mod agents;
 pub mod approval_broker;
@@ -20,7 +21,6 @@ mod llm;
 pub mod mcp;
 mod mcp_credentials;
 mod mcp_runtime;
-mod model_history;
 mod models;
 mod oauth;
 mod provider_client;
@@ -72,7 +72,6 @@ use approval_broker::{
     ApprovalBroker, ApprovalDecision, ApprovalEventEmitter, ApprovalPolicyPayload, ApprovalRequest,
     ApprovalResolution, AutonomyMode,
 };
-use conversation::{ConversationState, ConversationStore};
 use futures::{stream, StreamExt};
 use llm::LlmError;
 use models::{ModelInfo, ModelRegistry};
@@ -711,6 +710,7 @@ async fn start_mcp_server_oauth(
     }
 
     let flow = mcp_runtime::start_mcp_oauth(&server).await?;
+    mcp_runtime::validate_oauth_auth_url(&flow.auth_url)?;
     app.opener()
         .open_url(&flow.auth_url, None::<String>)
         .map_err(|e| format!("Failed to open browser: {e}"))?;
@@ -763,6 +763,9 @@ async fn build_model_availability(
     force_refresh: bool,
 ) -> ModelAvailabilitySnapshot {
     let provider_ids = providers::all_provider_ids();
+    if provider_ids.iter().any(|p| providers::is_acp_provider(p)) {
+        let _ = acp::droid::probe_auth_status().await;
+    }
     let mut providers: Vec<Option<ProviderAvailability>> = vec![None; provider_ids.len()];
     let mut fetch_inputs = Vec::new();
     let mut all_models = Vec::new();
@@ -1194,7 +1197,6 @@ mod workspace_validation_tests {
 struct TauriSessionTurnAdapters<'a> {
     app: &'a tauri::AppHandle,
     app_config: &'a AppConfigState,
-    conversation_state: &'a ConversationState,
     session_store_state: &'a SessionStoreState,
     trace_state: &'a TraceState,
     skill_cache: &'a SkillCache,
@@ -1286,16 +1288,16 @@ impl TauriSessionTurnAdapters<'_> {
         user_prompt: &str,
         error: &LlmError,
     ) -> Result<(), String> {
-        session_turn::persist_failed_turn(
-            self,
-            self,
-            session_id,
-            &session_turn::FailedTurn {
+        let Some(store) = self.session_store_state.store.as_ref() else {
+            return Ok(());
+        };
+        crate::conversation::Conversation::for_session(store, session_id)
+            .record_failure(conversation::transcript::FailedTurn {
                 display_prompt: user_prompt,
                 model_prompt: user_prompt,
                 error,
-            },
-        )
+            })
+            .map_err(|failure| failure.to_string())
     }
 }
 
@@ -1326,29 +1328,6 @@ impl session_turn::SessionTurnSessions for TauriSessionTurnAdapters<'_> {
         }
     }
 
-    fn persisted_snapshot(&self, session_id: &str) -> Option<session_turn::SessionSnapshot> {
-        let store = self.session_store_state.store.as_ref()?;
-        let detail = store.get_session(session_id).ok().flatten()?;
-        Some(session_turn::SessionSnapshot {
-            display_transcript: detail.display_transcript,
-            model_history: detail.model_history,
-        })
-    }
-
-    fn persist_turn(
-        &self,
-        session_id: &str,
-        display_transcript: &str,
-        model_history: Option<&str>,
-    ) -> Result<(), String> {
-        match &self.session_store_state.store {
-            Some(store) => store
-                .persist_turn(session_id, display_transcript, model_history)
-                .map_err(|e| e.to_string()),
-            None => Err("session store unavailable".to_string()),
-        }
-    }
-
     fn update_model_selection(
         &self,
         session_id: &str,
@@ -1364,26 +1343,6 @@ impl session_turn::SessionTurnSessions for TauriSessionTurnAdapters<'_> {
         }
     }
 
-    fn update_status(&self, session_id: &str, status: &str) -> Result<(), String> {
-        match &self.session_store_state.store {
-            Some(store) => store
-                .update_status(session_id, status)
-                .map_err(|e| e.to_string()),
-            None => Err("session store unavailable".to_string()),
-        }
-    }
-}
-
-impl session_turn::SessionTurnConversation for TauriSessionTurnAdapters<'_> {
-    fn cached_history(&self, session_id: &str) -> Option<Vec<rig::completion::message::Message>> {
-        let mut store = self.conversation_state.store.lock().unwrap();
-        store.get_history_if_present(session_id)
-    }
-
-    fn store_history(&self, session_id: &str, history: Vec<rig::completion::message::Message>) {
-        let mut store = self.conversation_state.store.lock().unwrap();
-        store.store_history(session_id, history);
-    }
 }
 
 impl session_turn::SessionTurnSkills for TauriSessionTurnAdapters<'_> {
@@ -1411,6 +1370,56 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
                 .state::<ApprovalBrokerState>()
                 .broker()
                 .expect("approval broker is installed during app setup");
+            if providers::is_acp_provider(request.provider) {
+                if request.custom_profile.is_some() {
+                    return Err(LlmError::ProviderError(
+                        "Factory Droid ACP does not support custom agent profiles with Rig-managed toolsets. Select a non-ACP provider for that agent."
+                            .to_string(),
+                    ));
+                }
+                let (existing_acp_session_id, fallback_context_summary) =
+                    if let (Some(store), Some(sid)) =
+                        (&self.session_store_state.store, request.session_id)
+                    {
+                        let existing_sid = store
+                            .get_session(sid)
+                            .ok()
+                            .flatten()
+                            .and_then(|detail| detail.acp_session_id);
+                        // The seed is needed precisely when `session/load`
+                        // fails for an existing Droid session (expired or
+                        // evicted), so compute it regardless of whether an
+                        // ACP session id is stored.
+                        let fallback = conversation::Conversation::for_session(store, sid)
+                            .acp_seed_context()
+                            .ok()
+                            .flatten();
+                        (existing_sid, fallback)
+                    } else {
+                        (None, None)
+                    };
+                let acp_runs = Arc::clone(&*self.app.state::<Arc<acp::turn::AcpRunRegistry>>());
+                return acp::turn::run_acp_turn(
+                    acp::turn::AcpTurnRequest {
+                        prompt: request.prompt,
+                        model: request.model,
+                        variant: request.variant,
+                        api_key: request.api_key,
+                        workspace: request.workspace.as_ref(),
+                        existing_acp_session_id: existing_acp_session_id.as_deref(),
+                        fallback_context_summary: fallback_context_summary.as_deref(),
+                        matched_skills_section: request.matched_skills_section.as_deref(),
+                        invoked_skill_section: request.invoked_skill_section.as_deref(),
+                        memory_section: request.memory_section.as_deref(),
+                        gospel_session_id: request.session_id,
+                        run_id: request.run_id,
+                        approval_broker: Some(broker),
+                        run_registry: Some(acp_runs),
+                    },
+                    move |event| on_event(session_turn::SessionTurnEvent::from(event)),
+                )
+                .await;
+            }
             let external_path_approval: Arc<dyn ExternalPathApproval> =
                 Arc::new(BrokerExternalPathApproval {
                     broker: broker.clone(),
@@ -1605,7 +1614,6 @@ impl session_turn::SessionTurnVerification for TauriSessionTurnAdapters<'_> {
 async fn complete_streaming(
     app: tauri::AppHandle,
     app_config: tauri::State<'_, AppConfigState>,
-    conversation_state: tauri::State<'_, ConversationState>,
     session_store_state: tauri::State<'_, SessionStoreState>,
     trace_state: tauri::State<'_, TraceState>,
     skill_cache: tauri::State<'_, SkillCache>,
@@ -1621,13 +1629,16 @@ async fn complete_streaming(
     delegated_agent: Option<session_turn::DelegatedAgentRequest>,
     run_id: String,
 ) -> Result<String, llm::LlmErrorDto> {
+    if providers::is_acp_provider(&provider) && !acp::droid::is_credentialed_sync() {
+        let _ = acp::droid::probe_auth_status().await;
+    }
+
     let (delegate_provider, delegate_model, delegate_api_key) =
         resolve_delegate_completion_config(app_config.inner(), &provider, &model);
 
     let adapters = TauriSessionTurnAdapters {
         app: &app,
         app_config: app_config.inner(),
-        conversation_state: conversation_state.inner(),
         session_store_state: session_store_state.inner(),
         trace_state: trace_state.inner(),
         skill_cache: skill_cache.inner(),
@@ -1644,10 +1655,10 @@ async fn complete_streaming(
     let memory = session_turn::NoOpMemory;
     let turn_future = session_turn::run_streaming_turn(
         session_turn::StreamingTurnDependencies {
+            store: session_store_state.store.as_ref(),
             workspace: &adapters,
             credentials: &adapters,
             sessions: &adapters,
-            conversation: &adapters,
             skills: &adapters,
             agents: &adapters,
             llm: &adapters,
@@ -1698,8 +1709,10 @@ async fn complete_streaming(
 #[tauri::command]
 fn cancel_streaming(
     streaming_handles: tauri::State<'_, StreamingRunHandles>,
+    acp_runs: tauri::State<'_, Arc<acp::turn::AcpRunRegistry>>,
     session_id: String,
 ) -> Result<(), String> {
+    acp_runs.cancel_session(&session_id);
     streaming_handles.cancel(&session_id);
     Ok(())
 }
@@ -1748,7 +1761,10 @@ async fn start_provider_oauth(
 }
 
 #[tauri::command]
-fn is_provider_authenticated(provider: String) -> ApiKeyStatus {
+async fn is_provider_authenticated(provider: String) -> ApiKeyStatus {
+    if providers::is_acp_provider(&provider) {
+        let _ = acp::droid::probe_auth_status().await;
+    }
     ApiKeyStatus {
         configured: keychain::provider_has_credentials(&provider),
     }
@@ -1763,7 +1779,10 @@ fn list_oauth_providers() -> Vec<String> {
 }
 
 #[tauri::command]
-fn logout_provider_oauth(provider: String) -> Result<(), String> {
+async fn logout_provider_oauth(provider: String) -> Result<(), String> {
+    if providers::is_acp_provider(&provider) {
+        return acp::droid::logout().await;
+    }
     provider_credentials::logout_oauth(&provider).map_err(|e| e.to_string())
 }
 
@@ -2280,12 +2299,14 @@ fn harvest_workspace_skill_tasks(
         let Some(store) = session_store.store.as_ref() else {
             break;
         };
-        let Ok(Some(detail)) = store.get_session(&record.id) else {
+        let Ok(entries) = crate::conversation::Conversation::for_session(store, &record.id)
+            .skill_harvest_entries()
+        else {
             continue;
         };
         transcripts.push(skill_opt::HarvestedTranscript {
-            session_id: detail.id,
-            display_transcript: detail.display_transcript,
+            session_id: record.id.clone(),
+            entries,
         });
     }
 
@@ -2321,6 +2342,12 @@ async fn run_skill_selection_replay(
     model: String,
     variant: Option<String>,
 ) -> Result<skill_opt::OptimizationConclusion, String> {
+    if providers::is_acp_provider(&provider) {
+        return Err(
+            "Skill optimization is not supported for Factory Droid ACP yet. Choose a non-ACP model for skill optimization."
+                .to_string(),
+        );
+    }
     let (workspace_path, train, selection) =
         harvest_workspace_skill_tasks(app_config.inner(), session_store.inner(), &skill_name)?;
     let mut tasks = train;
@@ -2370,6 +2397,12 @@ async fn optimize_skill_from_sessions(
     model: String,
     variant: Option<String>,
 ) -> Result<skill_opt::OptimizationConclusion, String> {
+    if providers::is_acp_provider(&provider) {
+        return Err(
+            "Skill optimization is not supported for Factory Droid ACP yet. Choose a non-ACP model for skill optimization."
+                .to_string(),
+        );
+    }
     let (workspace_path, train, selection) =
         harvest_workspace_skill_tasks(app_config.inner(), session_store.inner(), &skill_name)?;
     let mut tasks = train;
@@ -2760,19 +2793,32 @@ async fn generate_session_title(
 
     // The title is metadata: use a separate, tool-free request and retain the
     // persisted excerpt if credentials, the provider, or the deadline fail.
-    let generated = match provider_credentials::api_key_for_rig(&detail.provider) {
-        Ok(api_key) => {
-            llm::generate_session_title(&detail.provider, &detail.model, &api_key, &prompt)
+    let generated = if providers::is_acp_provider(&detail.provider) {
+        match providers::fallback_rig_credentials() {
+            Some((provider, model, api_key)) => llm::generate_session_title(&provider, &model, &api_key, &prompt)
                 .await
-                .unwrap_or_else(|_| fallback.clone())
+                .unwrap_or_else(|_| fallback.clone()),
+            None => fallback.clone(),
         }
-        Err(_) => fallback.clone(),
+    } else {
+        match provider_credentials::api_key_for_rig(&detail.provider) {
+            Ok(api_key) => {
+                llm::generate_session_title(&detail.provider, &detail.model, &api_key, &prompt)
+                    .await
+                    .unwrap_or_else(|_| fallback.clone())
+            }
+            Err(_) => fallback.clone(),
+        }
     };
     store
         .update_session_title_if_current(&session_id, &fallback, &generated)
         .map(|updated| updated.then_some(generated))
         .map_err(|error| error.to_string())
 }
+
+use crate::conversation::ExportFormat;
+#[cfg(test)]
+use crate::conversation::projection::{project_debug, project_transcript, slice_display_transcript};
 
 /// A page of a session's Display Transcript. `transcript_start` is the index of
 /// the first returned entry within the full transcript; `transcript_total` is
@@ -2785,35 +2831,16 @@ pub struct SessionTranscriptPage {
     pub transcript_total: usize,
 }
 
-/// Slices a Display Transcript JSON array into a `tail`-sized window ending at
-/// `before` (exclusive; defaults to the end). Returns `(page_json, start, total)`.
-fn slice_display_transcript(
-    raw: &str,
-    tail: Option<u32>,
-    before: Option<u32>,
-) -> (String, usize, usize) {
-    let entries = parse_display_transcript(raw);
-    let total = entries.len();
-    let end = before.map(|b| (b as usize).min(total)).unwrap_or(total);
-    let start = tail
-        .map(|t| end.saturating_sub(t as usize))
-        .unwrap_or(0);
-    let page =
-        serde_json::to_string(&entries[start..end]).unwrap_or_else(|_| "[]".to_string());
-    (page, start, total)
-}
-
 #[tauri::command]
 fn get_session(
     session_store: tauri::State<'_, SessionStoreState>,
-    conversation_state: tauri::State<'_, ConversationState>,
     app_config: tauri::State<'_, AppConfigState>,
     session_id: String,
     tail: Option<u32>,
     before: Option<u32>,
 ) -> Result<SessionTranscriptPage, String> {
-    let detail = match &session_store.store {
-        Some(store) => authorized_session_detail(store, &session_id, app_config.inner())?,
+    let store = match &session_store.store {
+        Some(store) => store,
         None => {
             return Err(session_store
                 .init_warning
@@ -2821,33 +2848,12 @@ fn get_session(
                 .unwrap_or_else(|| "Session store is unavailable".to_string()));
         }
     };
+    let detail = authorized_session_detail(store, &session_id, app_config.inner())?;
 
-    // Hydrate the in-memory conversation store with the persisted Model History
-    // so a subsequent `complete_streaming` call can continue the conversation
-    // with prior turns visible to the LLM, not just the UI transcript. Only the
-    // first page seeds a missing cache entry; an existing entry may already
-    // contain newer history from an in-flight turn.
-    if before.is_none() {
-        if let Some(model_history_json) = detail.model_history.as_deref() {
-            match model_history::parse_model_history(model_history_json) {
-                Ok(messages) if !messages.is_empty() => {
-                    let mut store = conversation_state.store.lock().unwrap();
-                    store.seed_history(&session_id, messages);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to parse model history for session {}: {}",
-                        session_id,
-                        e
-                    );
-                }
-            }
-        }
-    }
-
-    let (display_transcript, transcript_start, transcript_total) =
-        slice_display_transcript(&detail.display_transcript, tail, before);
+    let conversation = crate::conversation::Conversation::for_session(store, &session_id);
+    let (display_transcript, transcript_start, transcript_total) = conversation
+        .transcript_page(tail, before)
+        .map_err(|error| error.to_string())?;
     Ok(SessionTranscriptPage {
         id: detail.id,
         display_transcript,
@@ -2856,10 +2862,46 @@ fn get_session(
     })
 }
 
+fn run_session_message_action_in(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    streaming_handles: &StreamingRunHandles,
+    request: session_actions::MessageActionRequest,
+) -> Result<SessionDetail, String> {
+    streaming_handles.mutate_if_idle([request.session_id.as_str()], || {
+        // Workspace authorization stays at the command layer; the
+        // Conversation owns every history-shaped consequence of the action.
+        validate_session_access(store, &request.session_id, app_config)?;
+        let conversation = crate::conversation::Conversation::for_session(store, &request.session_id);
+        if request.fork {
+            let prompt_index = request
+                .turn_count
+                .checked_sub(1)
+                .ok_or("No user turn to fork")?;
+            conversation
+                .fork(crate::conversation::ForkTarget {
+                    prompt_index,
+                    expected_user_turns: request.expected_user_turns,
+                    response_text: &request.response_text,
+                })
+                .map_err(|error| error.to_string())
+        } else {
+            let detail = conversation
+                .retry(crate::conversation::RetryTarget {
+                    prompt_index: request.turn_count,
+                    expected_user_turns: request.expected_user_turns,
+                    failed_response: request.failed_response,
+                    prompt: &request.retry_prompt,
+                })
+                .map_err(|error| error.to_string())?;
+            Ok(detail)
+        }
+    })
+}
+
 #[tauri::command]
-fn run_session_message_action(
+async fn run_session_message_action(
     session_store: tauri::State<'_, SessionStoreState>,
-    conversation_state: tauri::State<'_, ConversationState>,
     app_config: tauri::State<'_, AppConfigState>,
     streaming_handles: tauri::State<'_, StreamingRunHandles>,
     request: session_actions::MessageActionRequest,
@@ -2868,81 +2910,38 @@ fn run_session_message_action(
         .store
         .as_ref()
         .ok_or("Session store is unavailable")?;
-    streaming_handles.mutate_if_idle([request.session_id.as_str()], || {
-        let source = authorized_session_detail(store, &request.session_id, app_config.inner())?;
-        session_actions::validate_turn_count(
-            source.model_history.as_deref(),
-            request.expected_user_turns,
-            (!request.fork && request.failed_response).then_some(request.turn_count),
-        )?;
-        let fork_turn_index = match request.fork {
-            true => Some(
-                request
-                    .turn_count
-                    .checked_sub(1)
-                    .ok_or("No user turn to fork")?,
-            ),
-            false => None,
-        };
-        let history = if let Some(turn_index) = fork_turn_index {
-            session_actions::history_through_response(
-                source.model_history.as_deref(),
-                turn_index,
-                &request.response_text,
-            )?
-        } else {
-            session_actions::history_before_turn(
-                source.model_history.as_deref(),
-                request.turn_count,
-            )?
-        };
-        let persistence = session_turn::successful_turn_persistence(Some(&history), None)
-            .ok_or("Unable to prepare conversation history")?;
-        let model_history = persistence
-            .model_history
-            .as_deref()
-            .ok_or("Unable to save conversation history")?;
-        // A retried prompt stays in the saved transcript (unlike model
-        // history, which the new turn re-extends itself) so a failed or
-        // abandoned retry cannot silently drop it from the user's record.
-        // Both transcript slices preserve turns pruned from Model History.
-        let display_transcript = if let Some(turn_index) = fork_turn_index {
-            session_actions::transcript_through_response(
-                &source.display_transcript,
-                turn_index,
-                &request.response_text,
-            )?
-        } else {
-            session_actions::transcript_through_prompt(
-                &source.display_transcript,
-                request.turn_count,
-                &request.retry_prompt,
-            )?
-        };
-        let detail = if request.fork {
-            store
-                .fork_session(&request.session_id, &display_transcript, model_history)
-                .map_err(|error| error.to_string())?
-        } else {
-            store
-                .persist_turn(
-                    &request.session_id,
-                    &display_transcript,
-                    Some(model_history),
-                )
-                .map_err(|error| error.to_string())?;
-            store
-                .get_session(&request.session_id)
-                .map_err(|error| error.to_string())?
-                .ok_or("Session not found")?
-        };
-        conversation_state
-            .store
-            .lock()
-            .unwrap()
-            .store_history(&detail.id, history);
-        Ok(detail)
-    })
+    let source_acp_session_id = if request.fork {
+        store
+            .get_session(&request.session_id)
+            .ok()
+            .flatten()
+            .and_then(|detail| detail.acp_session_id)
+    } else {
+        None
+    };
+    let is_latest_fork =
+        request.fork && request.turn_count == request.expected_user_turns;
+    let forked = run_session_message_action_in(
+        store,
+        app_config.inner(),
+        streaming_handles.inner(),
+        request,
+    )?;
+    if is_latest_fork && providers::is_acp_provider(&forked.provider) {
+        if let Some(src_acp_id) = source_acp_session_id {
+            let cwd = app_config
+                .store
+                .as_ref()
+                .and_then(|cfg| cfg.get_active_workspace().ok().flatten())
+                .map(|ws| std::path::PathBuf::from(ws.path));
+            if let Some(forked_acp_id) =
+                acp::turn::fork_acp_session(&src_acp_id, cwd.as_deref()).await
+            {
+                let _ = store.set_acp_session_id(&forked.id, Some(&forked_acp_id));
+            }
+        }
+    }
+    Ok(forked)
 }
 
 #[tauri::command]
@@ -3312,139 +3311,6 @@ fn cleanup_stale_drafts(
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ExportFormat {
-    Transcript,
-    Debug,
-    Internal,
-}
-
-const DEBUG_EXPORT_METADATA_MAX_BYTES: usize = 200;
-
-fn project_debug_metadata(value: &str) -> String {
-    let redacted = trace::redacted_text(value);
-    text_utils::truncate_text_bytes(&redacted, DEBUG_EXPORT_METADATA_MAX_BYTES).0
-}
-
-/// Parse the persisted Display Transcript JSON into an array of entries. A
-/// malformed or legacy payload yields an empty array rather than the raw
-/// string, so exports never fall back to returning unprojected input.
-fn parse_display_transcript(raw: &str) -> Vec<serde_json::Value> {
-    serde_json::from_str::<Vec<serde_json::Value>>(raw).unwrap_or_default()
-}
-
-fn project_shared_export_fields(
-    entry: &serde_json::Map<String, serde_json::Value>,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let role = entry.get("role").and_then(|value| value.as_str())?;
-    if role != "user" && role != "assistant" {
-        return None;
-    }
-
-    let mut projected = serde_json::Map::new();
-    projected.insert(
-        "role".to_string(),
-        serde_json::Value::String(role.to_string()),
-    );
-    if let Some(content) = entry.get("content").and_then(|value| value.as_str()) {
-        projected.insert(
-            "content".to_string(),
-            serde_json::Value::String(content.to_string()),
-        );
-    }
-    if let Some(error) = entry.get("error").and_then(|value| value.as_bool()) {
-        projected.insert("error".to_string(), serde_json::Value::Bool(error));
-    }
-    if let Some(controlled_stop) = entry
-        .get("controlled_stop")
-        .and_then(|value| value.as_bool())
-    {
-        projected.insert(
-            "controlled_stop".to_string(),
-            serde_json::Value::Bool(controlled_stop),
-        );
-    }
-    Some(projected)
-}
-
-/// Safe-to-share Transcript projection. Preserves only user/assistant text and
-/// existing user-visible error/controlled-stop status metadata. Removes tool
-/// blocks, tool IDs, tool names, arguments, and raw tool results.
-fn project_transcript(raw: &str) -> String {
-    let entries = parse_display_transcript(raw);
-    let projected: Vec<serde_json::Value> = entries
-        .iter()
-        .filter_map(|entry| {
-            let obj = entry.as_object()?;
-            project_shared_export_fields(obj).map(serde_json::Value::Object)
-        })
-        .collect();
-    serde_json::to_string(&projected).unwrap_or_else(|_| "[]".to_string())
-}
-
-/// Bounded diagnostic Debug projection. Preserves the ordered action shape for
-/// diagnostics but never exports raw tool arguments or result bodies. Tool
-/// identity (name, id), status, and a bounded result-length marker are kept.
-fn project_debug(raw: &str) -> String {
-    let entries = parse_display_transcript(raw);
-    let projected: Vec<serde_json::Value> = entries
-        .iter()
-        .filter_map(|entry| {
-            let obj = entry.as_object()?;
-            let mut out = project_shared_export_fields(obj)?;
-            if let Some(blocks) = obj.get("blocks").and_then(|b| b.as_array()) {
-                let debug_blocks: Vec<serde_json::Value> = blocks
-                    .iter()
-                    .filter_map(|block| {
-                        let b_obj = block.as_object()?;
-                        let mut dbg = serde_json::Map::new();
-                        if let Some(kind) = b_obj.get("kind").and_then(|v| v.as_str()) {
-                            dbg.insert(
-                                "kind".to_string(),
-                                serde_json::Value::String(project_debug_metadata(kind)),
-                            );
-                        }
-                        if let Some(id) = b_obj.get("id").and_then(|v| v.as_str()) {
-                            dbg.insert(
-                                "id".to_string(),
-                                serde_json::Value::String(project_debug_metadata(id)),
-                            );
-                        }
-                        if let Some(name) = b_obj.get("name").and_then(|v| v.as_str()) {
-                            dbg.insert(
-                                "name".to_string(),
-                                serde_json::Value::String(project_debug_metadata(name)),
-                            );
-                        }
-                        if let Some(status) = b_obj.get("status").and_then(|v| v.as_str()) {
-                            dbg.insert(
-                                "status".to_string(),
-                                serde_json::Value::String(project_debug_metadata(status)),
-                            );
-                        }
-                        if let Some(result) = b_obj.get("result").and_then(|v| v.as_str()) {
-                            let byte_len = result.len();
-                            dbg.insert(
-                                "result".to_string(),
-                                serde_json::Value::String(format!("[redacted: {byte_len} bytes]")),
-                            );
-                        }
-                        if dbg.is_empty() {
-                            None
-                        } else {
-                            Some(serde_json::Value::Object(dbg))
-                        }
-                    })
-                    .collect();
-                out.insert("blocks".to_string(), serde_json::Value::Array(debug_blocks));
-            }
-            Some(serde_json::Value::Object(out))
-        })
-        .collect();
-    serde_json::to_string(&projected).unwrap_or_else(|_| "[]".to_string())
-}
-
 #[tauri::command]
 fn export_session(
     session_store: tauri::State<'_, SessionStoreState>,
@@ -3454,13 +3320,26 @@ fn export_session(
 ) -> Result<String, String> {
     match &session_store.store {
         Some(store) => {
-            let detail = authorized_session_detail(store, &session_id, app_config.inner())?;
+            validate_session_access(store, &session_id, app_config.inner())?;
 
+            let conversation = crate::conversation::Conversation::for_session(store, &session_id);
             match format {
-                ExportFormat::Transcript => Ok(project_transcript(&detail.display_transcript)),
-                ExportFormat::Debug => Ok(project_debug(&detail.display_transcript)),
+                ExportFormat::Transcript => conversation
+                    .export_transcript()
+                    .map_err(|error| error.to_string()),
+                ExportFormat::Debug => conversation
+                    .export_debug()
+                    .map_err(|error| error.to_string()),
                 ExportFormat::Internal => {
-                    // Full internal: Display Transcript + Model History
+                    let (display_transcript, model_history) = conversation
+                        .internal_history()
+                        .map_err(|error| error.to_string())?;
+                    let detail = store
+                        .get_session(&session_id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("Session not found: {}", session_id))?;
+                    // The command adds the metadata envelope; the history
+                    // shapes inside are the Conversation's projection.
                     let export = serde_json::json!({
                         "session": {
                             "id": detail.id,
@@ -3472,10 +3351,8 @@ fn export_session(
                             "created_at": detail.created_at,
                             "updated_at": detail.updated_at,
                         },
-                        "display_transcript": serde_json::from_str::<serde_json::Value>(&detail.display_transcript)
-                            .unwrap_or(serde_json::json!([])),
-                        "model_history": detail.model_history.as_ref()
-                            .and_then(|h| serde_json::from_str::<serde_json::Value>(h).ok()),
+                        "display_transcript": display_transcript,
+                        "model_history": model_history,
                     });
                     serde_json::to_string_pretty(&export).map_err(|e| e.to_string())
                 }
@@ -3510,6 +3387,29 @@ fn export_archived_sessions(
     }
 }
 
+fn import_archived_sessions_checked(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    payload: &str,
+    workspace_id: Option<&str>,
+) -> Result<Vec<ArchivedSessionRecord>, String> {
+    validate_optional_workspace_id_access(workspace_id, app_config)?;
+    let active_ws_id = active_workspace_id(app_config);
+    let authorized_workspace = match (workspace_id, active_ws_id.as_deref()) {
+        (Some(requested), Some(active)) if requested == active => Some(active),
+        (None, None) => None,
+        (Some(_), _) => {
+            return Err("Workspace does not match the active workspace".to_string());
+        }
+        (None, Some(_)) => {
+            return Err("Cannot import unscoped sessions while a workspace is active".to_string());
+        }
+    };
+    store
+        .import_archived_sessions(payload, authorized_workspace)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn import_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
@@ -3517,14 +3417,13 @@ fn import_archived_sessions(
     payload: String,
     workspace_id: Option<String>,
 ) -> Result<Vec<ArchivedSessionRecord>, String> {
-    if let Some(ref workspace_id) = workspace_id {
-        validate_workspace_id_access(workspace_id, app_config.inner())?;
-    }
-
     match &session_store.store {
-        Some(store) => store
-            .import_archived_sessions(&payload, workspace_id.as_deref())
-            .map_err(|e| e.to_string()),
+        Some(store) => import_archived_sessions_checked(
+            store,
+            app_config.inner(),
+            &payload,
+            workspace_id.as_deref(),
+        ),
         None => Err(session_store
             .init_warning
             .clone()
@@ -3815,15 +3714,13 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(app_config_state)
-        .manage(ConversationState {
-            store: std::sync::Mutex::new(ConversationStore::new()),
-        })
         .manage(session_store_state)
         .manage(trace_state)
         .manage(SkillCache::new())
         .manage(AgentCache::new())
         .manage(ApprovalBrokerState::new())
         .manage(StreamingRunHandles::new())
+        .manage(Arc::new(acp::turn::AcpRunRegistry::new()))
         .manage(mcp_runtime::McpRuntime::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -4755,6 +4652,69 @@ mod session_access {
 
         assert!(error.contains("active workspace"));
     }
+
+    #[test]
+    fn import_archived_sessions_rejects_inactive_workspace_and_unscoped_when_workspace_active() {
+        let (_root, app_state, session_store, first_id, second_id) = setup();
+        let s = session_store
+            .create_session("Archived", "openai", "gpt-4", Some(&first_id))
+            .unwrap();
+        session_store.persist_turn(&s.id, "[]", None).unwrap();
+        session_store.archive_session(&s.id).unwrap();
+        let export = session_store
+            .export_archived_sessions(std::slice::from_ref(&s.id))
+            .unwrap();
+        session_store.delete_archived_session(&s.id).unwrap();
+
+        assert!(import_archived_sessions_checked(
+            &session_store,
+            &app_state,
+            &export,
+            Some(&second_id)
+        )
+        .is_err());
+        assert!(
+            import_archived_sessions_checked(&session_store, &app_state, &export, None).is_err()
+        );
+    }
+
+    #[test]
+    fn import_archived_sessions_allows_active_workspace_and_unscoped_when_no_workspace_active() {
+        let (_root, app_state, session_store, first_id, second_id) = setup();
+        let s = session_store
+            .create_session("Archived", "openai", "gpt-4", Some(&second_id))
+            .unwrap();
+        session_store.persist_turn(&s.id, "[]", None).unwrap();
+        session_store.archive_session(&s.id).unwrap();
+        let export = session_store
+            .export_archived_sessions(std::slice::from_ref(&s.id))
+            .unwrap();
+        session_store.delete_archived_session(&s.id).unwrap();
+
+        let imported_active = import_archived_sessions_checked(
+            &session_store,
+            &app_state,
+            &export,
+            Some(&first_id),
+        )
+        .unwrap();
+        assert_eq!(imported_active.len(), 1);
+        assert_eq!(
+            imported_active[0].workspace_id.as_deref(),
+            Some(first_id.as_str())
+        );
+
+        let unscoped_app_state = AppConfigState {
+            store: Some(AppConfigStore::in_memory_for_test().unwrap()),
+            init_warning: None,
+        };
+        let unscoped_store = SessionStore::in_memory_for_test().unwrap();
+        let imported_unscoped =
+            import_archived_sessions_checked(&unscoped_store, &unscoped_app_state, &export, None)
+                .unwrap();
+        assert_eq!(imported_unscoped.len(), 1);
+        assert_eq!(imported_unscoped[0].workspace_id, None);
+    }
 }
 
 #[cfg(test)]
@@ -4915,5 +4875,69 @@ mod custom_provider_command_tests {
             .available_models
             .iter()
             .any(|model| model.provider == id && model.model == "llama-3"));
+    }
+}
+
+#[cfg(test)]
+mod session_message_action_tests {
+    use super::*;
+    use crate::app_config::AppConfigStore;
+    use rig::completion::message::Message;
+
+    #[test]
+    fn retry_through_the_command_truncates_the_persisted_history() {
+        let session_store = SessionStore::in_memory_for_test().unwrap();
+        let app_config = AppConfigState {
+            store: Some(AppConfigStore::in_memory_for_test().unwrap()),
+            init_warning: None,
+        };
+        let streaming_handles = StreamingRunHandles::new();
+
+        let session = session_store
+            .create_session("Chat", "openai", "gpt-4", None)
+            .unwrap();
+        let full_history = vec![
+            Message::user("first"),
+            Message::assistant("answer 1"),
+            Message::user("second"),
+            Message::assistant("answer 2"),
+        ];
+        let transcript = serde_json::json!([
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "answer 1", "blocks": []},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "content": "answer 2", "blocks": []},
+        ])
+        .to_string();
+        session_store
+            .persist_turn(
+                &session.id,
+                &transcript,
+                Some(&serde_json::to_string(&full_history).unwrap()),
+            )
+            .unwrap();
+
+        let detail = run_session_message_action_in(
+            &session_store,
+            &app_config,
+            &streaming_handles,
+            session_actions::MessageActionRequest {
+                session_id: session.id.clone(),
+                turn_count: 1,
+                fork: false,
+                response_text: "answer 2".to_string(),
+                expected_user_turns: 2,
+                failed_response: false,
+                retry_prompt: "second".to_string(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(detail.id, session.id);
+        assert_eq!(
+            conversation::parse_model_history(detail.model_history.as_deref().unwrap()).unwrap(),
+            full_history[..2],
+            "the retried turn and everything after it leave Model History"
+        );
     }
 }

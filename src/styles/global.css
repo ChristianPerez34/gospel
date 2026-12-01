@@ -392,14 +392,6 @@ summary,
   white-space: nowrap;
 }
 
-.task-rail-project-active {
-  font-size: 10px;
-  font-family: var(--font-mono);
-  color: var(--accent-structure);
-  text-transform: none;
-  letter-spacing: normal;
-}
-
 .task-rail-group-count {
   font-family: var(--font-mono);
   font-size: 10px;
@@ -518,9 +510,13 @@ summary,
   min-width: 0;
 }
 
+.task-rail-meta > span[aria-hidden="true"] {
+  flex-shrink: 0;
+}
+
 .task-rail-state {
   min-width: 0;
-  max-width: 62%;
+  max-width: 75%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -549,8 +545,7 @@ summary,
 
 .task-rail-meta-project {
   min-width: 0;
-  max-width: 50%;
-  flex-shrink: 0;
+  flex: 1 1 0%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
