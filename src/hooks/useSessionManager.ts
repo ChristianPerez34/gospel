@@ -83,7 +83,7 @@ export interface UseSessionManagerResult {
   /** Begins fetching a session's first transcript page on intent signals
    * (hover/focus) so the eventual select resolves instantly. */
   prefetchSession: (session: Session) => void;
-  createTask: (title: string, workspaceId: string) => Promise<Session>;
+  createTask: (title: string, workspaceId: string, modelOverride?: SelectedModel) => Promise<Session>;
   messageActionsPending: boolean;
   retryMessage: (messageId: string) => Promise<void>;
   forkMessage: (messageId: string) => Promise<void>;
@@ -986,9 +986,19 @@ export function useSessionManager({
   }, [resetStream, setHistoryPending]);
 
   const createTask = useCallback(
-    async (title: string, workspaceId: string): Promise<Session> => {
+    async (title: string, workspaceId: string, modelOverride?: SelectedModel): Promise<Session> => {
       if (!title.trim() || !workspaceId) throw new Error("A task name and workspace are required.");
-      if (!selectedModel || !selectedModelAvailable) {
+      const candidate = modelOverride ?? selectedModel;
+      const candidateAvailable = Boolean(
+        candidate &&
+          models.some(
+            (model) =>
+              model.provider.toLowerCase() === candidate.provider.toLowerCase() &&
+              model.model === candidate.model &&
+              model.configured !== false
+          )
+      );
+      if (!candidate || !candidateAvailable) {
         throw new Error("Select an available model before creating a task.");
       }
       const switchPromise = switchToWorkspace(workspaceId);
@@ -999,9 +1009,9 @@ export function useSessionManager({
       const record = await invoke<{ id: string }>("create_session", {
         title: title.trim(),
         workspaceId,
-        provider: selectedModel.provider,
-        model: selectedModel.model,
-        variant: selectedModel.variant ?? null,
+        provider: candidate.provider,
+        model: candidate.model,
+        variant: candidate.variant ?? null,
         agentId: agentId ?? null,
       });
       if (!record?.id) throw new Error("The task could not be saved. Try again.");
@@ -1009,9 +1019,9 @@ export function useSessionManager({
         id: record.id,
         title: title.trim(),
         workspaceId,
-        provider: selectedModel.provider,
-        model: selectedModel.model,
-        variant: selectedModel.variant ?? null,
+        provider: candidate.provider,
+        model: candidate.model,
+        variant: candidate.variant ?? null,
         agentId,
         messages: [],
         timestamp: new Date(),
@@ -1029,9 +1039,9 @@ export function useSessionManager({
     },
     [
       agentId,
+      models,
       onSessionsChange,
       selectedModel,
-      selectedModelAvailable,
       setHistoryPending,
       switchToWorkspace,
     ]

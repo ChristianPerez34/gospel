@@ -3,7 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAgents } from "../hooks/useAgents";
 import { AutonomyPolicyProvider, useAutonomyPolicy } from "../hooks/useAutonomyPolicy";
 import type { ModelVariantWarningPayload } from "../hooks/useChatStream";
-import { useModelAvailability } from "../hooks/useModelAvailability";
+import {
+  getWorkspaceLastModel,
+  resolveWorkspaceLastModel,
+  saveWorkspaceLastModel,
+  useModelAvailability,
+} from "../hooks/useModelAvailability";
 import { useModelPreferences } from "../hooks/useModelPreferences";
 import { useSessionManager } from "../hooks/useSessionManager";
 import { useSessionShortcuts } from "../hooks/useSessionShortcuts";
@@ -345,7 +350,20 @@ function AppShellContent() {
     setCreatingTask(true);
     setTaskCreationError(null);
     try {
-      await session.createTask("New chat", workspaceId);
+      // A task started from the workspace picker may target a workspace other
+      // than the active one, whose last model differs from the current
+      // selection. Resolve it synchronously so creation uses it even though
+      // the restore effect only runs after the workspace switch lands.
+      const remembered = resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models);
+      const modelOverride =
+        remembered && !sameModelSelection(selectedModelRef.current, remembered)
+          ? remembered
+          : undefined;
+      if (modelOverride) {
+        setSelectedModel(modelOverride);
+        selectedModelRef.current = modelOverride;
+      }
+      await session.createTask("New chat", workspaceId, modelOverride);
       sessionLoadGenerationRef.current += 1;
       requestAnimationFrame(() => {
         document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
@@ -822,6 +840,28 @@ function AppShellContent() {
     activeSessionVariant,
     setSelectedModel,
   ]);
+
+  // Remember the last model used per workspace so a new task defaults to it.
+  useEffect(() => {
+    if (!selectedModel) return;
+    const workspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
+    if (!workspaceId) return;
+    saveWorkspaceLastModel(workspaceId, selectedModel);
+  }, [selectedModel, activeSession?.workspaceId, activeWorkspace?.id]);
+
+  const restoredWorkspaceRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (activeSessionId) return;
+    const workspaceId = activeWorkspace?.id;
+    if (!workspaceId || models.length === 0) return;
+    if (restoredWorkspaceRef.current === workspaceId) return;
+    restoredWorkspaceRef.current = workspaceId;
+    const resolved = resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models);
+    if (resolved && !sameModelSelection(selectedModelRef.current, resolved)) {
+      setSelectedModel(resolved);
+      selectedModelRef.current = resolved;
+    }
+  }, [activeSessionId, activeWorkspace?.id, models, setSelectedModel]);
 
   const rollbackOptimisticModelSelection = useCallback(
     (

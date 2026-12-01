@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type AvailableModel,
   defaultStartupModel,
+  getWorkspaceLastModel,
   type ModelAvailabilitySnapshot,
+  resolveWorkspaceLastModel,
+  saveWorkspaceLastModel,
   useModelAvailability,
 } from "./useModelAvailability";
 
@@ -142,5 +145,69 @@ describe("useModelAvailability", () => {
       status: "success",
       testMessage: "Key saved",
     });
+  });
+});
+
+describe("workspace last model", () => {
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    Object.defineProperty(window, "localStorage", {
+      value: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+        clear: () => store.clear(),
+      },
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  it("returns null when no model was remembered for the workspace", () => {
+    expect(getWorkspaceLastModel("ws-1")).toBeNull();
+  });
+
+  it("round-trips the last model per workspace", () => {
+    saveWorkspaceLastModel("ws-1", { provider: "openai", model: "gpt-4o", variant: null });
+    saveWorkspaceLastModel("ws-2", { provider: "anthropic", model: "claude", variant: "v1" });
+
+    expect(getWorkspaceLastModel("ws-1")).toEqual({
+      provider: "openai",
+      model: "gpt-4o",
+      variant: null,
+    });
+    expect(getWorkspaceLastModel("ws-2")).toEqual({
+      provider: "anthropic",
+      model: "claude",
+      variant: "v1",
+    });
+  });
+
+  it("ignores a remembered model that is no longer available", () => {
+    const available: AvailableModel[] = [{ provider: "openai", model: "gpt-4o" }];
+
+    expect(
+      resolveWorkspaceLastModel({ provider: "openai", model: "gone", variant: null }, available)
+    ).toBeNull();
+  });
+
+  it("matches providers case-insensitively and drops unknown variants", () => {
+    const available: AvailableModel[] = [
+      { provider: "openai", model: "gpt-4o", variants: [{ id: "v1", name: "V1", description: "" }] },
+    ];
+
+    expect(
+      resolveWorkspaceLastModel(
+        { provider: "OpenAI", model: "gpt-4o", variant: "missing" },
+        available
+      )
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });
+    expect(
+      resolveWorkspaceLastModel({ provider: "OpenAI", model: "gpt-4o", variant: "v1" }, available)
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: "v1" });
   });
 });
