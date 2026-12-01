@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspacesProvider } from "../hooks/useWorkspaces";
 import { AppShell } from "./AppShell";
@@ -107,9 +108,14 @@ describe("AppShell task flow", () => {
   beforeEach(() => {
     capturedListeners = {};
     vi.mocked(listen).mockImplementation(async (eventName, callback) => {
-      if (!capturedListeners[eventName]) capturedListeners[eventName] = [];
-      capturedListeners[eventName].push(callback as (event: { payload: unknown }) => void);
-      return () => {};
+      const handler = callback as (event: { payload: unknown }) => void;
+      capturedListeners[eventName] ??= [];
+      capturedListeners[eventName].push(handler);
+      return () => {
+        capturedListeners[eventName] = capturedListeners[eventName].filter(
+          (listener) => listener !== handler
+        );
+      };
     });
 
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
@@ -633,6 +639,58 @@ describe("AppShell task flow", () => {
     expect(within(screen.getByRole("main")).getByText("Working in the background")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Toggle tasks, 1 session needs you" })).toBeNull();
   });
+
+  it("keeps activity from concurrent runs out of a new chat while choosing its workspace", async () => {
+    let nextSession = 0;
+    const runIds: string[] = [];
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "create_session") return { id: `task-${++nextSession}` };
+      if (cmd === "complete_streaming") runIds.push((args as { runId: string }).runId);
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <StrictMode>
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      </StrictMode>
+    );
+
+    await startTask("First running task");
+    act(() =>
+      triggerEvent("llm-tool-call", { runId: runIds[0], id: "before-picker", name: "read_file" })
+    );
+    expect(within(screen.getByRole("main")).getByTestId("inline-tool-activity-list")).toBeDefined();
+    await startTask("Second running task");
+    expect(within(screen.getByRole("main")).queryByTestId("inline-tool-activity-list")).toBeNull();
+    expect(runIds).toHaveLength(2);
+    const [firstRun, secondRun] = runIds;
+
+    await openTaskSetup();
+    act(() => {
+      triggerEvent("llm-tool-call", { runId: firstRun, id: "first-tool", name: "read_file" });
+      triggerEvent("llm-tool-call", { runId: secondRun, id: "second-tool", name: "list_files" });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }));
+    await screen.findByRole("textbox", { name: "Message input" });
+    expect(within(screen.getByRole("main")).getByText("What can I help you with?")).toBeDefined();
+
+    const rail = within(screen.getByTestId("task-rail"));
+    for (const [title, runId, ownTool, otherTool] of [
+      ["First running task", firstRun, /read file/i, /list files/i],
+      ["Second running task", secondRun, /list files/i, /read file/i],
+    ] as const) {
+      const reply = `${title} live response`;
+      act(() => triggerEvent("llm-token", { runId, token: reply }));
+      fireEvent.click(rail.getByRole("button", { name: new RegExp(title) }));
+      const chat = within(screen.getByRole("main"));
+      await chat.findByText(reply);
+      const activity = chat.getByTestId("inline-tool-activity-list").textContent;
+      expect(activity).toMatch(ownTool);
+      expect(activity).not.toMatch(otherTool);
+    }
+  });
+
   it("switches Active Workspace Context from the command palette", async () => {
     let activeWorkspace = sampleWorkspace;
     const workspaces = [sampleWorkspace, otherWorkspace];

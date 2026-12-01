@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { act, renderHook } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApprovalRequest, CurrentTurn, Message, TurnBlock } from "../types";
 import { setFrameSchedulerForTest, useChatStream } from "./useChatStream";
@@ -1463,6 +1464,121 @@ describe("useChatStream", () => {
       // holds only A's text.
       expect(turnText(result.current.currentTurn)).toBe("b-token");
       expect(turnText(lastLiveTurn(onLiveTurnForSession, "sess-a"))).toBe("a-text");
+    });
+
+    it("switching tasks never commits a frame showing the previous task's live turn", async () => {
+      const onLiveTurnForSession = vi.fn();
+      // Committed-frame recorder: layout effects run at commit, before
+      // passive effects, so this captures exactly what each commit could
+      // paint — including a stale frame the passive stash effect would only
+      // fix afterwards.
+      const committedFrames: Array<{ sessionId: string | null; turn: CurrentTurn | null }> = [];
+      const { result, rerender } = renderHook(
+        ({ sessionId }: { sessionId: string | null }) => {
+          const stream = useChatStream({ sessionId, onLiveTurnForSession });
+          useLayoutEffect(() => {
+            committedFrames.push({ sessionId, turn: stream.currentTurn });
+          });
+          return stream;
+        },
+        { initialProps: { sessionId: "sess-a" as string | null } }
+      );
+      await act(async () => {});
+
+      await act(async () => {
+        result.current.startStream({
+          provider: "openai",
+          prompt: "a",
+          model: "gpt-4o",
+          sessionId: "sess-a",
+        });
+      });
+      const runA = latestCompleteStreamingRunId();
+      await act(async () => {
+        triggerEvent<{ runId: string; token: string }>("llm-token", {
+          runId: runA,
+          token: "a-text",
+        });
+        triggerEvent("llm-tool-call", {
+          runId: runA,
+          id: "a-tool",
+          name: "read_file",
+          arguments: {},
+        });
+      });
+      expect(turnText(result.current.currentTurn)).toBe("a-text");
+      expect(
+        result.current.currentTurn?.blocks.some((b) => b.kind === "tool" && b.id === "a-tool")
+      ).toBe(true);
+
+      committedFrames.length = 0;
+      await act(async () => {
+        rerender({ sessionId: "sess-b" });
+      });
+
+      // Regression: a committed frame paired sess-b with sess-a's live turn
+      // (its latest text and tool activity — "the last couple of actions").
+      // Every committed sess-b frame must already show sess-b's live view.
+      const sessBFrames = committedFrames.filter((frame) => frame.sessionId === "sess-b");
+      expect(sessBFrames.length).toBeGreaterThan(0);
+      for (const frame of sessBFrames) {
+        expect(frame.turn).toBeNull();
+      }
+      expect(result.current.currentTurn).toBeNull();
+      // The outgoing task's turn is stashed losslessly for the task rail.
+      expect(turnText(lastLiveTurn(onLiveTurnForSession, "sess-a"))).toBe("a-text");
+    });
+
+    it("opening a new task never commits a frame showing the previous task's live turn", async () => {
+      const committedFrames: Array<{ sessionId: string | null; turn: CurrentTurn | null }> = [];
+      const { result, rerender } = renderHook(
+        ({ sessionId }: { sessionId: string | null }) => {
+          const stream = useChatStream({ sessionId });
+          useLayoutEffect(() => {
+            committedFrames.push({ sessionId, turn: stream.currentTurn });
+          });
+          return stream;
+        },
+        { initialProps: { sessionId: "sess-a" as string | null } }
+      );
+      await act(async () => {});
+
+      await act(async () => {
+        result.current.startStream({
+          provider: "openai",
+          prompt: "a",
+          model: "gpt-4o",
+          sessionId: "sess-a",
+        });
+      });
+      const runA = latestCompleteStreamingRunId();
+      await act(async () => {
+        triggerEvent<{ runId: string; token: string }>("llm-token", {
+          runId: runA,
+          token: "a-text",
+        });
+        triggerEvent("llm-tool-call", {
+          runId: runA,
+          id: "a-tool",
+          name: "read_file",
+          arguments: {},
+        });
+      });
+      expect(turnText(result.current.currentTurn)).toBe("a-text");
+
+      committedFrames.length = 0;
+      // handleNewSession switches focus to the draft (null) while the run
+      // keeps going in the background.
+      await act(async () => {
+        rerender({ sessionId: null });
+      });
+
+      const draftFrames = committedFrames.filter((frame) => frame.sessionId === null);
+      expect(draftFrames.length).toBeGreaterThan(0);
+      for (const frame of draftFrames) {
+        expect(frame.turn).toBeNull();
+      }
+      expect(result.current.currentTurn).toBeNull();
     });
 
     it("two concurrent runs while no session is focused keep separate buffers", async () => {
