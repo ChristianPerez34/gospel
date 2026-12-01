@@ -448,7 +448,9 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     currentTurnRef.current = incoming;
     setFocusedTurn(incoming ? { sessionId: focusedSessionId, turn: incoming } : null);
 
-    const previousIsRunning = Array.from(runSessionMapRef.current.values()).includes(previous);
+    const previousIsRunning = Array.from(runSessionMapRef.current.entries()).some(
+      ([runId, mapped]) => mapped === previous && activeRunIdsRef.current.has(runId)
+    );
     if (previousIsRunning) {
       if (outgoing) backgroundTurnsRef.current.set(previous, outgoing);
       if (!flushPendingForSession(previous) && outgoing) {
@@ -496,6 +498,8 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         // saved task must still update that task's own turn.
         if (focused === undefined) return false;
         const mapped = runSessionMapRef.current.get(runId);
+        // Defensive-only: every string-runId caller checks isStale first,
+        // which drops unmapped ids, so this is unreachable in practice.
         if (mapped === undefined) return false;
         return mapped !== focused;
       };
