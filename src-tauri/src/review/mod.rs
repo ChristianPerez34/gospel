@@ -5,6 +5,7 @@ pub mod detector;
 pub mod engine;
 pub mod knowledge;
 pub mod multi;
+pub mod orchestrator;
 pub mod outcome;
 pub mod progress;
 pub mod signal;
@@ -430,11 +431,11 @@ struct PrMetadata {
     body: Option<String>,
 }
 
-struct PrDiff {
-    title: String,
-    body: String,
-    diff: String,
-    warnings: Vec<String>,
+pub(crate) struct PrDiff {
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) diff: String,
+    pub(crate) warnings: Vec<String>,
 }
 
 struct FetchedPrDiff {
@@ -717,7 +718,7 @@ pub async fn get_local_diff(workspace_path: &Path) -> Result<String, String> {
         .join("\n"))
 }
 
-async fn get_pr_diff(workspace_path: &Path, pr_number: u64) -> Result<PrDiff, String> {
+pub(crate) async fn get_pr_diff(workspace_path: &Path, pr_number: u64) -> Result<PrDiff, String> {
     ensure_gh_available_and_authenticated(workspace_path).await?;
 
     let pr_arg = pr_number.to_string();
@@ -899,7 +900,7 @@ fn filter_rejected_comments(
         .collect()
 }
 
-fn load_anti_pattern_store_for_review(
+pub(crate) fn load_anti_pattern_store_for_review(
     workspace_path: &Path,
     warnings: &mut Vec<String>,
 ) -> anti_pattern::AntiPatternStore {
@@ -1192,7 +1193,7 @@ static DIFF_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static secret regex is valid")
 });
 
-fn diff_contains_secrets(diff_text: &str) -> bool {
+pub(crate) fn diff_contains_secrets(diff_text: &str) -> bool {
     DIFF_SECRET_RE.is_match(diff_text)
 }
 
@@ -2098,7 +2099,7 @@ fn pr_fetch_error(pr_number: u64, error: String) -> String {
     }
 }
 
-async fn run_git(workspace_path: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn run_git(workspace_path: &Path, args: &[&str]) -> Result<String, String> {
     run_program(workspace_path, "git", args).await
 }
 

@@ -275,7 +275,7 @@ export interface AgentSummary {
   tools: string[];
   skills: string[];
   network: boolean;
-  orchestration?: "sweep" | null;
+  orchestration?: "sweep" | "code_review" | null;
 }
 
 export interface ArchivePolicy {
