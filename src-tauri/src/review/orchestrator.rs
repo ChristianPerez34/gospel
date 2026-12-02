@@ -23,7 +23,7 @@ use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 const MAX_SCOPED_FILES: usize = 30;
@@ -440,6 +440,43 @@ struct LiveModelRunner<'a> {
 }
 
 impl<'a> LiveModelRunner<'a> {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_profiled(
+        &self,
+        provider: &str,
+        model_name: &str,
+        api_key: &str,
+        max_turns: usize,
+        deadline: Duration,
+        preamble: &str,
+        prompt: &str,
+    ) -> Result<String, LlmError> {
+        let profile = self.build_read_only_profile(max_turns, deadline);
+        let model =
+            completion_model(provider, model_name, api_key, self.request.session_id).await?;
+        let full_preamble = match profile.preamble {
+            Some(base) if !base.trim().is_empty() => format!("{preamble}\n\n{base}"),
+            _ => preamble.to_string(),
+        };
+        let result = agent_runtime::run(
+            RunRequest {
+                session_id: self.request.session_id.map(str::to_owned),
+                model,
+                prompt: prompt.to_string(),
+                preamble: Some(full_preamble),
+                history: Vec::new(),
+                tools: profile.tools,
+                guards: profile.guards,
+                additional_params: None,
+                reasoning: None,
+                subagents: None,
+            },
+            |_| {},
+        )
+        .await?;
+        Ok(result.full_response)
+    }
+
     fn build_read_only_profile(
         &self,
         max_turns: usize,
@@ -514,69 +551,31 @@ impl<'a> OrchestratorModelRunner for LiveModelRunner<'a> {
                 .deadline
                 .map(|d| d.min(SPECIALIST_DEADLINE))
                 .unwrap_or(SPECIALIST_DEADLINE);
-            let profile = self.build_read_only_profile(max_turns, deadline);
-            let model = completion_model(
+            self.run_profiled(
                 self.request.worker_provider,
                 self.request.worker_model,
                 self.request.worker_api_key,
-                self.request.session_id,
+                max_turns,
+                deadline,
+                preamble,
+                prompt,
             )
-            .await?;
-            let full_preamble = match profile.preamble {
-                Some(base) if !base.trim().is_empty() => format!("{preamble}\n\n{base}"),
-                _ => preamble.to_string(),
-            };
-            let result = agent_runtime::run(
-                RunRequest {
-                    session_id: self.request.session_id.map(str::to_owned),
-                    model,
-                    prompt: prompt.to_string(),
-                    preamble: Some(full_preamble),
-                    history: Vec::new(),
-                    tools: profile.tools,
-                    guards: profile.guards,
-                    additional_params: None,
-                    reasoning: None,
-                    subagents: None,
-                },
-                |_| {},
-            )
-            .await?;
-            Ok(result.full_response)
+            .await
         })
     }
 
     fn run_lead_synthesis<'b>(&'b self, preamble: &'b str, prompt: &'b str) -> PhaseFuture<'b> {
         Box::pin(async move {
-            let profile = self.build_read_only_profile(SYNTHESIS_MAX_TURNS, SYNTHESIS_DEADLINE);
-            let model = completion_model(
+            self.run_profiled(
                 self.request.lead_provider,
                 self.request.lead_model,
                 self.request.lead_api_key,
-                self.request.session_id,
+                SYNTHESIS_MAX_TURNS,
+                SYNTHESIS_DEADLINE,
+                preamble,
+                prompt,
             )
-            .await?;
-            let full_preamble = match profile.preamble {
-                Some(base) if !base.trim().is_empty() => format!("{preamble}\n\n{base}"),
-                _ => preamble.to_string(),
-            };
-            let result = agent_runtime::run(
-                RunRequest {
-                    session_id: self.request.session_id.map(str::to_owned),
-                    model,
-                    prompt: prompt.to_string(),
-                    preamble: Some(full_preamble),
-                    history: Vec::new(),
-                    tools: profile.tools,
-                    guards: profile.guards,
-                    additional_params: None,
-                    reasoning: None,
-                    subagents: None,
-                },
-                |_| {},
-            )
-            .await?;
-            Ok(result.full_response)
+            .await
         })
     }
 }
@@ -1085,26 +1084,6 @@ fn parse_specialist_output(raw: &str) -> Result<SpecialistOutput, String> {
     Ok(parsed)
 }
 
-fn severity_rank(severity: Severity) -> u8 {
-    match severity {
-        Severity::Critical => 0,
-        Severity::High => 1,
-        Severity::Medium => 2,
-        Severity::Low => 3,
-        Severity::Info => 4,
-    }
-}
-
-fn severity_label(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Critical => "Critical",
-        Severity::High => "High",
-        Severity::Medium => "Medium",
-        Severity::Low => "Low",
-        Severity::Info => "Info",
-    }
-}
-
 fn normalize_dedup_token(text: &str) -> String {
     text.chars()
         .map(|c| {
@@ -1156,7 +1135,7 @@ pub(crate) fn deterministic_synthesize(
                     if !existing.specialists.contains(&run.specialist) {
                         existing.specialists.push(run.specialist);
                     }
-                    if severity_rank(finding.severity) < severity_rank(existing.severity) {
+                    if finding.severity < existing.severity {
                         existing.severity = finding.severity;
                     }
                     if finding.confidence < existing.confidence {
@@ -1191,8 +1170,8 @@ pub(crate) fn deterministic_synthesize(
 
     let mut findings: Vec<SynthesizedFinding> = merged.into_values().collect();
     findings.sort_by(|a, b| {
-        severity_rank(a.severity)
-            .cmp(&severity_rank(b.severity))
+        a.severity
+            .cmp(&b.severity)
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line_start.cmp(&b.line_start))
     });
@@ -1302,12 +1281,8 @@ fn render_markdown_report(
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!(
-                "#### [{}] {} ({}) — `{}:{}`\n",
-                finding.id,
-                finding.title,
-                severity_label(finding.severity),
-                finding.file,
-                finding.line_start
+                "#### [{}] {} ({:?}) — `{}:{}`\n",
+                finding.id, finding.title, finding.severity, finding.file, finding.line_start
             ));
             if !angles.is_empty() {
                 out.push_str(&format!("- **Angles:** {angles}\n"));
@@ -1714,19 +1689,10 @@ async fn run_code_review_with_runner(
             (default_review_plan(&scope), true)
         }
     };
-    let write_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let record_write = |what: &str, result: Result<(), String>| {
-        if let Err(error) = result {
-            write_errors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(format!("{what}: {error}"));
-        }
-    };
-    record_write(
-        "plan.json",
-        write_json_artifact(&dir.join("plan.json"), &plan),
-    );
+    let mut write_errors: Vec<String> = Vec::new();
+    if let Err(error) = write_json_artifact(&dir.join("plan.json"), &plan) {
+        write_errors.push(format!("plan.json: {error}"));
+    }
 
     on_event(SessionTurnEvent::ToolResult {
         id: plan_id,
@@ -1748,13 +1714,12 @@ async fn run_code_review_with_runner(
     let scope_ref = &scope;
     let anti_patterns_ref = &anti_patterns;
     let dir_ref = &dir;
-    let record_write_ref = &record_write;
     let attached_skills_ref = &attached_skills;
     let task_ref = request.task;
     let worker_model_label = format!("{}/{}", request.worker_provider, request.worker_model);
     let worker_model_ref = &worker_model_label;
 
-    let mut specialist_runs: Vec<SpecialistRunArtifact> =
+    let specialist_outcomes: Vec<(SpecialistRunArtifact, Option<String>)> =
         stream::iter(plan.assignments.iter().cloned().enumerate())
             .map(|(idx, assignment)| async move {
                 let specialist = assignment.specialist;
@@ -1818,15 +1783,14 @@ async fn run_code_review_with_runner(
                     },
                 };
 
-                record_write_ref(
-                    &format!("specialists/{}.json", specialist.as_str()),
-                    write_json_artifact(
-                        &dir_ref
-                            .join("specialists")
-                            .join(format!("{}.json", specialist.as_str())),
-                        &artifact,
-                    ),
-                );
+                let specialist_write_error = write_json_artifact(
+                    &dir_ref
+                        .join("specialists")
+                        .join(format!("{}.json", specialist.as_str())),
+                    &artifact,
+                )
+                .err()
+                .map(|error| format!("specialists/{}.json: {error}", specialist.as_str()));
 
                 on_event(SessionTurnEvent::ToolResult {
                     id: call_id,
@@ -1842,11 +1806,19 @@ async fn run_code_review_with_runner(
                     .to_string(),
                 });
 
-                artifact
+                (artifact, specialist_write_error)
             })
             .buffer_unordered(SPECIALIST_CONCURRENCY)
-            .collect()
+            .collect::<Vec<_>>()
             .await;
+    let mut specialist_runs: Vec<SpecialistRunArtifact> =
+        Vec::with_capacity(specialist_outcomes.len());
+    for (artifact, write_error) in specialist_outcomes {
+        if let Some(error) = write_error {
+            write_errors.push(error);
+        }
+        specialist_runs.push(artifact);
+    }
 
     // Preserve deterministic plan order for synthesis and reporting.
     let order_index: BTreeMap<SpecialistRole, usize> = plan
@@ -1915,15 +1887,17 @@ async fn run_code_review_with_runner(
 
     let findings_file = dir.join("findings.jsonl");
     for finding in &synthesis.findings {
-        record_write("findings.jsonl", append_jsonl(&findings_file, finding));
+        if let Err(error) = append_jsonl(&findings_file, finding) {
+            write_errors.push(format!("findings.jsonl: {error}"));
+        }
     }
     let report_file = dir.join("report.md");
-    record_write(
-        "report.md",
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&report_file, &synthesis.report))
-            .map_err(|e| e.to_string()),
-    );
+    if let Err(error) = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&report_file, &synthesis.report))
+        .map_err(|e| e.to_string())
+    {
+        write_errors.push(format!("report.md: {error}"));
+    }
 
     on_event(SessionTurnEvent::ToolResult {
         id: synth_id,
@@ -1942,7 +1916,6 @@ async fn run_code_review_with_runner(
         .to_string(),
     });
 
-    let write_errors = write_errors.into_inner().unwrap_or_else(|e| e.into_inner());
     let artifacts_line = if write_errors.is_empty() {
         format!("Artifacts: `{}`", dir.display())
     } else {
@@ -1969,6 +1942,7 @@ mod tests {
     use super::*;
     use crate::agents::{AgentOrchestration, AgentSource};
     use crate::review::anti_pattern::AntiPatternStore;
+    use std::sync::Mutex;
 
     fn test_agent() -> AgentDefinition {
         AgentDefinition {
@@ -2523,20 +2497,18 @@ mod tests {
             run_id: "run-all-fail",
             session_id: None,
         };
-        let mut specialists = BTreeMap::new();
-        specialists.insert(SpecialistRole::Correctness, Err("boom".into()));
-        specialists.insert(SpecialistRole::Security, Err("boom".into()));
+        // Default panel dispatches every fallback specialist; make each one fail.
+        let specialists: BTreeMap<SpecialistRole, Result<String, String>> =
+            DEFAULT_FALLBACK_SPECIALISTS
+                .iter()
+                .map(|role| (*role, Err("boom".into())))
+                .collect();
         let runner = StubRunner {
             plan: Err("no plan".into()),
             specialists,
             synthesis: Ok(r#"{"verdict":"approve"}"#.into()),
             called_specialists: Mutex::new(Vec::new()),
         };
-        // Default panel has 4 specialists; make every one fail.
-        let mut runner = runner;
-        for role in DEFAULT_FALLBACK_SPECIALISTS {
-            runner.specialists.insert(*role, Err("boom".into()));
-        }
         let err = run_code_review_with_runner(&request, sample_scope(), &runner, &|_| {})
             .await
             .unwrap_err();

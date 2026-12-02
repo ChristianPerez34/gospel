@@ -126,7 +126,7 @@ impl fmt::Display for ReviewFocus {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "PascalCase")]
 pub enum Severity {
     #[serde(alias = "critical", alias = "CRITICAL")]
