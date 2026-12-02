@@ -16,12 +16,17 @@ const TOOL_LABELS: Record<string, string> = {
   search_code: "Search code",
   find_files: "Find files",
   list_directory: "List directory",
+  delegate_agent: "Delegate agent",
   delegate_exploration: "Delegate exploration",
   write_harness_file: "Update plan",
   run_review: "Code review",
   run_multi_review: "Multi-focus review",
   run_security_review: "Security review",
   record_review_outcome: "Record review outcome",
+  code_review_scope: "Review scope",
+  code_review_plan: "Review plan",
+  code_review_specialist: "Specialist review",
+  code_review_synthesize: "Review synthesis",
   source_edit: "Edit file",
   bash: "Run command",
   terminal: "Run command",
@@ -535,6 +540,182 @@ function runReviewCard(activity: ToolCallActivity): Partial<ActionCard> {
   };
 }
 
+function delegateAgentCard(activity: ToolCallActivity): Partial<ActionCard> {
+  const args = parsedArguments(activity);
+  const agent = displayValue(args?.agent);
+  const task = displayValue(args?.task);
+  const target = agent ? `@${agent}` : undefined;
+  const sections = [
+    fieldsSection("Delegation", [field("Agent", target), field("Task", task)]),
+    textSection("Report", activity.result),
+    ...waitingSection(activity),
+  ].filter(isRenderableSection);
+
+  return {
+    target,
+    detail: compactList([target, task]),
+    sections,
+  };
+}
+
+function codeReviewScopeCard(activity: ToolCallActivity): Partial<ActionCard> {
+  const args = parsedArguments(activity);
+  const result = resultRecord(activity);
+  const target = displayValue(result?.target) ?? displayValue(args?.task);
+  const files = asArray(result?.file_list)
+    .map(displayValue)
+    .filter((value): value is string => Boolean(value));
+  const warnings = asArray(result?.warnings)
+    .map(displayValue)
+    .filter((value): value is string => Boolean(value));
+  const sections = [
+    fieldsSection("Scope", [
+      field("Target", result?.target),
+      field("Files", result?.files),
+      field("Lines", result?.lines),
+    ]),
+    ...failureSection(result),
+    files.length > 0
+      ? rowsSection(
+          "Scoped files",
+          files.map((file) => ({ primary: file })),
+          "No files in scope."
+        )
+      : undefined,
+    warnings.length > 0
+      ? rowsSection(
+          "Warnings",
+          warnings.map((warning) => ({ primary: warning })),
+          "No warnings."
+        )
+      : undefined,
+    ...waitingSection(activity),
+  ].filter(isRenderableSection);
+
+  return {
+    target,
+    detail: compactList([
+      result?.target,
+      result?.files !== undefined ? `${result.files} files` : undefined,
+    ]),
+    sections,
+  };
+}
+
+function codeReviewPlanCard(activity: ToolCallActivity): Partial<ActionCard> {
+  const args = parsedArguments(activity);
+  const result = resultRecord(activity);
+  const specialists = asArray(result?.specialists).map((item) => {
+    const record = asRecord(item) ?? {};
+    const label = displayValue(record.label) ?? displayValue(record.specialist) ?? "Specialist";
+    const fileCount = displayValue(record.files);
+    return {
+      primary: label,
+      secondary: displayValue(record.rationale),
+      meta: fileCount ? `${fileCount} files` : undefined,
+    };
+  });
+  const target = displayValue(args?.target);
+  const sections = [
+    fieldsSection("Plan", [
+      field("Target", args?.target),
+      field("Lead model", args?.lead_model),
+      field("Specialists", specialists.length || undefined),
+      result?.fallback === true ? field("Mode", "Fallback panel") : undefined,
+    ]),
+    textSection("Summary", result?.summary),
+    specialists.length > 0
+      ? rowsSection("Assignments", specialists, "No specialists assigned.")
+      : undefined,
+    ...waitingSection(activity),
+  ].filter(isRenderableSection);
+
+  return {
+    target,
+    detail: compactList([
+      specialists.length > 0 ? `${specialists.length} specialists` : undefined,
+      result?.summary ?? args?.target,
+    ]),
+    sections,
+  };
+}
+
+function codeReviewSpecialistCard(activity: ToolCallActivity): Partial<ActionCard> {
+  const args = parsedArguments(activity);
+  const result = resultRecord(activity);
+  const label =
+    displayValue(result?.label) ??
+    displayValue(args?.label) ??
+    displayValue(result?.specialist) ??
+    displayValue(args?.specialist);
+  const files = asArray(args?.files)
+    .map(displayValue)
+    .filter((value): value is string => Boolean(value));
+  const findingsCount = result?.findings;
+  const sections = [
+    fieldsSection("Specialist", [
+      field("Angle", label),
+      field("Model", args?.model),
+      field("Files", files.length || undefined),
+      field("Findings", findingsCount),
+      result?.dropped_rejected ? field("Suppressed", result.dropped_rejected) : undefined,
+    ]),
+    textSection("Rationale", args?.rationale),
+    textSection("Summary", result?.summary),
+    textSection("Error", result?.error),
+    files.length > 0
+      ? rowsSection(
+          "Assigned files",
+          files.map((file) => ({ primary: file })),
+          "No files assigned."
+        )
+      : undefined,
+    ...waitingSection(activity),
+  ].filter(isRenderableSection);
+
+  return {
+    target: label,
+    detail: compactList([
+      label,
+      result?.error
+        ? "failed"
+        : findingsCount !== undefined
+          ? `${findingsCount} findings`
+          : undefined,
+    ]),
+    sections,
+  };
+}
+
+function codeReviewSynthesizeCard(activity: ToolCallActivity): Partial<ActionCard> {
+  const args = parsedArguments(activity);
+  const result = resultRecord(activity);
+  const verdict = displayValue(result?.verdict_label) ?? displayValue(result?.verdict);
+  const sections = [
+    fieldsSection("Synthesis", [
+      field("Verdict", verdict),
+      field("Lead model", args?.lead_model),
+      field("Confirmed", result?.findings),
+      field("Raw candidates", result?.raw_findings ?? args?.raw_findings),
+      field("Deduplicated / dropped", result?.dropped),
+      field("Specialists", result?.specialists_run ?? args?.specialists),
+      result?.specialists_failed ? field("Failed", result.specialists_failed) : undefined,
+      field("Report", result?.report_path),
+    ]),
+    textSection("Summary", result?.summary),
+    ...waitingSection(activity),
+  ].filter(isRenderableSection);
+
+  return {
+    target: verdict,
+    detail: compactList([
+      verdict,
+      result?.findings !== undefined ? `${result.findings} findings` : undefined,
+    ]),
+    sections,
+  };
+}
+
 function recordReviewOutcomeCard(activity: ToolCallActivity): Partial<ActionCard> {
   const args = parsedArguments(activity);
   const result = resultRecord(activity);
@@ -795,12 +976,17 @@ const TOOL_CARD_FORMATTERS: Record<string, (activity: ToolCallActivity) => Parti
   search_code: searchCodeCard,
   find_files: findFilesCard,
   list_directory: listDirectoryCard,
+  delegate_agent: delegateAgentCard,
   delegate_exploration: delegateExplorationCard,
   write_harness_file: writeHarnessFileCard,
   source_edit: sourceEditCard,
   run_review: runReviewCard,
   run_security_review: runReviewCard,
   record_review_outcome: recordReviewOutcomeCard,
+  code_review_scope: codeReviewScopeCard,
+  code_review_plan: codeReviewPlanCard,
+  code_review_specialist: codeReviewSpecialistCard,
+  code_review_synthesize: codeReviewSynthesizeCard,
   run_shell_command: commandCard,
   run_git_command: commandCard,
   run_github_cli_command: commandCard,

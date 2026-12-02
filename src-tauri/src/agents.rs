@@ -68,12 +68,15 @@ pub enum AgentSource {
 pub enum AgentOrchestration {
     /// Deterministic mutator → worker fan-out → feedback rounds → triage.
     Sweep,
+    /// Deterministic scope → lead planner → parallel specialist reviewers → lead synthesis.
+    CodeReview,
 }
 
 impl AgentOrchestration {
     fn parse(raw: &str, agent_name: &str) -> Option<Self> {
         match raw {
             "sweep" => Some(Self::Sweep),
+            "code_review" | "code-review" => Some(Self::CodeReview),
             other => {
                 tracing::warn!(
                     "Agent '{}' declares unknown orchestration '{}'; ignoring",
@@ -535,5 +538,26 @@ mod tests {
         let loader = AgentLoader::new();
         assert!(loader.find(Some(workspace.path()), "bounty").is_some());
         assert!(loader.find(Some(workspace.path()), "missing").is_none());
+    }
+
+    #[test]
+    fn parses_code_review_orchestration() {
+        let workspace = tempdir().unwrap();
+        write_agent(
+            &workspace.path().join(".agents/agents"),
+            "code-review",
+            "name: code-review
+description: Multi-angle reviewer
+orchestration: code_review
+tools: [read_file, search_code]",
+            "Review body",
+        );
+
+        let agents = discover_agents(Some(workspace.path()), None);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].orchestration, Some(AgentOrchestration::CodeReview));
+        let summary = AgentSummary::from(&agents[0]);
+        let serialized = serde_json::to_value(&summary).unwrap();
+        assert_eq!(serialized["orchestration"], "code_review");
     }
 }
