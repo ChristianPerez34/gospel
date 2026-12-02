@@ -715,6 +715,7 @@ function codeReviewSynthesizeCard(activity: ToolCallActivity): Partial<ActionCar
     sections,
   };
 }
+
 function recordReviewOutcomeCard(activity: ToolCallActivity): Partial<ActionCard> {
   const args = parsedArguments(activity);
   const result = resultRecord(activity);
