@@ -41,6 +41,7 @@ pub async fn start_provider_oauth(
         "github_copilot" => start_github_copilot(app).await,
         "grok" => start_grok(app).await,
         "factory_droid" => start_factory_droid(app).await,
+        "devin" => start_devin(app).await,
         other => Err(format!("Provider {} does not support OAuth", other)),
     }
 }
@@ -170,6 +171,29 @@ fn start_factory_droid(
                         on_prompt(mapped);
                     })
                     .await
+                }
+            })
+        })
+        .await
+    })
+}
+
+fn start_devin(
+    app: tauri::AppHandle,
+) -> Pin<Box<dyn Future<Output = Result<OauthChallenge, String>> + Send>> {
+    Box::pin(async move {
+        start_registered_oauth_flow(app, "devin", "Devin", move |on_prompt| {
+            if crate::acp::devin::resolve_devin_binary().is_none() {
+                return Err(
+                    "Devin CLI (`devin`) was not found on PATH. Install Devin CLI and try again."
+                        .to_string(),
+                );
+            }
+            Ok(move || {
+                let on_prompt = Arc::clone(&on_prompt);
+                async move {
+                    crate::acp::devin::authenticate_browser(move |challenge| on_prompt(challenge))
+                        .await
                 }
             })
         })

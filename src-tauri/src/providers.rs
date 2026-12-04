@@ -114,6 +114,7 @@ pub enum ModelFetchKind {
     CustomXai,
     CustomOpenCodeGo,
     AcpFactoryDroid,
+    AcpDevin,
     StaticHardcoded,
 }
 
@@ -238,10 +239,27 @@ pub const CREDENTIALED_PROVIDERS: &[CredentialedProviderRegistration] = &[
             delete_session: clear_factory_droid_cached_auth,
         }),
     },
+    CredentialedProviderRegistration {
+        id: crate::acp::devin::DEVIN_PROVIDER_ID,
+        display_name: "Devin",
+        auth_kind: ProviderAuthKind::Oauth,
+        model_fetch: ModelFetchKind::AcpDevin,
+        model_cache_scope: ModelCacheScope::Shared,
+        oauth: Some(OauthProviderHooks {
+            auth_complete_event: "devin-auth-complete",
+            has_session: crate::acp::devin::is_credentialed_sync,
+            delete_session: clear_devin_cached_auth,
+        }),
+    },
 ];
 
 fn clear_factory_droid_cached_auth() -> Result<(), KeychainError> {
     crate::acp::droid::set_cached_authenticated(Some(false));
+    Ok(())
+}
+
+fn clear_devin_cached_auth() -> Result<(), KeychainError> {
+    crate::acp::devin::set_cached_authenticated(Some(false));
     Ok(())
 }
 
@@ -271,7 +289,7 @@ pub fn fallback_rig_credentials() -> Option<(String, String, String)> {
 }
 
 pub fn is_acp_provider(id: &str) -> bool {
-    id == crate::acp::droid::FACTORY_DROID_PROVIDER_ID
+    crate::acp::AcpBackend::for_provider(id).is_some()
 }
 
 pub fn provider(id: &str) -> Option<&'static CredentialedProviderRegistration> {
@@ -398,7 +416,8 @@ mod tests {
                 "groq",
                 "mistral",
                 "opencode_go",
-                "factory_droid"
+                "factory_droid",
+                "devin"
             ]
         );
     }
@@ -407,7 +426,13 @@ mod tests {
     fn oauth_provider_ids_match_oauth_registrations() {
         assert_eq!(
             oauth_provider_ids(),
-            ["chatgpt", "github_copilot", "grok", "factory_droid"]
+            [
+                "chatgpt",
+                "github_copilot",
+                "grok",
+                "factory_droid",
+                "devin"
+            ]
         );
         for id in oauth_provider_ids() {
             assert!(is_oauth_provider(id));
@@ -415,12 +440,21 @@ mod tests {
             assert!(provider(id).unwrap().oauth.is_some());
         }
         assert!(is_acp_provider("factory_droid"));
+        assert!(is_acp_provider("devin"));
         assert!(!is_acp_provider("chatgpt"));
     }
 
     #[test]
     fn api_key_providers_are_not_oauth() {
-        for id in ["openai", "xai", "anthropic", "gemini", "groq", "mistral", "opencode_go"] {
+        for id in [
+            "openai",
+            "xai",
+            "anthropic",
+            "gemini",
+            "groq",
+            "mistral",
+            "opencode_go",
+        ] {
             assert!(!is_oauth_provider(id));
             assert_eq!(provider_auth_type(id), "api_key");
             assert!(provider(id).unwrap().oauth.is_none());
@@ -536,7 +570,12 @@ mod tests {
 
         let ids = all_provider_ids();
         assert_eq!(ids.len(), CREDENTIALED_PROVIDERS.len() + 1);
-        assert!(ids.starts_with(&CREDENTIALED_PROVIDERS.iter().map(|entry| entry.id.to_string()).collect::<Vec<_>>()));
+        assert!(ids.starts_with(
+            &CREDENTIALED_PROVIDERS
+                .iter()
+                .map(|entry| entry.id.to_string())
+                .collect::<Vec<_>>()
+        ));
         assert_eq!(ids.last().map(String::as_str), Some("custom_test"));
         assert!(is_custom_provider("custom_test"));
         assert!(is_known_provider("custom_test"));

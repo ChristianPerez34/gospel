@@ -662,12 +662,14 @@ impl SessionStore {
             .ok_or_else(|| SessionStoreError::NotFound(id.to_string()))?;
         let has_turns = serde_json::from_str::<Vec<serde_json::Value>>(&display_transcript)
             .is_ok_and(|entries| !entries.is_empty());
+        let current_is_acp = crate::providers::is_acp_provider(&current_provider);
+        let next_is_acp = crate::providers::is_acp_provider(provider);
         if has_turns
-            && crate::providers::is_acp_provider(&current_provider)
-                != crate::providers::is_acp_provider(provider)
+            && (current_is_acp != next_is_acp
+                || (current_is_acp && next_is_acp && current_provider != provider))
         {
             return Err(SessionStoreError::InvalidOperation(
-                "Cannot switch between Factory Droid ACP and other providers after conversation turns exist. Fork or start a new session instead.".to_string(),
+                "Cannot switch between ACP and other providers after conversation turns exist. Fork or start a new session instead.".to_string(),
             ));
         }
         let rows = conn.execute(
@@ -750,10 +752,10 @@ impl SessionStore {
         let rows = conn.execute(
             "UPDATE sessions SET display_transcript = ?1, model_history = ?2,
                     acp_session_id = ?3,
-                    acp_backend = CASE WHEN ?3 IS NULL THEN NULL ELSE COALESCE(acp_backend, ?5) END,
+                    acp_backend = CASE WHEN ?3 IS NULL THEN NULL ELSE COALESCE(acp_backend, provider) END,
                     status = 'active', updated_at = datetime('now')
              WHERE id = ?4",
-            params![display_transcript, model_history, acp_session_id, id, crate::acp::droid::FACTORY_DROID_PROVIDER_ID],
+            params![display_transcript, model_history, acp_session_id, id],
         )?;
         if rows == 0 {
             return Err(SessionStoreError::NotFound(id.to_string()));
@@ -769,8 +771,8 @@ impl SessionStore {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
             "UPDATE sessions SET acp_session_id = ?1,
-                    acp_backend = CASE WHEN ?1 IS NULL THEN NULL ELSE COALESCE(acp_backend, ?3) END, updated_at = datetime('now') WHERE id = ?2",
-            params![acp_session_id, id, crate::acp::droid::FACTORY_DROID_PROVIDER_ID],
+                    acp_backend = CASE WHEN ?1 IS NULL THEN NULL ELSE COALESCE(acp_backend, provider) END, updated_at = datetime('now') WHERE id = ?2",
+            params![acp_session_id, id],
         )?;
         if rows == 0 {
             return Err(SessionStoreError::NotFound(id.to_string()));
@@ -799,7 +801,7 @@ impl SessionStore {
         let rows = conn.execute(
             "INSERT INTO sessions (id, title, provider, model, variant, status, workspace_id,
                                    display_transcript, model_history, acp_session_id, acp_backend)
-             SELECT ?1, title || ' (fork)', provider, model, variant, 'active', workspace_id, ?2, ?3, ?4, acp_backend
+             SELECT ?1, title || ' (fork)', provider, model, variant, 'active', workspace_id, ?2, ?3, ?4, COALESCE(acp_backend, provider)
              FROM sessions WHERE id = ?5",
             params![id, display_transcript, model_history, acp_session_id, source_id],
         )?;
@@ -812,7 +814,8 @@ impl SessionStore {
             params![id, source_id],
         )?;
         drop(conn);
-        self.get_session(&id)?.ok_or(SessionStoreError::NotFound(id))
+        self.get_session(&id)?
+            .ok_or(SessionStoreError::NotFound(id))
     }
 
     pub fn activate_draft_if_needed(&self, id: &str) -> Result<(), SessionStoreError> {
@@ -1654,7 +1657,12 @@ mod tests {
         let store = test_store();
         let source = store
             .create_session_with_selection(
-                "Original", "openai", "test", Some("high"), Some("ws1"), None,
+                "Original",
+                "openai",
+                "test",
+                Some("high"),
+                Some("ws1"),
+                None,
             )
             .unwrap();
         store
@@ -2522,7 +2530,12 @@ mod tests {
         let store = test_store();
         let s = store
             .create_session_with_selection(
-                "Agent", "openai", "gpt-4", None, Some("ws1"), Some("bug-bounty"),
+                "Agent",
+                "openai",
+                "gpt-4",
+                None,
+                Some("ws1"),
+                Some("bug-bounty"),
             )
             .unwrap();
         assert_eq!(s.agent_id.as_deref(), Some("bug-bounty"));
@@ -2547,7 +2560,9 @@ mod tests {
             .persist_turn(&s.id, "[{\"role\":\"user\"}]", Some("[1]"))
             .unwrap();
 
-        let fork = store.fork_session(&s.id, "[{\"role\":\"user\"}]", "[1]").unwrap();
+        let fork = store
+            .fork_session(&s.id, "[{\"role\":\"user\"}]", "[1]")
+            .unwrap();
         assert_eq!(fork.agent_id.as_deref(), Some("bug-bounty"));
 
         store.archive_session(&s.id).unwrap();
@@ -2615,7 +2630,9 @@ mod tests {
             .export_archived_sessions(std::slice::from_ref(&s.id))
             .unwrap();
         store.delete_archived_session(&s.id).unwrap();
-        store.import_archived_sessions(&exported, Some("ws1")).unwrap();
+        store
+            .import_archived_sessions(&exported, Some("ws1"))
+            .unwrap();
         store.restore_archived_session(&s.id).unwrap();
 
         let restored_detail = store.get_session(&s.id).unwrap().unwrap();
@@ -2652,11 +2669,23 @@ mod tests {
         let err = store
             .update_model_selection(&s.id, "openai", "gpt-5.2", None)
             .unwrap_err();
-        assert!(err.to_string().contains("Factory Droid ACP"));
+        assert!(err.to_string().contains("ACP"));
+
+        // External ACP session ids are backend-specific, so Factory -> Devin is
+        // also rejected after turns exist.
+        let err = store
+            .update_model_selection(&s.id, "devin", "swe-2-1-medium", None)
+            .unwrap_err();
+        assert!(err.to_string().contains("ACP"));
 
         // Switching models within Factory Droid ACP remains allowed.
         store
-            .update_model_selection(&s.id, "factory_droid", "claude-sonnet-5", Some("reasoning-high"))
+            .update_model_selection(
+                &s.id,
+                "factory_droid",
+                "claude-sonnet-5",
+                Some("reasoning-high"),
+            )
             .unwrap();
     }
 
@@ -2696,7 +2725,9 @@ mod tests {
         ensure_session_schema_columns(&conn).unwrap();
 
         let has_col = |table: &str| {
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
             let exists = stmt
                 .query_map(params![], |row| row.get::<_, String>(1))
                 .unwrap()
