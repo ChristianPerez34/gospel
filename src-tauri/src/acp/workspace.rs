@@ -173,9 +173,10 @@ pub fn build_approval_request(
     params: &RequestPermissionRequest,
     workspace_root: Option<&Path>,
     run_id: Option<&str>,
-    agent_provider: &str,
-    agent_name: &str,
+    backend: super::AcpBackend,
 ) -> ApprovalRequest {
+    let agent_provider = backend.provider_id();
+    let agent_name = backend.display_name();
     let kind = params.tool_call.fields.kind;
     let raw_input = params.tool_call.fields.raw_input.as_ref();
     let title = params.tool_call.fields.title.as_deref().unwrap_or("tool");

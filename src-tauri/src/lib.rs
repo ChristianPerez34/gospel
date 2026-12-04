@@ -1388,7 +1388,11 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
                             .get_session(sid)
                             .ok()
                             .flatten()
-                            .and_then(|detail| detail.acp_session_id);
+                            .and_then(|detail| {
+                                detail
+                                    .acp_session_id_for_backend(request.provider)
+                                    .map(str::to_string)
+                            });
                         // The seed is needed precisely when `session/load`
                         // fails for an existing Droid session (expired or
                         // evicted), so compute it regardless of whether an
@@ -2914,12 +2918,8 @@ async fn run_session_message_action(
         .store
         .as_ref()
         .ok_or("Session store is unavailable")?;
-    let source_acp_session_id = if request.fork {
-        store
-            .get_session(&request.session_id)
-            .ok()
-            .flatten()
-            .and_then(|detail| detail.acp_session_id)
+    let source_detail = if request.fork {
+        store.get_session(&request.session_id).ok().flatten()
     } else {
         None
     };
@@ -2932,14 +2932,17 @@ async fn run_session_message_action(
         request,
     )?;
     if is_latest_fork && providers::is_acp_provider(&forked.provider) {
-        if let Some(src_acp_id) = source_acp_session_id {
+        if let Some(src_acp_id) = source_detail
+            .as_ref()
+            .and_then(|detail| detail.acp_session_id_for_backend(&forked.provider))
+        {
             let cwd = app_config
                 .store
                 .as_ref()
                 .and_then(|cfg| cfg.get_active_workspace().ok().flatten())
                 .map(|ws| std::path::PathBuf::from(ws.path));
             if let Some(forked_acp_id) =
-                acp::turn::fork_acp_session(&forked.provider, &src_acp_id, cwd.as_deref()).await
+                acp::turn::fork_acp_session(&forked.provider, src_acp_id, cwd.as_deref()).await
             {
                 let _ = store.set_acp_session_id(&forked.id, Some(&forked_acp_id));
             }

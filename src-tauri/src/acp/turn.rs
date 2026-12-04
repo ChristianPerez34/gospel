@@ -1,5 +1,5 @@
 //! ACP turn execution: prompt streaming, tool-call tracing, cancellation, and
-//! session fork for Factory Droid.
+//! session fork for external ACP agents.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,10 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::client::{agent_config, connect, initialize_request, with_timeout, AcpSessionHandler};
-use super::dialect::{session_scope_params, set_config_option_params, DialectSessionSetup};
+use super::dialect::{
+    session_scope_params, set_config_option_params, DialectConfigOption, DialectSessionSetup,
+};
+use super::untyped_request;
 use super::workspace::{
     build_approval_request, is_read_only_execute, resolve_workspace_path, slice_lines,
     MAX_FS_READ_BYTES, MAX_FS_WRITE_BYTES,
@@ -567,11 +570,7 @@ impl AcpSessionHandler for AcpTurnHandler {
             request,
             self.workspace.as_deref(),
             self.run_id.as_deref(),
-            match self.backend {
-                super::AcpBackend::FactoryDroid => super::droid::FACTORY_DROID_PROVIDER_ID,
-                super::AcpBackend::Devin => super::devin::DEVIN_PROVIDER_ID,
-            },
-            self.backend.display_name(),
+            self.backend,
         );
         let (outcome, decision) = broker.request_with_decision(approval).await;
         map_approval_to_acp_outcome(outcome, decision, &request.options)
@@ -691,10 +690,7 @@ fn variant_to_droid_effort(variant: Option<&str>) -> Option<&str> {
 
 fn map_acp_error(err: &Error, stage: &str, backend: super::AcpBackend) -> LlmError {
     if err.code == ErrorCode::AUTH_REQUIRED {
-        match backend {
-            super::AcpBackend::FactoryDroid => super::droid::set_cached_authenticated(Some(false)),
-            super::AcpBackend::Devin => super::devin::set_cached_authenticated(Some(false)),
-        }
+        backend.set_cached_authenticated(Some(false));
         LlmError::ProviderError(format!("401 Unauthorized: {}", err.message))
     } else {
         LlmError::ProviderError(format!(
@@ -711,94 +707,60 @@ struct TurnOutcome {
     response_tokens: u64,
 }
 
+async fn set_config_option_if_needed(
+    connection: &ConnectionTo<Agent>,
+    session_id: &str,
+    option: &DialectConfigOption,
+    desired_value: &str,
+) {
+    if option.current_value.as_str() == Some(desired_value)
+        || !option
+            .all_choices()
+            .iter()
+            .any(|choice| choice.value == desired_value)
+    {
+        return;
+    }
+    let params = set_config_option_params(session_id, &option.id, desired_value);
+    if let Ok(msg) = UntypedMessage::new("session/set_config_option", &params) {
+        let _ = with_timeout(
+            "session/set_config_option",
+            SESSION_OP_TIMEOUT,
+            connection.send_request(msg).block_task(),
+        )
+        .await;
+    }
+}
+
 async fn apply_session_config(
     connection: &ConnectionTo<Agent>,
     session_id: &str,
     model: &str,
     effort: Option<&str>,
+    source_edit_allowed: bool,
     setup: &DialectSessionSetup,
     backend: super::AcpBackend,
 ) {
-    // Route every mutation through Gospel's approval bridge: `normal` is
-    // Droid's "Auto (Off)" level, so mutating and destructive actions arrive
-    // as session/request_permission calls. Gospel's broker applies the
-    // user-facing Ask/Auto policy uniformly from there.
-    if backend == super::AcpBackend::FactoryDroid {
-        if let Some(autonomy) = setup.config_option("autonomy_level") {
-            if autonomy.current_value.as_str() != Some("normal")
-                && autonomy.all_choices().iter().any(|c| c.value == "normal")
-            {
-                let params = set_config_option_params(session_id, &autonomy.id, "normal");
-                if let Ok(msg) = UntypedMessage::new("session/set_config_option", &params) {
-                    let _ = with_timeout(
-                        "session/set_config_option",
-                        SESSION_OP_TIMEOUT,
-                        connection.send_request(msg).block_task(),
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-
-    if backend == super::AcpBackend::Devin {
-        if let Some(mode) = setup.config_option("mode") {
-            if mode.current_value.as_str() != Some("accept-edits")
-                && mode.all_choices().iter().any(|c| c.value == "accept-edits")
-            {
-                let params = set_config_option_params(session_id, &mode.id, "accept-edits");
-                if let Ok(msg) = UntypedMessage::new("session/set_config_option", &params) {
-                    let _ = with_timeout(
-                        "session/set_config_option",
-                        SESSION_OP_TIMEOUT,
-                        connection.send_request(msg).block_task(),
-                    )
-                    .await;
-                }
-            }
-        }
+    let (permission_key, desired_permission) =
+        backend.desired_permission_config(source_edit_allowed);
+    if let Some(permission_opt) = setup.config_option(permission_key) {
+        set_config_option_if_needed(connection, session_id, permission_opt, desired_permission)
+            .await;
     }
 
     if !model.trim().is_empty() && model != "auto" {
         if let Some(model_opt) = setup.config_option("model") {
-            if model_opt.current_value.as_str() != Some(model)
-                && model_opt.all_choices().iter().any(|c| c.value == model)
-            {
-                let params = set_config_option_params(session_id, &model_opt.id, model);
-                if let Ok(msg) = UntypedMessage::new("session/set_config_option", &params) {
-                    let _ = with_timeout(
-                        "session/set_config_option",
-                        SESSION_OP_TIMEOUT,
-                        connection.send_request(msg).block_task(),
-                    )
-                    .await;
-                }
-            }
+            set_config_option_if_needed(connection, session_id, model_opt, model).await;
         }
     }
 
-    if backend == super::AcpBackend::FactoryDroid {
+    if backend.supports_reasoning_effort() {
         if let Some(effort_value) = effort {
             if let Some(effort_opt) = setup
                 .config_option("thought_level")
                 .or_else(|| setup.config_option("reasoning_effort"))
             {
-                if effort_opt.current_value.as_str() != Some(effort_value)
-                    && effort_opt
-                        .all_choices()
-                        .iter()
-                        .any(|c| c.value == effort_value)
-                {
-                    let params = set_config_option_params(session_id, &effort_opt.id, effort_value);
-                    if let Ok(msg) = UntypedMessage::new("session/set_config_option", &params) {
-                        let _ = with_timeout(
-                            "session/set_config_option",
-                            SESSION_OP_TIMEOUT,
-                            connection.send_request(msg).block_task(),
-                        )
-                        .await;
-                    }
-                }
+                set_config_option_if_needed(connection, session_id, effort_opt, effort_value).await;
             }
         }
     }
@@ -817,20 +779,9 @@ where
             request.provider
         ))
     })?;
-    let binary = match backend {
-        super::AcpBackend::FactoryDroid => super::droid::resolve_droid_binary(),
-        super::AcpBackend::Devin => super::devin::resolve_devin_binary(),
-    }
-    .ok_or_else(|| {
-        LlmError::ProviderError(match backend {
-            super::AcpBackend::FactoryDroid => {
-                "Factory Droid CLI not found. Install droid or set GOSPEL_DROID_PATH.".to_string()
-            }
-            super::AcpBackend::Devin => {
-                "Devin CLI not found. Install devin or set GOSPEL_DEVIN_PATH.".to_string()
-            }
-        })
-    })?;
+    let binary = backend
+        .resolve_binary()
+        .ok_or_else(|| LlmError::ProviderError(backend.missing_binary_error().to_string()))?;
 
     let workspace_path = request.workspace.map(|w| w.workspace_path.clone());
     let source_edit_allowed = request
@@ -840,39 +791,12 @@ where
     let cwd_path = workspace_path.clone().unwrap_or_else(std::env::temp_dir);
     let cwd_str = cwd_path.to_string_lossy().to_string();
 
-    let effort = if backend == super::AcpBackend::FactoryDroid {
-        variant_to_droid_effort(request.variant)
-    } else {
-        None
-    };
-    let args: Vec<String> = match backend {
-        super::AcpBackend::FactoryDroid => {
-            let mut args = vec![
-                "exec".to_string(),
-                "--output-format".to_string(),
-                "acp".to_string(),
-                "--cwd".to_string(),
-                cwd_str.clone(),
-            ];
-            if !request.model.trim().is_empty() {
-                args.push("-m".to_string());
-                args.push(request.model.to_string());
-            }
-            if let Some(level) = effort {
-                args.push("-r".to_string());
-                args.push(level.to_string());
-            }
-            args
-        }
-        super::AcpBackend::Devin => super::devin::acp_args(Some(request.model)),
-    };
-
-    let mut envs = Vec::new();
-    if backend == super::AcpBackend::FactoryDroid {
-        if let Some(key) = super::droid::effective_api_key(Some(request.api_key)) {
-            envs.push(("FACTORY_API_KEY".to_string(), key));
-        }
-    }
+    let effort = backend
+        .supports_reasoning_effort()
+        .then(|| variant_to_droid_effort(request.variant))
+        .flatten();
+    let args = backend.turn_args(&cwd_str, request.model, effort);
+    let envs = backend.turn_envs(Some(request.api_key));
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let handler = Arc::new(AcpTurnHandler {
@@ -954,8 +878,7 @@ where
                     (existing_sid.clone(), load_session_supported)
                 {
                     let params = session_scope_params(Some(&existing), &cwd_str);
-                    let load_msg = UntypedMessage::new("session/load", &params)
-                        .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+                    let load_msg = untyped_request("session/load", &params)?;
                     match with_timeout(
                         "session/load",
                         SESSION_OP_TIMEOUT,
@@ -979,10 +902,7 @@ where
                             );
                             used_fallback_context = true;
                             let new_params = session_scope_params(None, &cwd_str);
-                            let new_msg =
-                                UntypedMessage::new("session/new", &new_params).map_err(|e| {
-                                    Error::new(ErrorCode::INTERNAL_ERROR, e.to_string())
-                                })?;
+                            let new_msg = untyped_request("session/new", &new_params)?;
                             let value = with_timeout(
                                 "session/new",
                                 SESSION_OP_TIMEOUT,
@@ -1002,8 +922,7 @@ where
                 } else {
                     used_fallback_context = existing_sid.is_none() && seed_context_owned.is_some();
                     let new_params = session_scope_params(None, &cwd_str);
-                    let new_msg = UntypedMessage::new("session/new", &new_params)
-                        .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+                    let new_msg = untyped_request("session/new", &new_params)?;
                     let value = with_timeout(
                         "session/new",
                         SESSION_OP_TIMEOUT,
@@ -1032,6 +951,7 @@ where
                     &acp_session_id,
                     &model_owned,
                     effort_owned.as_deref(),
+                    source_edit_allowed,
                     &setup,
                     backend,
                 )
@@ -1055,8 +975,7 @@ where
                     "sessionId": acp_session_id,
                     "prompt": [{ "type": "text", "text": full_prompt }],
                 });
-                let prompt_msg = UntypedMessage::new("session/prompt", &prompt_params)
-                    .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+                let prompt_msg = untyped_request("session/prompt", &prompt_params)?;
                 let prompt_value = connection.send_request(prompt_msg).block_task().await?;
                 let stop_reason = prompt_value
                     .get("stopReason")
@@ -1205,32 +1124,15 @@ pub async fn fork_acp_session(
     cwd: Option<&Path>,
 ) -> Option<String> {
     let backend = super::AcpBackend::for_provider(provider)?;
-    let binary = match backend {
-        super::AcpBackend::FactoryDroid => super::droid::resolve_droid_binary(),
-        super::AcpBackend::Devin => super::devin::resolve_devin_binary(),
-    }?;
-    if cfg!(test)
-        && match backend {
-            super::AcpBackend::FactoryDroid => std::env::var_os("GOSPEL_DROID_PATH").is_none(),
-            super::AcpBackend::Devin => std::env::var_os("GOSPEL_DEVIN_PATH").is_none(),
-        }
-    {
+    let binary = backend.resolve_binary()?;
+    if backend.should_skip_real_binary_in_tests() {
         return None;
     }
     let cwd_path = cwd
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     let cwd_str = cwd_path.to_string_lossy().to_string();
-    let args = match backend {
-        super::AcpBackend::FactoryDroid => vec![
-            "exec".to_string(),
-            "--output-format".to_string(),
-            "acp".to_string(),
-            "--cwd".to_string(),
-            cwd_str.clone(),
-        ],
-        super::AcpBackend::Devin => super::devin::acp_args(None),
-    };
+    let args = backend.fork_args(&cwd_str);
     let session_id_owned = acp_session_id.to_string();
     let result = connect(
         agent_config(&binary, &args, &[]),
@@ -1255,8 +1157,7 @@ pub async fn fork_acp_session(
                 }
 
                 let params = session_scope_params(Some(&session_id_owned), &cwd_str);
-                let msg = UntypedMessage::new("session/fork", &params)
-                    .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+                let msg = untyped_request("session/fork", &params)?;
                 let value = with_timeout(
                     "session/fork",
                     SESSION_OP_TIMEOUT,

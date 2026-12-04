@@ -4,17 +4,15 @@
 //! Gospel never reads Devin's credential files directly.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::{Error, ErrorCode, UntypedMessage};
-use serde_json::{json, Value};
+use agent_client_protocol::{Error, ErrorCode};
+use serde_json::json;
 
-use super::client::{
-    agent_config, connect, initialize_request, with_timeout, AcpSessionHandler, NoOpAcpHandler,
-};
+use super::client::{agent_config, connect, initialize_request, with_timeout, AcpSessionHandler};
 use super::dialect::DialectSessionSetup;
+use super::{probe_session_setup, resolve_cli_binary, untyped_request, AuthCache};
 use crate::models::ModelInfo;
 use crate::oauth::OauthChallenge;
 
@@ -23,27 +21,18 @@ const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const MODEL_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_FLOW_TIMEOUT: Duration = Duration::from_secs(300);
 
-const AUTH_UNKNOWN: u8 = 0;
-const AUTH_UNAUTHENTICATED: u8 = 1;
-const AUTH_AUTHENTICATED: u8 = 2;
+/// Small offline fallback; the live ACP session config is authoritative and
+/// normally replaces this whenever the CLI is authenticated and reachable.
+pub(crate) const DEVIN_CURATED_MODELS: &[&str] = &["adaptive", "swe-2-1-medium"];
 
-static DEVIN_AUTH_CACHE: AtomicU8 = AtomicU8::new(AUTH_UNKNOWN);
+static DEVIN_AUTH_CACHE: AuthCache = AuthCache::new();
 
 pub fn set_cached_authenticated(authenticated: Option<bool>) {
-    let val = match authenticated {
-        None => AUTH_UNKNOWN,
-        Some(false) => AUTH_UNAUTHENTICATED,
-        Some(true) => AUTH_AUTHENTICATED,
-    };
-    DEVIN_AUTH_CACHE.store(val, Ordering::SeqCst);
+    DEVIN_AUTH_CACHE.set(authenticated);
 }
 
 fn cached_authenticated() -> Option<bool> {
-    match DEVIN_AUTH_CACHE.load(Ordering::SeqCst) {
-        AUTH_AUTHENTICATED => Some(true),
-        AUTH_UNAUTHENTICATED => Some(false),
-        _ => None,
-    }
+    DEVIN_AUTH_CACHE.get()
 }
 
 fn env_api_key() -> Option<String> {
@@ -59,42 +48,14 @@ pub fn is_credentialed_sync() -> bool {
 }
 
 pub fn resolve_devin_binary() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("GOSPEL_DEVIN_PATH") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-
-    let binary_name = if cfg!(target_os = "windows") {
-        "devin.exe"
-    } else {
-        "devin"
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(binary_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
     let mut fallbacks = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        fallbacks.push(home.join(".local").join("bin").join(binary_name));
-    }
     #[cfg(target_os = "macos")]
     {
         fallbacks.push(PathBuf::from(
             "/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin",
         ));
     }
-    fallbacks.into_iter().find(|path| path.is_file())
+    resolve_cli_binary("GOSPEL_DEVIN_PATH", "devin", "devin.exe", &fallbacks)
 }
 
 pub fn acp_args(model: Option<&str>) -> Vec<String> {
@@ -104,11 +65,6 @@ pub fn acp_args(model: Option<&str>) -> Vec<String> {
         args.push(model.to_string());
     }
     args
-}
-
-fn untyped(method: &str, params: &Value) -> Result<UntypedMessage, Error> {
-    UntypedMessage::new(method, params)
-        .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))
 }
 
 /// Probes the CLI's own auth view. `devin auth status` exits zero either way,
@@ -208,7 +164,7 @@ where
                     "authenticate",
                     AUTH_FLOW_TIMEOUT,
                     connection
-                        .send_request(untyped(
+                        .send_request(untyped_request(
                             "authenticate",
                             &json!({ "methodId": "devin-browser" }),
                         )?)
@@ -270,11 +226,10 @@ fn model_info(model: &str) -> ModelInfo {
     }
 }
 
-/// Small offline fallback; the live ACP session config is authoritative and
-/// normally replaces this whenever the CLI is authenticated and reachable.
 pub fn curated_model_infos() -> Vec<ModelInfo> {
-    ["adaptive", "swe-2-1-medium"]
-        .into_iter()
+    DEVIN_CURATED_MODELS
+        .iter()
+        .copied()
         .map(model_info)
         .collect()
 }
@@ -287,44 +242,14 @@ pub async fn fetch_models(_api_key: Option<&str>) -> Result<Vec<ModelInfo>, Stri
         return Ok(curated_model_infos());
     }
 
-    let cwd = std::env::temp_dir();
-    let cwd_str = cwd.to_string_lossy().to_string();
-    let result = connect(
-        agent_config(&binary, &acp_args(None), &[]),
-        Arc::new(NoOpAcpHandler),
-        None,
-        move |connection| async move {
-            with_timeout(
-                "initialize",
-                MODEL_FETCH_TIMEOUT,
-                connection
-                    .send_request(initialize_request(false, false))
-                    .block_task(),
-            )
-            .await?;
-            let params = json!({ "cwd": cwd_str, "mcpServers": Vec::<Value>::new() });
-            let value = with_timeout(
-                "session/new",
-                MODEL_FETCH_TIMEOUT,
-                connection
-                    .send_request(untyped("session/new", &params)?)
-                    .block_task(),
-            )
-            .await?;
-            let setup = DialectSessionSetup::parse(&value);
-            if let Some(session_id) = setup.session_id.clone() {
-                let delete_params = json!({ "sessionId": session_id });
-                if let Ok(msg) = untyped("session/delete", &delete_params) {
-                    let _ = with_timeout(
-                        "session/delete",
-                        Duration::from_secs(3),
-                        connection.send_request(msg).block_task(),
-                    )
-                    .await;
-                }
-            }
-            Ok(setup)
-        },
+    let cwd_str = std::env::temp_dir().to_string_lossy().to_string();
+    let result = probe_session_setup(
+        &binary,
+        &acp_args(None),
+        &[],
+        cwd_str,
+        MODEL_FETCH_TIMEOUT,
+        "session/delete",
     )
     .await;
 

@@ -360,7 +360,7 @@ static FACTORY_DROID_FALLBACK_MODELS: LazyLock<Vec<&'static str>> = LazyLock::ne
 });
 
 static DEVIN_FALLBACK_MODELS: LazyLock<Vec<&'static str>> =
-    LazyLock::new(|| vec!["adaptive", "swe-2-1-medium"]);
+    LazyLock::new(|| crate::acp::devin::DEVIN_CURATED_MODELS.to_vec());
 
 /// Models the signed-in ChatGPT account listed on its last fetch, which may
 /// include models newer than the bundled catalog.

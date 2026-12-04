@@ -56,6 +56,16 @@ pub struct SessionDetail {
     pub updated_at: String,
 }
 
+impl SessionDetail {
+    /// Returns the stored ACP session id only when it belongs to `provider`.
+    /// Rows predating `acp_backend` fall back to `self.provider`.
+    pub fn acp_session_id_for_backend(&self, provider: &str) -> Option<&str> {
+        let id = self.acp_session_id.as_deref()?;
+        let backend = self.acp_backend.as_deref().unwrap_or(self.provider.as_str());
+        (backend == provider).then_some(id)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ArchivedSessionRecord {
     pub id: String,
@@ -801,7 +811,8 @@ impl SessionStore {
         let rows = conn.execute(
             "INSERT INTO sessions (id, title, provider, model, variant, status, workspace_id,
                                    display_transcript, model_history, acp_session_id, acp_backend)
-             SELECT ?1, title || ' (fork)', provider, model, variant, 'active', workspace_id, ?2, ?3, ?4, COALESCE(acp_backend, provider)
+             SELECT ?1, title || ' (fork)', provider, model, variant, 'active', workspace_id, ?2, ?3, ?4,
+                    CASE WHEN ?4 IS NULL THEN NULL ELSE COALESCE(acp_backend, provider) END
              FROM sessions WHERE id = ?5",
             params![id, display_transcript, model_history, acp_session_id, source_id],
         )?;
@@ -2687,6 +2698,78 @@ mod tests {
                 Some("reasoning-high"),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn fork_session_only_sets_acp_backend_when_acp_session_id_is_present() {
+        let store = test_store();
+
+        let openai = store
+            .create_session("OpenAI chat", "openai", "gpt-5.2", Some("ws1"))
+            .unwrap();
+        store
+            .persist_turn(&openai.id, r#"[{"role":"user","content":"hi"}]"#, Some("[1]"))
+            .unwrap();
+        let openai_fork = store
+            .fork_session(&openai.id, r#"[{"role":"user","content":"hi"}]"#, "[1]")
+            .unwrap();
+        assert_eq!(openai_fork.acp_session_id, None);
+        assert_eq!(openai_fork.acp_backend, None);
+
+        let devin = store
+            .create_session("Devin chat", "devin", "adaptive", Some("ws1"))
+            .unwrap();
+        store
+            .persist_turn_with_acp(
+                &devin.id,
+                r#"[{"role":"user","content":"hi"}]"#,
+                None,
+                Some("devin-1"),
+            )
+            .unwrap();
+        let devin_fork_without_id = store
+            .fork_session_with_acp(&devin.id, r#"[{"role":"user","content":"hi"}]"#, None, None)
+            .unwrap();
+        assert_eq!(devin_fork_without_id.acp_session_id, None);
+        assert_eq!(devin_fork_without_id.acp_backend, None);
+
+        let devin_fork_with_id = store
+            .fork_session_with_acp(
+                &devin.id,
+                r#"[{"role":"user","content":"hi"}]"#,
+                None,
+                Some("devin-fork-1"),
+            )
+            .unwrap();
+        assert_eq!(
+            devin_fork_with_id.acp_session_id.as_deref(),
+            Some("devin-fork-1")
+        );
+        assert_eq!(devin_fork_with_id.acp_backend.as_deref(), Some("devin"));
+        assert_eq!(
+            devin_fork_with_id.acp_session_id_for_backend("devin"),
+            Some("devin-fork-1")
+        );
+        assert_eq!(
+            devin_fork_with_id.acp_session_id_for_backend("factory_droid"),
+            None
+        );
+    }
+
+    #[test]
+    fn acp_session_id_for_backend_falls_back_to_provider_for_legacy_rows() {
+        let store = test_store();
+        let droid = store
+            .create_session("Legacy Droid", "factory_droid", "auto", Some("ws1"))
+            .unwrap();
+        let mut detail = store.get_session(&droid.id).unwrap().unwrap();
+        detail.acp_session_id = Some("legacy-1".to_string());
+        detail.acp_backend = None;
+        assert_eq!(
+            detail.acp_session_id_for_backend("factory_droid"),
+            Some("legacy-1")
+        );
+        assert_eq!(detail.acp_session_id_for_backend("devin"), None);
     }
 
     #[test]
