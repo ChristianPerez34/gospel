@@ -80,6 +80,14 @@ describe("oauthCopy", () => {
     });
   });
 
+  it("uses Devin ACP metadata for devin", () => {
+    expect(oauthCopy(provider("devin", "oauth"))).toEqual({
+      prompt: "Sign in with your Devin account via the Devin CLI",
+      button: "Sign in with Devin",
+      connecting: "Connecting to Devin...",
+    });
+  });
+
   it("uses provider-neutral copy for unrecognized OAuth ids", () => {
     expect(oauthCopy(provider("new_oauth", "oauth"))).toEqual({
       prompt: "Sign in to continue",

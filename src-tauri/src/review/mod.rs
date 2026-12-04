@@ -594,10 +594,10 @@ fn ensure_provider_session_with(
     has_credentials: fn(&str) -> bool,
 ) -> Result<(), String> {
     if crate::providers::is_acp_provider(provider) {
-        return Err(
-            "Factory Droid ACP is supported for interactive chat sessions, not automated PR code review."
-                .to_string(),
-        );
+        return Err(format!(
+            "{} ACP is supported for interactive chat sessions, not automated PR code review.",
+            crate::providers::provider_display_name(provider)
+        ));
     }
     if !crate::providers::is_oauth_provider(provider) {
         return Ok(());
@@ -2959,6 +2959,26 @@ Binary files a/icon.png and b/icon.png differ
         assert!(ensure_provider_session_with("chatgpt", always_authenticated).is_ok());
         assert!(ensure_provider_session_with("github_copilot", always_authenticated).is_ok());
         assert!(ensure_provider_session_with("grok", always_authenticated).is_ok());
+    }
+
+    #[test]
+    fn ensure_provider_session_rejects_acp_providers_with_display_name() {
+        fn always_authenticated(_provider: &str) -> bool {
+            true
+        }
+
+        let droid_err =
+            ensure_provider_session_with("factory_droid", always_authenticated).unwrap_err();
+        assert_eq!(
+            droid_err,
+            "Factory Droid ACP is supported for interactive chat sessions, not automated PR code review."
+        );
+
+        let devin_err = ensure_provider_session_with("devin", always_authenticated).unwrap_err();
+        assert_eq!(
+            devin_err,
+            "Devin ACP is supported for interactive chat sessions, not automated PR code review."
+        );
     }
 
     #[test]

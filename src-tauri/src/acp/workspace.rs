@@ -173,7 +173,10 @@ pub fn build_approval_request(
     params: &RequestPermissionRequest,
     workspace_root: Option<&Path>,
     run_id: Option<&str>,
+    backend: super::AcpBackend,
 ) -> ApprovalRequest {
+    let agent_provider = backend.provider_id();
+    let agent_name = backend.display_name();
     let kind = params.tool_call.fields.kind;
     let raw_input = params.tool_call.fields.raw_input.as_ref();
     let title = params.tool_call.fields.title.as_deref().unwrap_or("tool");
@@ -194,9 +197,9 @@ pub fn build_approval_request(
             } => (risk, workspace_scoped),
         };
         return ApprovalRequest::command(
-            "factory_droid",
+            agent_provider,
             command,
-            format!("Factory Droid requested permission: {title}"),
+            format!("{agent_name} requested permission: {title}"),
             risk,
             run_id,
         )
@@ -226,9 +229,9 @@ pub fn build_approval_request(
             .is_some();
         if !is_inside {
             return ApprovalRequest::external_path(
-                "factory_droid",
+                agent_provider,
                 path_str,
-                format!("Factory Droid requested access outside workspace: {title}"),
+                format!("{agent_name} requested access outside workspace: {title}"),
                 run_id,
             );
         }
@@ -240,9 +243,9 @@ pub fn build_approval_request(
         CommandRisk::Mutating
     };
     ApprovalRequest::command(
-        "factory_droid",
+        agent_provider,
         title.to_string(),
-        "Factory Droid requested permission to modify workspace files or state.",
+        format!("{agent_name} requested permission to modify workspace files or state."),
         risk,
         run_id,
     )
@@ -251,7 +254,10 @@ pub fn build_approval_request(
 
 /// True when an execute-kind permission request classifies read-only end to
 /// end and can be auto-approved without involving the broker.
-pub fn is_read_only_execute(params: &RequestPermissionRequest, workspace_root: Option<&Path>) -> bool {
+pub fn is_read_only_execute(
+    params: &RequestPermissionRequest,
+    workspace_root: Option<&Path>,
+) -> bool {
     if params.tool_call.fields.kind != Some(ToolKind::Execute) {
         return false;
     }
@@ -260,7 +266,11 @@ pub fn is_read_only_execute(params: &RequestPermissionRequest, workspace_root: O
         .fields
         .raw_input
         .as_ref()
-        .and_then(|v| v.get("command").or_else(|| v.get("cmd")).and_then(Value::as_str))
+        .and_then(|v| {
+            v.get("command")
+                .or_else(|| v.get("cmd"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("");
     classify_acp_command(command, workspace_root) == AcpCommandVerdict::ReadOnly
 }
@@ -323,9 +333,12 @@ mod tests {
     #[test]
     fn compound_command_with_escape_is_not_scoped() {
         let dir = tempfile::tempdir().unwrap();
-        let verdict = classify_acp_command("touch a.txt && cp a.txt ../outside.txt", Some(dir.path()));
+        let verdict =
+            classify_acp_command("touch a.txt && cp a.txt ../outside.txt", Some(dir.path()));
         match verdict {
-            AcpCommandVerdict::RequiresApproval { workspace_scoped, .. } => {
+            AcpCommandVerdict::RequiresApproval {
+                workspace_scoped, ..
+            } => {
                 assert!(!workspace_scoped)
             }
             other => panic!("expected approval, got {other:?}"),
@@ -337,7 +350,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let verdict = classify_acp_command("touch \"src/my file.txt\"", Some(dir.path()));
         match verdict {
-            AcpCommandVerdict::RequiresApproval { workspace_scoped, .. } => assert!(workspace_scoped),
+            AcpCommandVerdict::RequiresApproval {
+                workspace_scoped, ..
+            } => assert!(workspace_scoped),
             other => panic!("expected scoped approval, got {other:?}"),
         }
     }
@@ -353,5 +368,4 @@ mod tests {
             }
         );
     }
-
 }

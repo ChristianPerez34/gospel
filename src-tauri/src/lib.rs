@@ -763,8 +763,11 @@ async fn build_model_availability(
     force_refresh: bool,
 ) -> ModelAvailabilitySnapshot {
     let provider_ids = providers::all_provider_ids();
-    if provider_ids.iter().any(|p| providers::is_acp_provider(p)) {
-        let _ = acp::droid::probe_auth_status().await;
+    for provider in provider_ids
+        .iter()
+        .filter(|provider| providers::is_acp_provider(provider))
+    {
+        let _ = acp::probe_auth_status(provider).await;
     }
     let mut providers: Vec<Option<ProviderAvailability>> = vec![None; provider_ids.len()];
     let mut fetch_inputs = Vec::new();
@@ -1373,7 +1376,7 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
             if providers::is_acp_provider(request.provider) {
                 if request.custom_profile.is_some() {
                     return Err(LlmError::ProviderError(
-                        "Factory Droid ACP does not support custom agent profiles with Rig-managed toolsets. Select a non-ACP provider for that agent."
+                        "ACP providers do not support custom agent profiles with Rig-managed toolsets. Select a non-ACP provider for that agent."
                             .to_string(),
                     ));
                 }
@@ -1385,7 +1388,11 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
                             .get_session(sid)
                             .ok()
                             .flatten()
-                            .and_then(|detail| detail.acp_session_id);
+                            .and_then(|detail| {
+                                detail
+                                    .acp_session_id_for_backend(request.provider)
+                                    .map(str::to_string)
+                            });
                         // The seed is needed precisely when `session/load`
                         // fails for an existing Droid session (expired or
                         // evicted), so compute it regardless of whether an
@@ -1401,6 +1408,7 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
                 let acp_runs = Arc::clone(&*self.app.state::<Arc<acp::turn::AcpRunRegistry>>());
                 return acp::turn::run_acp_turn(
                     acp::turn::AcpTurnRequest {
+                        provider: request.provider,
                         prompt: request.prompt,
                         model: request.model,
                         variant: request.variant,
@@ -1629,8 +1637,8 @@ async fn complete_streaming(
     delegated_agent: Option<session_turn::DelegatedAgentRequest>,
     run_id: String,
 ) -> Result<String, llm::LlmErrorDto> {
-    if providers::is_acp_provider(&provider) && !acp::droid::is_credentialed_sync() {
-        let _ = acp::droid::probe_auth_status().await;
+    if providers::is_acp_provider(&provider) && !acp::is_credentialed_sync(&provider) {
+        let _ = acp::probe_auth_status(&provider).await;
     }
 
     let (delegate_provider, delegate_model, delegate_api_key) =
@@ -1763,7 +1771,7 @@ async fn start_provider_oauth(
 #[tauri::command]
 async fn is_provider_authenticated(provider: String) -> ApiKeyStatus {
     if providers::is_acp_provider(&provider) {
-        let _ = acp::droid::probe_auth_status().await;
+        let _ = acp::probe_auth_status(&provider).await;
     }
     ApiKeyStatus {
         configured: keychain::provider_has_credentials(&provider),
@@ -1781,7 +1789,7 @@ fn list_oauth_providers() -> Vec<String> {
 #[tauri::command]
 async fn logout_provider_oauth(provider: String) -> Result<(), String> {
     if providers::is_acp_provider(&provider) {
-        return acp::droid::logout().await;
+        return acp::logout(&provider).await;
     }
     provider_credentials::logout_oauth(&provider).map_err(|e| e.to_string())
 }
@@ -2344,7 +2352,7 @@ async fn run_skill_selection_replay(
 ) -> Result<skill_opt::OptimizationConclusion, String> {
     if providers::is_acp_provider(&provider) {
         return Err(
-            "Skill optimization is not supported for Factory Droid ACP yet. Choose a non-ACP model for skill optimization."
+            "Skill optimization is not supported for ACP providers yet. Choose a non-ACP model for skill optimization."
                 .to_string(),
         );
     }
@@ -2399,7 +2407,7 @@ async fn optimize_skill_from_sessions(
 ) -> Result<skill_opt::OptimizationConclusion, String> {
     if providers::is_acp_provider(&provider) {
         return Err(
-            "Skill optimization is not supported for Factory Droid ACP yet. Choose a non-ACP model for skill optimization."
+            "Skill optimization is not supported for ACP providers yet. Choose a non-ACP model for skill optimization."
                 .to_string(),
         );
     }
@@ -2910,12 +2918,8 @@ async fn run_session_message_action(
         .store
         .as_ref()
         .ok_or("Session store is unavailable")?;
-    let source_acp_session_id = if request.fork {
-        store
-            .get_session(&request.session_id)
-            .ok()
-            .flatten()
-            .and_then(|detail| detail.acp_session_id)
+    let source_detail = if request.fork {
+        store.get_session(&request.session_id).ok().flatten()
     } else {
         None
     };
@@ -2928,14 +2932,17 @@ async fn run_session_message_action(
         request,
     )?;
     if is_latest_fork && providers::is_acp_provider(&forked.provider) {
-        if let Some(src_acp_id) = source_acp_session_id {
+        if let Some(src_acp_id) = source_detail
+            .as_ref()
+            .and_then(|detail| detail.acp_session_id_for_backend(&forked.provider))
+        {
             let cwd = app_config
                 .store
                 .as_ref()
                 .and_then(|cfg| cfg.get_active_workspace().ok().flatten())
                 .map(|ws| std::path::PathBuf::from(ws.path));
             if let Some(forked_acp_id) =
-                acp::turn::fork_acp_session(&src_acp_id, cwd.as_deref()).await
+                acp::turn::fork_acp_session(&forked.provider, src_acp_id, cwd.as_deref()).await
             {
                 let _ = store.set_acp_session_id(&forked.id, Some(&forked_acp_id));
             }

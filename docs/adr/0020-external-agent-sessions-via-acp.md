@@ -63,7 +63,10 @@ and applies whether or not an id was stored.
   If `messageRetraction` semantics are verified end-to-end in future, this
   guard may be relaxed in a follow-up.
 - Fork uses `session/fork` when the agent advertises the capability, then
-  persists the new external id on the forked session.
+  persists the new external id on the forked session. Backends that do not
+  advertise `session/fork` (such as Devin) leave `acp_session_id` and
+  `acp_backend` `NULL` on the fork and use the sanctioned transcript-reseed
+  fallback on the next turn.
 
 **Runtime contract.** ACP turns run outside `agent_runtime`'s tool loop by
 necessity: the external agent is the loop. Gospel retains deadline-free
@@ -78,10 +81,19 @@ advertised only when a workspace is open, writes additionally require
 `source_edit_allowed`, all paths are canonicalized and contained to the
 workspace, `.gospel` internals and secret-like files are always refused, and
 read-only shell commands auto-resolve while mutating commands route through
-the Approval Broker with workspace-escape analysis. Droid's autonomy level is
-pinned to `normal` (Auto Off) at session setup so mutations reach Gospel as
-permission requests rather than being executed unilaterally; this mirrors
-Auto mode because the Broker auto-approves in that mode.
+the Approval Broker with workspace-escape analysis. Each ACP backend is pinned
+to its least permissive mode consistent with the turn's edit policy:
+- Factory Droid pins `autonomy_level` to `normal` (Auto Off) so mutations
+  reach Gospel as permission requests rather than being executed unilaterally;
+  this mirrors Auto mode because the Broker auto-approves in that mode.
+- Devin pins `mode` to `ask` when `source_edit_allowed` is false, and to
+  `accept-edits` when workspace edits are allowed. `accept-edits` is the least
+  permissive coding mode Devin ACP currently advertises (avoiding `smart` or
+  `bypass`); as a documented backend limitation, Devin may auto-approve
+  workspace file edits internally under `accept-edits`, while shell commands
+  and external actions still route through Gospel's Approval Broker. If Devin
+  ACP later exposes a coding mode that prompts on file edits, Gospel must pin
+  that mode instead.
 
 **Deferred.** Two spec items are deliberately deferred and tracked as
 follow-ups, documented here so the deferral is explicit: (1) long-lived ACP
