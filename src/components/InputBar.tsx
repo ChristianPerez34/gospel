@@ -13,6 +13,13 @@ import type { ModelPreferences } from "../hooks/useModelPreferences";
 import { useSkills } from "../hooks/useSkills";
 import type { AgentSummary, ModelOption } from "../types";
 import { filterSkills } from "../utils/skillSearch";
+import {
+  AgentMentionMenu,
+  extractDelegatedAgent,
+  filterAgents,
+  findActiveMention,
+  replaceActiveMention,
+} from "./AgentMentionMenu";
 import { SlashCommandMenu } from "./SlashCommandMenu";
 
 interface InputBarProps {
@@ -25,6 +32,7 @@ interface InputBarProps {
   agents?: AgentSummary[];
   selectedAgentId?: string | null;
   onAgentChange?: (agentId: string | null) => void;
+  onReloadAgents?: () => void;
   onSend: (
     message: string,
     invokedSkill?: { name: string; args?: string },
@@ -41,7 +49,6 @@ interface InputBarProps {
 }
 
 const SLASH_REGEX = /^\/([a-zA-Z0-9-]+)(?:[ \t]+([\s\S]*))?$/;
-const MENTION_REGEX = /^@([a-zA-Z0-9-]+)(?:\s+([\s\S]*))?$/;
 const EMPTY_AGENTS: AgentSummary[] = [];
 const VARIANT_MENU_MAX_WIDTH = 352;
 const VARIANT_MENU_MAX_HEIGHT = 288;
@@ -136,6 +143,7 @@ export function InputBar({
   agents = EMPTY_AGENTS,
   selectedAgentId = null,
   onAgentChange,
+  onReloadAgents,
   onSend,
   onCancelStream,
   isStreaming = false,
@@ -155,6 +163,8 @@ export function InputBar({
   const [activeOptionIndex, setActiveOptionIndex] = useState(0);
   const [slashFilter, setSlashFilter] = useState("");
   const [showSlashMenu, setShowSlashMenu] = useState(false);
+  const [caretIndex, setCaretIndex] = useState(0);
+  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [unknownSkill, setUnknownSkill] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -164,6 +174,7 @@ export function InputBar({
   const modelSearchRef = useRef<HTMLInputElement>(null);
   const modelOptionRefs = useRef<Array<HTMLDivElement | null>>([]);
   const selectedFromMenu = useRef(false);
+  const pickedMentionAgentRef = useRef<string | null>(null);
 
   const { skills, reloadSkills } = useSkills(workspacePath);
 
@@ -204,17 +215,19 @@ export function InputBar({
     Math.max(visibleModels.length - 1, 0)
   );
 
-  const mentionMatch = useMemo(() => {
-    const firstLine = value.split("\n")[0] ?? "";
-    return firstLine.match(/^@([a-zA-Z0-9-]*)$/);
-  }, [value]);
-  const mentionFilter = mentionMatch?.[1] ?? "";
-  const showMentionMenu = !mentionDismissed && mentionMatch !== null && agents.length > 0;
+  const activeMention = useMemo(() => findActiveMention(value, caretIndex), [value, caretIndex]);
+  const mentionFilter = activeMention?.query ?? "";
+  const showMentionMenu = !mentionDismissed && activeMention !== null;
 
-  const filteredAgents = useMemo(() => {
-    const query = mentionFilter.toLowerCase();
-    return agents.filter((agent) => agent.name.toLowerCase().includes(query));
-  }, [agents, mentionFilter]);
+  const filteredAgents = useMemo(
+    () => filterAgents(agents, mentionFilter),
+    [agents, mentionFilter]
+  );
+
+  const activeMentionIndexClamped = Math.min(
+    activeMentionIndex,
+    Math.max(filteredAgents.length - 1, 0)
+  );
 
   const selectModelFromMenu = useCallback(
     (option: ModelOption) => {
@@ -374,16 +387,30 @@ export function InputBar({
     textareaRef.current?.focus();
   }, []);
 
-  const handleMentionSelect = useCallback((name: string) => {
-    setValue((current) => {
-      const lines = current.split("\n");
-      const firstLine = lines[0] ?? "";
-      const updatedFirstLine = firstLine.replace(/^@[a-zA-Z0-9-]*/, `@${name} `);
-      return [updatedFirstLine, ...lines.slice(1)].join("\n");
-    });
-    setMentionDismissed(true);
-    textareaRef.current?.focus();
-  }, []);
+  const handleMentionSelect = useCallback(
+    (name: string) => {
+      const targetMention = activeMention ?? findActiveMention(value, value.length);
+      if (!targetMention) return;
+      const { value: nextValue, caretIndex: nextCaret } = replaceActiveMention(
+        value,
+        targetMention,
+        name
+      );
+      pickedMentionAgentRef.current = name;
+      setValue(nextValue);
+      setCaretIndex(nextCaret);
+      setActiveMentionIndex(0);
+      setMentionDismissed(true);
+      const textarea = textareaRef.current;
+      textarea?.focus();
+      if (textarea && typeof requestAnimationFrame !== "undefined") {
+        requestAnimationFrame(() => {
+          textarea.setSelectionRange?.(nextCaret, nextCaret);
+        });
+      }
+    },
+    [activeMention, value]
+  );
 
   const doSend = useCallback(
     (text: string) => {
@@ -402,18 +429,17 @@ export function InputBar({
           return;
         }
       } else {
-        const mentionMatch = firstLine.match(MENTION_REGEX);
-        const mentionedAgent = mentionMatch
-          ? agents.find((agent) => agent.name === mentionMatch[1])
-          : undefined;
-        if (mentionMatch && mentionedAgent) {
-          const task = [mentionMatch[2]?.trim(), rest].filter(Boolean).join("\n");
-          onSend(text, undefined, { name: mentionedAgent.name, task });
+        const delegated = extractDelegatedAgent(text, agents, pickedMentionAgentRef.current);
+        if (delegated) {
+          onSend(text, undefined, delegated);
         } else {
           onSend(text);
         }
       }
+      pickedMentionAgentRef.current = null;
       setValue("");
+      setCaretIndex(0);
+      setActiveMentionIndex(0);
       setUnknownSkill(null);
       setMentionDismissed(false);
       if (textareaRef.current) {
@@ -425,19 +451,35 @@ export function InputBar({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (e.key === "Tab" && showMentionMenu) {
-        const target = filteredAgents[0]?.name;
-        if (target) {
+      if (showMentionMenu) {
+        if (e.key === "ArrowDown" && filteredAgents.length > 0) {
           e.preventDefault();
-          handleMentionSelect(target);
+          setActiveMentionIndex((current) => (current + 1) % filteredAgents.length);
           return;
         }
-      }
 
-      if (e.key === "Escape" && showMentionMenu) {
-        e.preventDefault();
-        setMentionDismissed(true);
-        return;
+        if (e.key === "ArrowUp" && filteredAgents.length > 0) {
+          e.preventDefault();
+          setActiveMentionIndex(
+            (current) => (current - 1 + filteredAgents.length) % filteredAgents.length
+          );
+          return;
+        }
+
+        if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && filteredAgents.length > 0) {
+          const target = filteredAgents[activeMentionIndexClamped]?.name;
+          if (target) {
+            e.preventDefault();
+            handleMentionSelect(target);
+            return;
+          }
+        }
+
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setMentionDismissed(true);
+          return;
+        }
       }
 
       if (e.key === "Tab" && showSlashMenu) {
@@ -487,16 +529,48 @@ export function InputBar({
       onSend,
       showMentionMenu,
       filteredAgents,
+      activeMentionIndexClamped,
       handleMentionSelect,
     ]
   );
   const handleInput = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    setValue(e.target.value);
-    setMentionDismissed(false);
     const el = e.target;
+    const nextValue = el.value;
+    const rawSelection = el.selectionStart;
+    const nextCaret =
+      rawSelection === 0 && nextValue.length > 0
+        ? nextValue.length
+        : (rawSelection ?? nextValue.length);
+    setValue(nextValue);
+    setCaretIndex(nextCaret);
+    setActiveMentionIndex(0);
+    setMentionDismissed(false);
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, []);
+
+  const syncCaret = useCallback((e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    const pos = e.currentTarget.selectionStart;
+    if (typeof pos === "number") {
+      setCaretIndex(pos);
+    }
+  }, []);
+
+  const handleKeyUp = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "Enter" ||
+        e.key === "Tab" ||
+        e.key === "Escape"
+      ) {
+        return;
+      }
+      syncCaret(e);
+    },
+    [syncCaret]
+  );
 
   return (
     <div className="input-bar bg-surface-elevated border-t border-surface-overlay flex shrink-0 flex-col gap-2 p-3 z-[--z-sticky-input]">
@@ -509,25 +583,16 @@ export function InputBar({
             onSelect={handleSlashSelect}
             onReload={reloadSkills}
           />
-          {showMentionMenu && (
-            <div className="model-menu absolute bottom-full left-0 mb-2 flex max-h-64 w-96 max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border border-surface-overlay bg-surface-elevated z-(--z-dropdowns)">
-              {filteredAgents.length === 0 ? (
-                <div className="p-3 text-body-sm text-text-muted">No matching agents.</div>
-              ) : (
-                filteredAgents.map((agent) => (
-                  <button
-                    key={agent.name}
-                    type="button"
-                    className="flex flex-col items-start gap-0.5 px-3 py-2 text-left hover:bg-surface-overlay/60"
-                    onClick={() => handleMentionSelect(agent.name)}
-                  >
-                    <span className="font-mono text-caption text-text-primary">@{agent.name}</span>
-                    <span className="text-caption text-text-muted">{agent.description}</span>
-                  </button>
-                ))
-              )}
-            </div>
-          )}
+          <AgentMentionMenu
+            agents={agents}
+            filteredAgents={filteredAgents}
+            query={mentionFilter}
+            visible={showMentionMenu}
+            activeIndex={activeMentionIndexClamped}
+            onActiveIndexChange={setActiveMentionIndex}
+            onSelect={handleMentionSelect}
+            onReload={onReloadAgents}
+          />
         </div>
         {unknownSkill && (
           <div className="px-3 text-caption text-status-error">
@@ -884,9 +949,17 @@ export function InputBar({
             <textarea
               ref={textareaRef}
               className="composer-input min-h-12 max-h-[200px] flex-1 resize-none overflow-y-auto rounded-md bg-transparent px-2 py-2 font-body text-body leading-relaxed text-text-primary placeholder:text-text-muted disabled:opacity-50"
-              placeholder={noModels ? unavailableMessage : "Ask Gospel to work in this workspace"}
+              placeholder={
+                noModels
+                  ? unavailableMessage
+                  : agents.length > 0
+                    ? "Ask Gospel to work in this workspace — type @ for agents, / for skills"
+                    : "Ask Gospel to work in this workspace"
+              }
               value={value}
               onChange={handleInput}
+              onClick={syncCaret}
+              onKeyUp={handleKeyUp}
               onKeyDown={handleKeyDown}
               disabled={sendDisabled}
               rows={1}

@@ -537,12 +537,13 @@ describe("InputBar", () => {
         network: true,
       },
       {
-        name: "review",
-        description: "Code reviewer",
-        source: "Workspace" as const,
+        name: "code-review",
+        description: "Orchestrated multi-angle code reviewer",
+        source: "BuiltIn" as const,
         tools: [],
         skills: [],
         network: false,
+        orchestration: "code_review" as const,
       },
     ];
 
@@ -558,6 +559,30 @@ describe("InputBar", () => {
       expect(onAgentChange).toHaveBeenCalledWith(null);
     });
 
+    it("displays all available agents including orchestrators when typing @", () => {
+      renderInputBar({ agents: testAgents });
+
+      const textarea = screen.getByRole("textbox", { name: "Message input" });
+      fireEvent.change(textarea, { target: { value: "@" } });
+
+      expect(screen.getByText("Available agents")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /@bug-bounty/ })).toBeTruthy();
+      const reviewButton = screen.getByRole("button", { name: /@code-review/ });
+      expect(reviewButton).toBeTruthy();
+      expect(reviewButton.textContent).toContain("Orchestrator");
+      expect(reviewButton.textContent).toContain("Built-in");
+    });
+
+    it("filters agents by description as well as name", () => {
+      renderInputBar({ agents: testAgents });
+
+      const textarea = screen.getByRole("textbox", { name: "Message input" });
+      fireEvent.change(textarea, { target: { value: "@orchestrator" } });
+
+      expect(screen.getByRole("button", { name: /@code-review/ })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /@bug-bounty/ })).toBeNull();
+    });
+
     it("shows mention autocomplete for a leading @ and inserts the selection", () => {
       renderInputBar({ agents: testAgents });
 
@@ -568,6 +593,68 @@ describe("InputBar", () => {
 
       fireEvent.click(screen.getByRole("button", { name: /@bug-bounty/ }));
       expect(textarea.value).toBe("@bug-bounty ");
+    });
+
+    it("supports arrow key navigation and Enter selection in the @ menu", () => {
+      const onSend = vi.fn();
+      renderInputBar({ agents: testAgents, onSend });
+
+      const textarea = screen.getByRole("textbox", {
+        name: "Message input",
+      }) as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "@" } });
+
+      fireEvent.keyDown(textarea, { key: "ArrowDown" });
+      fireEvent.keyDown(textarea, { key: "Enter" });
+
+      expect(textarea.value).toBe("@code-review ");
+      expect(onSend).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      expect(onSend).toHaveBeenCalledWith("@code-review", undefined, {
+        name: "code-review",
+        task: "",
+      });
+    });
+
+    it("shows agents for @ after whitespace mid-prompt and delegates on send", () => {
+      const onSend = vi.fn();
+      renderInputBar({ agents: testAgents, onSend });
+
+      const textarea = screen.getByRole("textbox", {
+        name: "Message input",
+      }) as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "PR #342 @" } });
+
+      fireEvent.click(screen.getByRole("button", { name: /@code-review/ }));
+      expect(textarea.value).toBe("PR #342 @code-review ");
+
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      expect(onSend).toHaveBeenCalledWith("PR #342 @code-review", undefined, {
+        name: "code-review",
+        task: "PR #342",
+      });
+    });
+
+    it("does not open @ menu inside non-whitespace identifiers like emails", () => {
+      renderInputBar({ agents: testAgents });
+
+      const textarea = screen.getByRole("textbox", { name: "Message input" });
+      fireEvent.change(textarea, { target: { value: "user@example" } });
+
+      expect(screen.queryByText("Available agents")).toBeNull();
+    });
+
+    it("shows empty guidance and reload trigger when typing @ with no agents", () => {
+      const onReloadAgents = vi.fn();
+      renderInputBar({ agents: [], onReloadAgents });
+
+      const textarea = screen.getByRole("textbox", { name: "Message input" });
+      fireEvent.change(textarea, { target: { value: "@" } });
+
+      expect(screen.getByText(/No agents available\./)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Reload agents" }));
+      expect(onReloadAgents).toHaveBeenCalled();
     });
 
     it("sends a leading @mention as a delegated agent task", () => {

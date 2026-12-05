@@ -215,7 +215,7 @@ function AppShellContent() {
     loading: workspacesLoading,
   } = useWorkspaces();
   const { toasts, dismissToast, showError, showSuccess } = useToasts();
-  const { agents } = useAgents(activeWorkspace?.path);
+  const { agents, reload: reloadAgents } = useAgents(activeWorkspace?.path);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const {
     models,
@@ -1235,6 +1235,7 @@ function AppShellContent() {
                 agents={agents}
                 selectedAgentId={selectedAgentId}
                 onAgentChange={handleAgentChange}
+                onReloadAgents={reloadAgents}
                 onSend={(message, skill, delegatedAgent) => {
                   setOverviewOpen(false);
                   session.handleSend(message, skill, delegatedAgent);
