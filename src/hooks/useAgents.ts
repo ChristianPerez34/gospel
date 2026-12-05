@@ -12,7 +12,7 @@ export function useAgents(workspacePath?: string) {
     setError(null);
     try {
       const next = await invoke<AgentSummary[]>("reload_agents");
-      setAgents(next);
+      setAgents(Array.isArray(next) ? next : []);
     } catch (cause) {
       setError(String(cause));
     } finally {
@@ -26,7 +26,7 @@ export function useAgents(workspacePath?: string) {
     setError(null);
     invoke<AgentSummary[]>("list_agents")
       .then((next) => {
-        if (!cancelled) setAgents(next);
+        if (!cancelled) setAgents(Array.isArray(next) ? next : []);
       })
       .catch((cause) => {
         if (!cancelled) setError(String(cause));
