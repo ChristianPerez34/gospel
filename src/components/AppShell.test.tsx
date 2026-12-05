@@ -72,6 +72,7 @@ function handleCommonInvoke(
   if (cmd === "list_sessions") return [];
   if (cmd === "list_archived_sessions") return [];
   if (cmd === "list_skills") return [];
+  if (cmd === "list_agents") return [];
   if (cmd === "set_active_workspace") {
     ctx?.setActiveWorkspace?.((args as { id: string }).id);
     return undefined;
@@ -1367,6 +1368,56 @@ describe("AppShell task flow", () => {
         model: "gpt-4o",
         variant: null,
       });
+    });
+
+    it("displays discovered agents when typing @ in chat and delegates on send", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "list_agents") {
+          return [
+            {
+              name: "code-review",
+              description: "Orchestrated multi-angle code reviewer.",
+              source: "BuiltIn",
+              tools: ["read_file", "search_code"],
+              skills: [],
+              network: false,
+              orchestration: "code_review",
+            },
+          ];
+        }
+        if (cmd === "create_session") return { id: "agent-mention-task" };
+        return handleCommonInvoke(cmd, args);
+      });
+
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      const input = (await screen.findByRole("textbox", {
+        name: "Message input",
+      })) as HTMLTextAreaElement;
+
+      fireEvent.change(input, { target: { value: "@" } });
+      const reviewOption = await screen.findByRole("button", { name: /@code-review/ });
+      expect(reviewOption.textContent).toContain("Orchestrator");
+      fireEvent.click(reviewOption);
+      expect(input.value).toBe("@code-review ");
+
+      fireEvent.change(input, { target: { value: "@code-review PR #342" } });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({
+          sessionId: "agent-mention-task",
+          delegatedAgent: { name: "code-review", task: "PR #342" },
+        })
+      );
     });
   });
 });

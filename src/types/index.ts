@@ -271,7 +271,7 @@ export interface Session {
 export interface AgentSummary {
   name: string;
   description: string;
-  source: "Workspace" | "Global";
+  source: "Workspace" | "Global" | "BuiltIn";
   tools: string[];
   skills: string[];
   network: boolean;

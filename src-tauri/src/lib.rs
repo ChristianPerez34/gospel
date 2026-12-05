@@ -1936,13 +1936,16 @@ fn add_workspace(
 fn remove_workspace(
     app_config: tauri::State<'_, AppConfigState>,
     skill_cache: tauri::State<'_, SkillCache>,
+    agent_cache: tauri::State<'_, AgentCache>,
     id: String,
 ) -> Result<(), String> {
     match &app_config.store {
         Some(store) => {
             if let Ok(workspaces) = store.list_workspaces() {
                 if let Some(ws) = workspaces.into_iter().find(|w| w.id == id) {
-                    skill_cache.loader.invalidate(&PathBuf::from(&ws.path));
+                    let ws_path = PathBuf::from(&ws.path);
+                    skill_cache.loader.invalidate(&ws_path);
+                    agent_cache.loader.invalidate(&ws_path);
                 }
             }
             store.remove_workspace(&id).map_err(|e| e.to_string())
@@ -1958,6 +1961,7 @@ fn remove_workspace(
 fn set_active_workspace(
     app_config: tauri::State<'_, AppConfigState>,
     skill_cache: tauri::State<'_, SkillCache>,
+    agent_cache: tauri::State<'_, AgentCache>,
     id: String,
 ) -> Result<(), String> {
     match &app_config.store {
@@ -1966,7 +1970,9 @@ fn set_active_workspace(
             store.set_active_workspace(&id).map_err(|e| e.to_string())?;
 
             if let Some(ref old) = old_path {
-                skill_cache.loader.invalidate(&PathBuf::from(old));
+                let old_path = PathBuf::from(old);
+                skill_cache.loader.invalidate(&old_path);
+                agent_cache.loader.invalidate(&old_path);
             }
 
             match store.get_active_workspace().map_err(|e| e.to_string()) {
@@ -1976,9 +1982,9 @@ fn set_active_workspace(
                         workspace.name,
                         workspace.path
                     );
-                    skill_cache
-                        .loader
-                        .invalidate(&PathBuf::from(&workspace.path));
+                    let ws_path = PathBuf::from(&workspace.path);
+                    skill_cache.loader.invalidate(&ws_path);
+                    agent_cache.loader.invalidate(&ws_path);
                 }
                 Ok(None) => {
                     tracing::debug!("set active workspace succeeded but no workspace is active");
