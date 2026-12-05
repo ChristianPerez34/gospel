@@ -645,6 +645,35 @@ describe("InputBar", () => {
       expect(screen.queryByText("Available agents")).toBeNull();
     });
 
+    it("replaces the full mention token when completing with the caret mid-token", () => {
+      renderInputBar({ agents: testAgents });
+
+      const textarea = screen.getByRole("textbox", {
+        name: "Message input",
+      }) as HTMLTextAreaElement;
+      fireEvent.change(textarea, {
+        target: { value: "@code-review PR #342", selectionStart: 6 },
+      });
+      textarea.setSelectionRange(6, 6);
+      fireEvent.click(textarea);
+
+      fireEvent.click(screen.getByRole("button", { name: /@code-review/ }));
+      expect(textarea.value).toBe("@code-review  PR #342");
+    });
+
+    it("does not open @ menu when editing at index 0 before a trailing mention", () => {
+      renderInputBar({ agents: testAgents });
+
+      const textarea = screen.getByRole("textbox", {
+        name: "Message input",
+      }) as HTMLTextAreaElement;
+      fireEvent.change(textarea, {
+        target: { value: "check @code-review", selectionStart: 0 },
+      });
+
+      expect(screen.queryByText("Available agents")).toBeNull();
+    });
+
     it("shows empty guidance and reload trigger when typing @ with no agents", () => {
       const onReloadAgents = vi.fn();
       renderInputBar({ agents: [], onReloadAgents });

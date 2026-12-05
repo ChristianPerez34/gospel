@@ -14,19 +14,23 @@ const SOURCE_LABELS: Record<AgentSummary["source"], string> = {
 };
 
 /**
- * Finds an active `@mention` token ending at `caretIndex` when preceded by the
+ * Finds an active `@mention` token at `caretIndex` when preceded by the
  * start of input or whitespace (so email addresses like `user@example.com` do
- * not open the menu).
+ * not open the menu). When the caret is inside an existing mention token, `end`
+ * extends through the rest of the token so completion replaces it cleanly.
  */
 export function findActiveMention(text: string, caretIndex: number): ActiveMention | null {
-  const prefix = text.slice(0, Math.max(0, caretIndex));
+  const clampedCaret = Math.max(0, Math.min(caretIndex, text.length));
+  const prefix = text.slice(0, clampedCaret);
   const match = prefix.match(/(?:^|\s)(@([a-zA-Z0-9-]*))$/);
   if (!match) return null;
   const token = match[1];
   const query = match[2];
+  const trailingMatch = text.slice(clampedCaret).match(/^[a-zA-Z0-9-]*/);
+  const trailingLength = trailingMatch ? trailingMatch[0].length : 0;
   return {
     start: prefix.length - token.length,
-    end: prefix.length,
+    end: clampedCaret + trailingLength,
     query,
   };
 }

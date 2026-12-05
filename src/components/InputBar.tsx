@@ -536,11 +536,7 @@ export function InputBar({
   const handleInput = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const el = e.target;
     const nextValue = el.value;
-    const rawSelection = el.selectionStart;
-    const nextCaret =
-      rawSelection === 0 && nextValue.length > 0
-        ? nextValue.length
-        : (rawSelection ?? nextValue.length);
+    const nextCaret = el.selectionStart ?? nextValue.length;
     setValue(nextValue);
     setCaretIndex(nextCaret);
     setActiveMentionIndex(0);
