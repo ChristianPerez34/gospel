@@ -25,6 +25,22 @@ describe("MessageBlock user markdown", () => {
     expect(container.querySelectorAll('[data-streamdown="list-item"]')).toHaveLength(2);
   });
 
+  it("preserves single line breaks in user messages", () => {
+    const { container } = render(
+      <MessageBlock
+        message={{
+          id: "user-line-breaks",
+          role: "user",
+          content: "first line\nsecond line",
+          timestamp: new Date(),
+        }}
+        showActions={false}
+      />
+    );
+
+    expect(container.querySelector(".message-body-user br")).not.toBeNull();
+  });
+
   it("does not repair unclosed markdown in finished user messages", () => {
     const { container } = render(
       <MessageBlock
