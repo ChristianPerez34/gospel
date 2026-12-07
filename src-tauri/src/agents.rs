@@ -60,6 +60,7 @@ pub struct AgentFrontmatter {
 pub enum AgentSource {
     Workspace,
     Global,
+    BuiltIn,
 }
 
 /// How a delegated run executes. Absent means a normal single agent turn.
@@ -68,12 +69,15 @@ pub enum AgentSource {
 pub enum AgentOrchestration {
     /// Deterministic mutator → worker fan-out → feedback rounds → triage.
     Sweep,
+    /// Deterministic scope → lead planner → parallel specialist reviewers → lead synthesis.
+    CodeReview,
 }
 
 impl AgentOrchestration {
     fn parse(raw: &str, agent_name: &str) -> Option<Self> {
         match raw {
             "sweep" => Some(Self::Sweep),
+            "code_review" | "code-review" => Some(Self::CodeReview),
             other => {
                 tracing::warn!(
                     "Agent '{}' declares unknown orchestration '{}'; ignoring",
@@ -155,6 +159,81 @@ fn canonicalize_with_warning(path: &Path) -> Option<PathBuf> {
     }
 }
 
+const BUILTIN_AGENT_DEFS: &[(&str, &str)] = &[
+    (
+        "code-review",
+        include_str!("../../.agents/agents/code-review/AGENT.md"),
+    ),
+    (
+        "bug-bounty",
+        include_str!("../../.agents/agents/bug-bounty/AGENT.md"),
+    ),
+    (
+        "bug-bounty-sweep",
+        include_str!("../../.agents/agents/bug-bounty-sweep/AGENT.md"),
+    ),
+];
+
+fn parse_agent_markdown(
+    raw: &str,
+    expected_name: &str,
+    source: AgentSource,
+    origin_label: &str,
+) -> Option<AgentDefinition> {
+    let content = normalize_crlf(raw);
+    let content = content.strip_prefix("---\n").unwrap_or(content.as_str());
+    let parts: Vec<&str> = content.splitn(2, "\n---\n").collect();
+    if parts.len() < 2 {
+        tracing::warn!(
+            "Missing frontmatter in {}: expected closing `---` delimiter",
+            origin_label
+        );
+        return None;
+    }
+
+    let frontmatter_str = parts[0].trim();
+    if frontmatter_str.is_empty() {
+        tracing::warn!("Empty frontmatter in {}", origin_label);
+        return None;
+    }
+
+    let frontmatter: AgentFrontmatter = match serde_yaml::from_str(frontmatter_str) {
+        Ok(frontmatter) => frontmatter,
+        Err(error) => {
+            tracing::warn!("YAML parse error in {}: {}", origin_label, error);
+            return None;
+        }
+    };
+
+    if frontmatter.name != expected_name {
+        tracing::warn!(
+            "Agent name '{}' does not match '{}' in {}; skipping",
+            frontmatter.name,
+            expected_name,
+            origin_label
+        );
+        return None;
+    }
+
+    let name = frontmatter.name.clone();
+    Some(AgentDefinition {
+        name: frontmatter.name,
+        description: frontmatter.description,
+        source,
+        body: parts[1].trim().to_string(),
+        tools: frontmatter.tools.unwrap_or_default(),
+        skills: frontmatter.skills.unwrap_or_default(),
+        model: frontmatter.model,
+        worker_model: frontmatter.worker_model,
+        orchestration: frontmatter
+            .orchestration
+            .and_then(|value| AgentOrchestration::parse(&value, &name)),
+        max_turns: frontmatter.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+        deadline: frontmatter.deadline_seconds.map(Duration::from_secs),
+        network: frontmatter.network.unwrap_or(false),
+    })
+}
+
 fn parse_agent_file(
     agent_dir: &Path,
     source: AgentSource,
@@ -196,62 +275,12 @@ fn parse_agent_file(
         }
     };
 
-    let content = normalize_crlf(&raw);
-    let content = content.strip_prefix("---\n").unwrap_or(content.as_str());
-    let parts: Vec<&str> = content.splitn(2, "\n---\n").collect();
-    if parts.len() < 2 {
-        tracing::warn!(
-            "Missing frontmatter in {}: expected closing `---` delimiter",
-            agent_md_path.display()
-        );
-        return Ok(None);
-    }
-
-    let frontmatter_str = parts[0].trim();
-    if frontmatter_str.is_empty() {
-        tracing::warn!("Empty frontmatter in {}", agent_md_path.display());
-        return Ok(None);
-    }
-
-    let frontmatter: AgentFrontmatter = match serde_yaml::from_str(frontmatter_str) {
-        Ok(frontmatter) => frontmatter,
-        Err(error) => {
-            tracing::warn!("YAML parse error in {}: {}", agent_md_path.display(), error);
-            return Ok(None);
-        }
-    };
-
     let folder_name = agent_dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if frontmatter.name != folder_name {
-        tracing::warn!(
-            "Agent name '{}' does not match folder '{}' in {}; skipping",
-            frontmatter.name,
-            folder_name,
-            agent_dir.display()
-        );
-        return Ok(None);
-    }
-
-    let name = frontmatter.name.clone();
-    Ok(Some(AgentDefinition {
-        name: frontmatter.name,
-        description: frontmatter.description,
-        source,
-        body: parts[1].trim().to_string(),
-        tools: frontmatter.tools.unwrap_or_default(),
-        skills: frontmatter.skills.unwrap_or_default(),
-        model: frontmatter.model,
-        worker_model: frontmatter.worker_model,
-        orchestration: frontmatter
-            .orchestration
-            .and_then(|value| AgentOrchestration::parse(&value, &name)),
-        max_turns: frontmatter.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
-        deadline: frontmatter.deadline_seconds.map(Duration::from_secs),
-        network: frontmatter.network.unwrap_or(false),
-    }))
+    let label = agent_md_path.display().to_string();
+    Ok(parse_agent_markdown(&raw, &folder_name, source, &label))
 }
 
 fn discover_agents_in_dir(
@@ -298,6 +327,49 @@ fn discover_agents_in_dir(
     Ok(agents)
 }
 
+fn append_unique_agents(
+    target: &mut Vec<AgentDefinition>,
+    seen_names: &mut Vec<String>,
+    incoming: Vec<AgentDefinition>,
+    warn_on_duplicate: bool,
+) {
+    for agent in incoming {
+        if seen_names.contains(&agent.name) {
+            if warn_on_duplicate {
+                tracing::warn!(
+                    "Duplicate agent name '{}'; keeping higher-precedence definition",
+                    agent.name
+                );
+            }
+            continue;
+        }
+        seen_names.push(agent.name.clone());
+        target.push(agent);
+    }
+}
+
+fn source_rank(source: &AgentSource) -> u8 {
+    match source {
+        AgentSource::Workspace => 0,
+        AgentSource::Global => 1,
+        AgentSource::BuiltIn => 2,
+    }
+}
+
+pub fn builtin_agents() -> Vec<AgentDefinition> {
+    BUILTIN_AGENT_DEFS
+        .iter()
+        .filter_map(|(name, raw)| {
+            parse_agent_markdown(
+                raw,
+                name,
+                AgentSource::BuiltIn,
+                &format!("builtin://{name}/AGENT.md"),
+            )
+        })
+        .collect()
+}
+
 pub fn discover_agents(
     workspace_path: Option<&Path>,
     global_agents_dir: Option<&Path>,
@@ -310,17 +382,7 @@ pub fn discover_agents(
         if workspace_agents_dir.is_dir() {
             match discover_agents_in_dir(&workspace_agents_dir, AgentSource::Workspace) {
                 Ok(workspace_agents) => {
-                    for agent in workspace_agents {
-                        if seen_names.contains(&agent.name) {
-                            tracing::warn!(
-                                "Duplicate agent name '{}'; workspace wins over global",
-                                agent.name
-                            );
-                            continue;
-                        }
-                        seen_names.push(agent.name.clone());
-                        agents.push(agent);
-                    }
+                    append_unique_agents(&mut agents, &mut seen_names, workspace_agents, true);
                 }
                 Err(error) => tracing::warn!("Failed to scan workspace agents: {}", error),
             }
@@ -331,19 +393,28 @@ pub fn discover_agents(
         if global_dir.is_dir() {
             match discover_agents_in_dir(global_dir, AgentSource::Global) {
                 Ok(global_agents) => {
-                    for agent in global_agents {
-                        if seen_names.contains(&agent.name) {
-                            continue;
-                        }
-                        seen_names.push(agent.name.clone());
-                        agents.push(agent);
-                    }
+                    append_unique_agents(&mut agents, &mut seen_names, global_agents, false);
                 }
                 Err(error) => tracing::warn!("Failed to scan global agents: {}", error),
             }
         }
     }
 
+    agents
+}
+
+pub fn discover_agents_with_builtins(
+    workspace_path: Option<&Path>,
+    global_agents_dir: Option<&Path>,
+) -> Vec<AgentDefinition> {
+    let mut agents = discover_agents(workspace_path, global_agents_dir);
+    let mut seen_names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
+    append_unique_agents(&mut agents, &mut seen_names, builtin_agents(), false);
+    agents.sort_by(|a, b| {
+        source_rank(&a.source)
+            .cmp(&source_rank(&b.source))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     agents
 }
 
@@ -380,7 +451,7 @@ impl AgentLoader {
             }
         }
 
-        let discovered = discover_agents(workspace_path, self.global_dir.as_deref());
+        let discovered = discover_agents_with_builtins(workspace_path, self.global_dir.as_deref());
         if let Some(ref key) = canonical_key {
             if let Ok(mut cache) = self.cache.write() {
                 cache.insert(key.clone(), discovered.clone());
@@ -535,5 +606,78 @@ mod tests {
         let loader = AgentLoader::new();
         assert!(loader.find(Some(workspace.path()), "bounty").is_some());
         assert!(loader.find(Some(workspace.path()), "missing").is_none());
+    }
+
+    #[test]
+    fn parses_code_review_orchestration() {
+        let workspace = tempdir().unwrap();
+        write_agent(
+            &workspace.path().join(".agents/agents"),
+            "code-review",
+            "name: code-review
+description: Multi-angle reviewer
+orchestration: code_review
+tools: [read_file, search_code]",
+            "Review body",
+        );
+
+        let agents = discover_agents(Some(workspace.path()), None);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].orchestration, Some(AgentOrchestration::CodeReview));
+        let summary = AgentSummary::from(&agents[0]);
+        let serialized = serde_json::to_value(&summary).unwrap();
+        assert_eq!(serialized["orchestration"], "code_review");
+    }
+
+    #[test]
+    fn discover_agents_with_builtins_includes_code_review_without_workspace_files() {
+        let workspace = tempdir().unwrap();
+        let agents = discover_agents_with_builtins(Some(workspace.path()), None);
+        let code_review = agents
+            .iter()
+            .find(|agent| agent.name == "code-review")
+            .expect("built-in code-review agent should always be available");
+        assert_eq!(code_review.source, AgentSource::BuiltIn);
+        assert_eq!(
+            code_review.orchestration,
+            Some(AgentOrchestration::CodeReview)
+        );
+        assert!(agents.iter().any(|agent| agent.name == "bug-bounty"));
+        assert!(agents.iter().any(|agent| agent.name == "bug-bounty-sweep"));
+    }
+
+    #[test]
+    fn workspace_and_global_agents_override_builtins() {
+        let workspace = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        write_agent(
+            &workspace.path().join(".agents/agents"),
+            "code-review",
+            "name: code-review\ndescription: Workspace override\norchestration: code_review",
+            "Workspace review body",
+        );
+        write_agent(
+            global.path(),
+            "bug-bounty",
+            "name: bug-bounty\ndescription: Global override",
+            "Global bounty body",
+        );
+
+        let agents = discover_agents_with_builtins(Some(workspace.path()), Some(global.path()));
+        let review_matches: Vec<_> = agents
+            .iter()
+            .filter(|agent| agent.name == "code-review")
+            .collect();
+        assert_eq!(review_matches.len(), 1);
+        assert_eq!(review_matches[0].source, AgentSource::Workspace);
+        assert_eq!(review_matches[0].description, "Workspace override");
+
+        let bounty_matches: Vec<_> = agents
+            .iter()
+            .filter(|agent| agent.name == "bug-bounty")
+            .collect();
+        assert_eq!(bounty_matches.len(), 1);
+        assert_eq!(bounty_matches[0].source, AgentSource::Global);
+        assert_eq!(bounty_matches[0].description, "Global override");
     }
 }

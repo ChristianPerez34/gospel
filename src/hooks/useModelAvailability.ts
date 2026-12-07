@@ -35,6 +35,78 @@ export interface AvailableModel {
   variants?: AvailableModelVariant[];
 }
 
+const WORKSPACE_LAST_MODEL_KEY = "gospel.workspaceLastModel";
+
+function readWorkspaceLastModels(): Record<string, SelectedModel> {
+  const next = Object.create(null) as Record<string, SelectedModel>;
+  if (typeof window === "undefined") return next;
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_LAST_MODEL_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return next;
+    for (const [workspaceId, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const { provider, model, variant } = value as Partial<SelectedModel>;
+      if (
+        typeof provider === "string" &&
+        provider.length > 0 &&
+        typeof model === "string" &&
+        model.length > 0 &&
+        (variant === undefined || variant === null || typeof variant === "string")
+      ) {
+        next[workspaceId] = { provider, model, variant: variant ?? null };
+      }
+    }
+  } catch {
+    // Ignore malformed localStorage entries.
+  }
+  return next;
+}
+
+export function getWorkspaceLastModel(workspaceId: string): SelectedModel | null {
+  if (!workspaceId) return null;
+  return readWorkspaceLastModels()[workspaceId] ?? null;
+}
+
+export function saveWorkspaceLastModel(workspaceId: string, selection: SelectedModel): void {
+  if (typeof window === "undefined" || !workspaceId) return;
+  try {
+    const next = readWorkspaceLastModels();
+    next[workspaceId] = {
+      provider: selection.provider,
+      model: selection.model,
+      variant: selection.variant ?? null,
+    };
+    window.localStorage.setItem(WORKSPACE_LAST_MODEL_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore localStorage write failures in restricted contexts.
+  }
+}
+
+export function resolveWorkspaceLastModel(
+  stored: SelectedModel | null,
+  available: Array<{
+    provider: string;
+    model: string;
+    variants?: AvailableModelVariant[];
+    configured?: boolean;
+  }>
+): SelectedModel | null {
+  if (!stored) return null;
+  const match = available.find(
+    (item) =>
+      item.model === stored.model &&
+      item.provider.toLowerCase() === stored.provider.toLowerCase() &&
+      item.configured !== false
+  );
+  if (!match) return null;
+  const variant =
+    stored.variant && match.variants?.some((v) => v.id === stored.variant && !v.deprecated)
+      ? stored.variant
+      : null;
+  return { provider: match.provider, model: match.model, variant };
+}
+
 const DEFAULT_STARTUP_MODEL = {
   provider: "chatgpt",
   model: "gpt-5.6-sol",

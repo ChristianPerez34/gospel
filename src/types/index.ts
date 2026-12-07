@@ -271,11 +271,11 @@ export interface Session {
 export interface AgentSummary {
   name: string;
   description: string;
-  source: "Workspace" | "Global";
+  source: "Workspace" | "Global" | "BuiltIn";
   tools: string[];
   skills: string[];
   network: boolean;
-  orchestration?: "sweep" | null;
+  orchestration?: "sweep" | "code_review" | null;
 }
 
 export interface ArchivePolicy {

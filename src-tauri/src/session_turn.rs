@@ -544,7 +544,7 @@ pub async fn run_streaming_turn(
                         },
                     );
                     let report = match agent.orchestration {
-                        Some(AgentOrchestration::Sweep) => {
+                        Some(orchestration) => {
                             let (worker_provider, worker_model) = match agent
                                 .worker_model
                                 .as_ref()
@@ -572,24 +572,46 @@ pub async fn run_streaming_turn(
                                     &event,
                                 );
                             };
-                            crate::bounty::sweep::run_sweep(
-                                &crate::bounty::sweep::SweepRequest {
-                                    agent: &agent,
-                                    task: &delegation.task,
-                                    lead_provider: &agent_provider,
-                                    lead_model: &agent_model,
-                                    lead_api_key: &agent_api_key,
-                                    worker_provider: &worker_provider,
-                                    worker_model: &worker_model,
-                                    worker_api_key: &worker_api_key,
-                                    workspace: &workspace,
-                                    run_id: &delegation_run_id,
-                                    session_id: request.session_id.as_deref(),
-                                },
-                                &on_event,
-                            )
-                            .await
-                            .unwrap_or_else(|error| format!("Sweep failed: {error}"))
+                            match orchestration {
+                                AgentOrchestration::Sweep => crate::bounty::sweep::run_sweep(
+                                    &crate::bounty::sweep::SweepRequest {
+                                        agent: &agent,
+                                        task: &delegation.task,
+                                        lead_provider: &agent_provider,
+                                        lead_model: &agent_model,
+                                        lead_api_key: &agent_api_key,
+                                        worker_provider: &worker_provider,
+                                        worker_model: &worker_model,
+                                        worker_api_key: &worker_api_key,
+                                        workspace: &workspace,
+                                        run_id: &delegation_run_id,
+                                        session_id: request.session_id.as_deref(),
+                                    },
+                                    &on_event,
+                                )
+                                .await
+                                .unwrap_or_else(|error| format!("Sweep failed: {error}")),
+                                AgentOrchestration::CodeReview => {
+                                    crate::review::orchestrator::run_code_review(
+                                        &crate::review::orchestrator::CodeReviewRequest {
+                                            agent: &agent,
+                                            task: &delegation.task,
+                                            lead_provider: &agent_provider,
+                                            lead_model: &agent_model,
+                                            lead_api_key: &agent_api_key,
+                                            worker_provider: &worker_provider,
+                                            worker_model: &worker_model,
+                                            worker_api_key: &worker_api_key,
+                                            workspace: &workspace,
+                                            run_id: &delegation_run_id,
+                                            session_id: request.session_id.as_deref(),
+                                        },
+                                        &on_event,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|error| format!("Code review failed: {error}"))
+                                }
+                            }
                         }
                         None => llm::run_delegated_agent(
                             &agent_provider,

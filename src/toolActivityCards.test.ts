@@ -747,4 +747,108 @@ describe("toolActivitiesToActionCards review tools", () => {
     );
     expect(errorSection).toMatchObject({ content: "Unknown skill 'diagnose'" });
   });
+
+  it("formats orchestrated code-review phase and specialist cards", () => {
+    const cards = toolActivitiesToActionCards([
+      {
+        id: "del-1",
+        name: "delegate_agent",
+        arguments: { agent: "code-review", task: "review PR #342" },
+        result: "# Orchestrated Code Review Report\n\nVerdict: Request changes",
+        status: "completed",
+      },
+      {
+        id: "scope-1",
+        name: "code_review_scope",
+        arguments: { task: "review PR #342" },
+        result: JSON.stringify({
+          target: "Pull Request #342",
+          files: 2,
+          lines: 48,
+          file_list: ["src-tauri/src/auth.rs", "src/components/Login.tsx"],
+          warnings: [],
+        }),
+        status: "completed",
+      },
+      {
+        id: "plan-1",
+        name: "code_review_plan",
+        arguments: { target: "Pull Request #342", files: 2, lead_model: "openai/gpt-5" },
+        result: JSON.stringify({
+          summary: "Check auth token handling and login UI",
+          fallback: false,
+          specialists: [
+            {
+              specialist: "security",
+              label: "Security",
+              files: 1,
+              rationale: "Token parsing changed",
+            },
+            {
+              specialist: "correctness",
+              label: "Correctness & Bugs",
+              files: 2,
+              rationale: "Verify state transitions",
+            },
+          ],
+        }),
+        status: "completed",
+      },
+      {
+        id: "spec-1",
+        name: "code_review_specialist",
+        arguments: {
+          specialist: "security",
+          label: "Security",
+          model: "openai/gpt-4o-mini",
+          files: ["src-tauri/src/auth.rs"],
+          rationale: "Token parsing changed",
+        },
+        result: JSON.stringify({
+          specialist: "security",
+          label: "Security",
+          findings: 1,
+          dropped_rejected: 0,
+          summary: "Found missing signature verification",
+          error: null,
+        }),
+        status: "completed",
+      },
+      {
+        id: "synth-1",
+        name: "code_review_synthesize",
+        arguments: { specialists: 2, raw_findings: 2, lead_model: "openai/gpt-5" },
+        result: JSON.stringify({
+          verdict: "request_changes",
+          verdict_label: "Request changes",
+          findings: 1,
+          raw_findings: 2,
+          dropped: 1,
+          specialists_run: 2,
+          specialists_failed: 0,
+          summary: "One confirmed high-severity auth issue.",
+          report_path: ".gospel/reviews/run-1/report.md",
+        }),
+        status: "completed",
+      },
+    ]);
+
+    expect(cards[0]?.summary).toBe("Delegate agent");
+    expect(cards[0]?.target).toBe("@code-review");
+
+    expect(cards[1]?.summary).toBe("Review scope");
+    expect(cards[1]?.target).toBe("Pull Request #342");
+    expect(cards[1]?.detail).toBe("Pull Request #342, 2 files");
+
+    expect(cards[2]?.summary).toBe("Review plan");
+    expect(cards[2]?.detail).toContain("2 specialists");
+
+    expect(cards[3]?.summary).toBe("Specialist review");
+    expect(cards[3]?.target).toBe("Security");
+    expect(cards[3]?.detail).toBe("Security, 1 findings");
+
+    expect(cards[4]?.summary).toBe("Review synthesis");
+    expect(cards[4]?.target).toBe("Request changes");
+    expect(cards[4]?.detail).toBe("Request changes, 1 findings");
+  });
 });

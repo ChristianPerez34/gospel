@@ -53,6 +53,9 @@ jobs:
       - name: Run Biome Check
         run: bunx biome check .
 
+      - name: Run Agent Contract Check
+        run: bun run agent-contracts
+
       - name: Run Cargo Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 

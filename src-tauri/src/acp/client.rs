@@ -177,7 +177,7 @@ where
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .connect_with(agent, move |connection| f(connection))
+        .connect_with(agent, async move |connection| f(connection).await)
         .await
 }
 

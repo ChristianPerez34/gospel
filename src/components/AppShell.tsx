@@ -3,7 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAgents } from "../hooks/useAgents";
 import { AutonomyPolicyProvider, useAutonomyPolicy } from "../hooks/useAutonomyPolicy";
 import type { ModelVariantWarningPayload } from "../hooks/useChatStream";
-import { useModelAvailability } from "../hooks/useModelAvailability";
+import {
+  getWorkspaceLastModel,
+  resolveWorkspaceLastModel,
+  saveWorkspaceLastModel,
+  useModelAvailability,
+} from "../hooks/useModelAvailability";
 import { useModelPreferences } from "../hooks/useModelPreferences";
 import { useSessionManager } from "../hooks/useSessionManager";
 import { useSessionShortcuts } from "../hooks/useSessionShortcuts";
@@ -210,7 +215,7 @@ function AppShellContent() {
     loading: workspacesLoading,
   } = useWorkspaces();
   const { toasts, dismissToast, showError, showSuccess } = useToasts();
-  const { agents } = useAgents(activeWorkspace?.path);
+  const { agents, reload: reloadAgents } = useAgents(activeWorkspace?.path);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const {
     models,
@@ -241,22 +246,22 @@ function AppShellContent() {
   const [workspaceArchivePolicy, setWorkspaceArchivePolicy] = useState<ArchivePolicy | null>(null);
   const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
   const [archivePolicySaving, setArchivePolicySaving] = useState(false);
+  const activeWorkspaceIdRef = useRef(activeWorkspace?.id);
+  activeWorkspaceIdRef.current = activeWorkspace?.id;
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const activeSessionRef = useRef<Session | undefined>(undefined);
+
   const handleModelVariantFallback = useCallback(
     (warning: ModelVariantWarningPayload) => {
       if (warning.kind !== "missing") return;
-      setSelectedModel((current) => {
-        if (
-          !current ||
-          !sameModelSelection(current, {
-            provider: warning.provider,
-            model: warning.model,
-            variant: warning.variant,
-          })
-        ) {
-          return current;
-        }
-        return { provider: current.provider, model: current.model, variant: null };
-      });
+      const current = selectedModelRef.current;
+      if (!current || !sameModelSelection(current, warning)) return;
+      const fallback = { provider: current.provider, model: current.model, variant: null };
+      selectedModelRef.current = fallback;
+      const workspaceId = activeSessionRef.current?.workspaceId ?? activeWorkspaceIdRef.current;
+      if (workspaceId) saveWorkspaceLastModel(workspaceId, fallback);
+      setSelectedModel(fallback);
     },
     [setSelectedModel]
   );
@@ -345,7 +350,15 @@ function AppShellContent() {
     setCreatingTask(true);
     setTaskCreationError(null);
     try {
-      await session.createTask("New chat", workspaceId);
+      // A task started from the workspace picker may target a workspace other
+      // than the active one, whose last model differs from the current
+      // selection. Resolve it synchronously so creation uses it even though
+      // the restore effect only runs after the workspace switch lands.
+      await session.createTask(
+        "New chat",
+        workspaceId,
+        resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models) ?? undefined
+      );
       sessionLoadGenerationRef.current += 1;
       requestAnimationFrame(() => {
         document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
@@ -777,11 +790,8 @@ function AppShellContent() {
   const activeSessionProvider = activeSession?.provider;
   const activeSessionModel = activeSession?.model;
   const activeSessionVariant = activeSession?.variant ?? null;
-  const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
   const sessionTitleUpdateChainRef = useRef<Promise<void> | null>(null);
-  const selectedModelRef = useRef(selectedModel);
-  selectedModelRef.current = selectedModel;
   const sessionTitle = activeSession?.title || "New session";
   const selectedModelId = selectedModel
     ? modelOptionId(selectedModel.provider, selectedModel.model)
@@ -823,6 +833,26 @@ function AppShellContent() {
     setSelectedModel,
   ]);
 
+  // Restore the workspace's last used model for the draft view. Writes happen
+  // where a model is actually used (picker selection, task creation, sending)
+  // — never here, or the write would clobber the memory before this read.
+  const restoredWorkspaceRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (activeSessionId) {
+      restoredWorkspaceRef.current = null;
+      return;
+    }
+    const workspaceId = activeWorkspace?.id;
+    if (!workspaceId || models.length === 0) return;
+    if (restoredWorkspaceRef.current === workspaceId) return;
+    restoredWorkspaceRef.current = workspaceId;
+    const resolved = resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models);
+    if (resolved && !sameModelSelection(selectedModelRef.current, resolved)) {
+      setSelectedModel(resolved);
+      selectedModelRef.current = resolved;
+    }
+  }, [activeSessionId, activeWorkspace?.id, models, setSelectedModel]);
+
   const rollbackOptimisticModelSelection = useCallback(
     (
       sessionId: string,
@@ -839,6 +869,11 @@ function AppShellContent() {
         return;
       }
 
+      const restoredSelection = {
+        provider: previousSelection.provider,
+        model: previousSelection.model,
+        variant: previousSelection.variant ?? null,
+      };
       setSessions((prev) =>
         prev.map((item) =>
           item.id === sessionId && sameModelSelection(item, optimistic)
@@ -852,14 +887,12 @@ function AppShellContent() {
         )
       );
       setSelectedModel((current) =>
-        sameModelSelection(current, optimistic)
-          ? {
-              provider: previousSelection.provider,
-              model: previousSelection.model,
-              variant: previousSelection.variant ?? null,
-            }
-          : current
+        sameModelSelection(current, optimistic) ? restoredSelection : current
       );
+      const rollbackWorkspaceId = latestActiveSession.workspaceId ?? activeWorkspaceIdRef.current;
+      if (rollbackWorkspaceId) {
+        saveWorkspaceLastModel(rollbackWorkspaceId, restoredSelection);
+      }
     },
     [setSelectedModel]
   );
@@ -876,6 +909,8 @@ function AppShellContent() {
       const previousSelection = selectedModel ?? next;
       setSelectedModel(next);
       selectedModelRef.current = next;
+      const workspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
+      if (workspaceId) saveWorkspaceLastModel(workspaceId, next);
 
       if (!activeSession || session.isStreaming) return;
 
@@ -912,6 +947,7 @@ function AppShellContent() {
     },
     [
       activeSession,
+      activeWorkspace?.id,
       models,
       rollbackOptimisticModelSelection,
       selectedModel,
@@ -928,6 +964,8 @@ function AppShellContent() {
       const previousSelection = selectedModel;
       setSelectedModel(next);
       selectedModelRef.current = next;
+      const variantWorkspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
+      if (variantWorkspaceId) saveWorkspaceLastModel(variantWorkspaceId, next);
 
       if (!activeSession || session.isStreaming) return;
 
@@ -955,6 +993,7 @@ function AppShellContent() {
     },
     [
       activeSession,
+      activeWorkspace?.id,
       rollbackOptimisticModelSelection,
       selectedModel,
       session.isStreaming,
@@ -1196,6 +1235,7 @@ function AppShellContent() {
                 agents={agents}
                 selectedAgentId={selectedAgentId}
                 onAgentChange={handleAgentChange}
+                onReloadAgents={reloadAgents}
                 onSend={(message, skill, delegatedAgent) => {
                   setOverviewOpen(false);
                   session.handleSend(message, skill, delegatedAgent);

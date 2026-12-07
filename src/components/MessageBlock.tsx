@@ -1,8 +1,11 @@
-import { Streamdown } from "streamdown";
+import remarkBreaks from "remark-breaks";
+import { defaultRemarkPlugins, Streamdown } from "streamdown";
 import { codePlugin } from "@/lib/markdown";
 import type { Message } from "../types";
 import { linkSafety } from "./ExternalLinkDialog";
 import { MessageActions } from "./MessageActions";
+
+const userRemarkPlugins = [defaultRemarkPlugins.gfm, remarkBreaks];
 
 interface MessageBlockProps {
   message: Message;
@@ -39,15 +42,16 @@ export function MessageBlock({ message, showActions = true }: MessageBlockProps)
         <time className="font-mono text-caption text-text-muted tracking-[0.02em]">{timeStr}</time>
       </div>
       <div
-        className={`message-body ${bodyRole} text-body leading-relaxed text-text-primary rounded-lg break-words ${bodyBg} ${isUser ? "px-3 py-3" : "px-3 py-3 prose"}`}
+        className={`message-body ${bodyRole} text-body leading-relaxed text-text-primary rounded-lg break-words ${bodyBg} px-3 py-3 prose`}
       >
-        {isUser ? (
-          message.content
-        ) : (
-          <Streamdown plugins={{ code: codePlugin }} linkSafety={linkSafety}>
-            {message.content}
-          </Streamdown>
-        )}
+        <Streamdown
+          mode="static"
+          plugins={{ code: codePlugin }}
+          linkSafety={linkSafety}
+          remarkPlugins={isUser ? userRemarkPlugins : undefined}
+        >
+          {message.content}
+        </Streamdown>
       </div>
       {showActions && <MessageActions message={message} />}
     </div>

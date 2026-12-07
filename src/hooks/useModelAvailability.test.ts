@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type AvailableModel,
   defaultStartupModel,
+  getWorkspaceLastModel,
   type ModelAvailabilitySnapshot,
+  resolveWorkspaceLastModel,
+  saveWorkspaceLastModel,
   useModelAvailability,
 } from "./useModelAvailability";
 
@@ -142,5 +145,113 @@ describe("useModelAvailability", () => {
       status: "success",
       testMessage: "Key saved",
     });
+  });
+});
+
+describe("workspace last model", () => {
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+      clear: () => store.clear(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns null when no model was remembered for the workspace", () => {
+    expect(getWorkspaceLastModel("ws-1")).toBeNull();
+  });
+
+  it("ignores non-object, empty, prototype, and extra fields from localStorage", () => {
+    window.localStorage.setItem("gospel.workspaceLastModel", JSON.stringify([]));
+    expect(getWorkspaceLastModel("0")).toBeNull();
+    expect(getWorkspaceLastModel("toString")).toBeNull();
+
+    window.localStorage.setItem(
+      "gospel.workspaceLastModel",
+      JSON.stringify({
+        "ws-empty": { provider: "", model: "gpt-4o", variant: null },
+        "ws-extra": { provider: "openai", model: "gpt-4o", variant: null, extra: "drop-me" },
+      })
+    );
+    expect(getWorkspaceLastModel("ws-empty")).toBeNull();
+    expect(getWorkspaceLastModel("ws-extra")).toEqual({
+      provider: "openai",
+      model: "gpt-4o",
+      variant: null,
+    });
+  });
+
+  it("round-trips the last model per workspace", () => {
+    saveWorkspaceLastModel("ws-1", { provider: "openai", model: "gpt-4o", variant: null });
+    saveWorkspaceLastModel("ws-2", { provider: "anthropic", model: "claude", variant: "v1" });
+
+    expect(getWorkspaceLastModel("ws-1")).toEqual({
+      provider: "openai",
+      model: "gpt-4o",
+      variant: null,
+    });
+    expect(getWorkspaceLastModel("ws-2")).toEqual({
+      provider: "anthropic",
+      model: "claude",
+      variant: "v1",
+    });
+  });
+
+  it("ignores a remembered model that is no longer available", () => {
+    const available: AvailableModel[] = [{ provider: "openai", model: "gpt-4o" }];
+
+    expect(
+      resolveWorkspaceLastModel({ provider: "openai", model: "gone", variant: null }, available)
+    ).toBeNull();
+  });
+
+  it("ignores a remembered model whose provider is no longer configured", () => {
+    const available: AvailableModel[] = [{ provider: "openai", model: "gpt-4o" }];
+    const unconfigured = [{ provider: "openai", model: "gpt-4o", configured: false }];
+
+    expect(
+      resolveWorkspaceLastModel(
+        { provider: "openai", model: "gpt-4o", variant: null },
+        unconfigured
+      )
+    ).toBeNull();
+    expect(
+      resolveWorkspaceLastModel({ provider: "openai", model: "gpt-4o", variant: null }, available)
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });
+  });
+
+  it("matches providers case-insensitively and drops unknown or deprecated variants", () => {
+    const available: AvailableModel[] = [
+      {
+        provider: "openai",
+        model: "gpt-4o",
+        variants: [
+          { id: "v1", name: "V1", description: "" },
+          { id: "v-old", name: "Legacy", description: "", deprecated: true },
+        ],
+      },
+    ];
+
+    expect(
+      resolveWorkspaceLastModel(
+        { provider: "OpenAI", model: "gpt-4o", variant: "missing" },
+        available
+      )
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });
+    expect(
+      resolveWorkspaceLastModel(
+        { provider: "OpenAI", model: "gpt-4o", variant: "v-old" },
+        available
+      )
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: null });
+    expect(
+      resolveWorkspaceLastModel({ provider: "OpenAI", model: "gpt-4o", variant: "v1" }, available)
+    ).toEqual({ provider: "openai", model: "gpt-4o", variant: "v1" });
   });
 });

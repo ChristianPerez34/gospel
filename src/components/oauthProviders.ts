@@ -27,6 +27,11 @@ export const oauthProviders: Record<string, OauthCopy> = {
     button: "Sign in with Factory",
     connecting: "Connecting to Factory Droid...",
   },
+  devin: {
+    prompt: "Sign in with your Devin account via the Devin CLI",
+    button: "Sign in with Devin",
+    connecting: "Connecting to Devin...",
+  },
 };
 
 const NEUTRAL_OAUTH_COPY: OauthCopy = {

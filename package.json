@@ -21,7 +21,8 @@
     "format": "biome format --write .",
     "format:check": "biome format .",
     "clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings",
-    "check": "bun run typecheck && biome check . && bun run clippy"
+    "agent-contracts": "bun scripts/check-agent-contracts.mjs",
+    "check": "bun run typecheck && biome check . && bun run clippy && bun run agent-contracts"
   },
   "dependencies": {
     "@base-ui/react": "^1.6.0",
@@ -34,6 +35,7 @@
     "lucide-react": "^1.21.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "remark-breaks": "^4.0.0",
     "shadcn": "^4.11.0",
     "streamdown": "^2.5.0",
     "tailwind-merge": "^3.6.0"

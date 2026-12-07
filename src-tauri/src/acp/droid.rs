@@ -8,18 +8,18 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 
-use agent_client_protocol::{Error, ErrorCode, UntypedMessage};
-use serde_json::{json, Value};
+use agent_client_protocol::{Error, ErrorCode};
+use serde_json::json;
 
 use super::client::{agent_config, connect, initialize_request, with_timeout, NoOpAcpHandler, AcpSessionHandler};
 use super::dialect::{
     extract_auth_challenge_from_text, extract_auth_challenge_from_value, DialectAuthStatus,
     DialectSessionSetup, ExtractedAuthChallenge,
 };
+use super::{probe_session_setup, resolve_cli_binary, untyped_request, AuthCache};
 use crate::models::{ModelInfo, ModelVariant};
 use crate::oauth::OauthChallenge;
 use rig::completion::Effort;
@@ -34,11 +34,7 @@ const AUTH_FLOW_TIMEOUT: Duration = Duration::from_secs(300);
 /// options, auth status).
 pub const MINIMUM_DROID_VERSION: (u64, u64, u64) = (1, 21, 0);
 
-const AUTH_UNKNOWN: u8 = 0;
-const AUTH_UNAUTHENTICATED: u8 = 1;
-const AUTH_AUTHENTICATED: u8 = 2;
-
-static DROID_AUTH_CACHE: AtomicU8 = AtomicU8::new(AUTH_UNKNOWN);
+static DROID_AUTH_CACHE: AuthCache = AuthCache::new();
 static DROID_EFFORT_OVERRIDES: LazyLock<StdMutex<HashMap<String, Vec<String>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
@@ -90,20 +86,11 @@ pub(crate) const FACTORY_DROID_CURATED_MODELS: &[DroidCuratedModel] = &[
 ];
 
 pub fn set_cached_authenticated(authenticated: Option<bool>) {
-    let val = match authenticated {
-        None => AUTH_UNKNOWN,
-        Some(false) => AUTH_UNAUTHENTICATED,
-        Some(true) => AUTH_AUTHENTICATED,
-    };
-    DROID_AUTH_CACHE.store(val, Ordering::SeqCst);
+    DROID_AUTH_CACHE.set(authenticated);
 }
 
 fn cached_authenticated() -> Option<bool> {
-    match DROID_AUTH_CACHE.load(Ordering::SeqCst) {
-        AUTH_AUTHENTICATED => Some(true),
-        AUTH_UNAUTHENTICATED => Some(false),
-        _ => None,
-    }
+    DROID_AUTH_CACHE.get()
 }
 
 pub fn has_api_key_override() -> bool {
@@ -139,41 +126,13 @@ pub fn is_credentialed_sync() -> bool {
 }
 
 pub fn resolve_droid_binary() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("GOSPEL_DROID_PATH") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-
-    let binary_name = if cfg!(target_os = "windows") {
-        "droid.exe"
-    } else {
-        "droid"
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(binary_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
     let mut fallbacks = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        fallbacks.push(home.join(".local").join("bin").join(binary_name));
-    }
     #[cfg(not(target_os = "windows"))]
     {
-        fallbacks.push(PathBuf::from("/opt/homebrew/bin").join(binary_name));
-        fallbacks.push(PathBuf::from("/usr/local/bin").join(binary_name));
+        fallbacks.push(PathBuf::from("/opt/homebrew/bin/droid"));
+        fallbacks.push(PathBuf::from("/usr/local/bin/droid"));
     }
-    fallbacks.into_iter().find(|path| path.is_file())
+    resolve_cli_binary("GOSPEL_DROID_PATH", "droid", "droid.exe", &fallbacks)
 }
 
 fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
@@ -223,7 +182,7 @@ pub async fn check_droid_version(binary: &std::path::Path) -> Result<(u64, u64, 
     Ok(version)
 }
 
-fn droid_acp_args(cwd: Option<&str>) -> Vec<String> {
+pub(crate) fn droid_acp_args(cwd: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
         "--output-format".to_string(),
@@ -236,14 +195,10 @@ fn droid_acp_args(cwd: Option<&str>) -> Vec<String> {
     args
 }
 
-fn api_key_envs(api_key: Option<&str>) -> Vec<(String, String)> {
+pub(crate) fn api_key_envs(api_key: Option<&str>) -> Vec<(String, String)> {
     effective_api_key(api_key)
         .map(|key| vec![("FACTORY_API_KEY".to_string(), key)])
         .unwrap_or_default()
-}
-
-fn untyped(method: &str, params: &Value) -> Result<UntypedMessage, Error> {
-    UntypedMessage::new(method, params).map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))
 }
 
 /// Probes `droid exec --output-format acp` via `initialize` + `auth/status`
@@ -283,7 +238,7 @@ pub async fn probe_auth_status() -> bool {
             let status_value = with_timeout(
                 "auth/status",
                 AUTH_PROBE_TIMEOUT,
-                connection.send_request(untyped("auth/status", &json!({}))?).block_task(),
+                connection.send_request(untyped_request("auth/status", &json!({}))?).block_task(),
             )
             .await?;
             let status: DialectAuthStatus = serde_json::from_value(status_value).unwrap_or_default();
@@ -402,7 +357,7 @@ where
                 if let Ok(status_value) = with_timeout(
                     "auth/status",
                     AUTH_PROBE_TIMEOUT,
-                    connection.send_request(untyped("auth/status", &json!({}))?).block_task(),
+                    connection.send_request(untyped_request("auth/status", &json!({}))?).block_task(),
                 )
                 .await
                 {
@@ -426,7 +381,7 @@ where
                     "authenticate",
                     AUTH_FLOW_TIMEOUT,
                     connection.send_request(
-                        untyped("authenticate", &json!({ "methodId": "device-pairing" }))?,
+                        untyped_request("authenticate", &json!({ "methodId": "device-pairing" }))?,
                     ).block_task(),
                 )
                 .await;
@@ -441,7 +396,7 @@ where
                         let confirmed = with_timeout(
                             "auth/status",
                             AUTH_PROBE_TIMEOUT,
-                            connection.send_request(untyped("auth/status", &json!({}))?).block_task(),
+                            connection.send_request(untyped_request("auth/status", &json!({}))?).block_task(),
                         )
                         .await
                         .map(|v| {
@@ -502,7 +457,7 @@ pub async fn logout() -> Result<(), String> {
             with_timeout(
                 "auth/logout",
                 AUTH_PROBE_TIMEOUT,
-                connection.send_request(untyped("auth/logout", &json!({}))?).block_task(),
+                connection.send_request(untyped_request("auth/logout", &json!({}))?).block_task(),
             )
             .await?;
             Ok(())
@@ -606,42 +561,16 @@ pub async fn fetch_models(api_key: Option<&str>) -> Result<Vec<ModelInfo>, Strin
 
     check_droid_version(&binary).await?;
 
-    let cwd = std::env::temp_dir();
-    let cwd_str = cwd.to_string_lossy().to_string();
+    let cwd_str = std::env::temp_dir().to_string_lossy().to_string();
     let envs = api_key_envs(api_key);
 
-    let result = connect(
-        agent_config(&binary, &droid_acp_args(Some(&cwd_str)), &envs),
-        Arc::new(NoOpAcpHandler),
-        None,
-        move |connection| async move {
-            with_timeout(
-                "initialize",
-                MODEL_FETCH_TIMEOUT,
-                connection.send_request(initialize_request(false, false)).block_task(),
-            )
-            .await?;
-            let params = json!({ "cwd": cwd_str, "mcpServers": Vec::<Value>::new() });
-            let value = with_timeout(
-                "session/new",
-                MODEL_FETCH_TIMEOUT,
-                connection.send_request(untyped("session/new", &params)?).block_task(),
-            )
-            .await?;
-            let setup = DialectSessionSetup::parse(&value);
-            if let Some(session_id) = setup.session_id.clone() {
-                let close_params = json!({ "sessionId": session_id });
-                if let Ok(msg) = untyped("session/close", &close_params) {
-                    let _ = with_timeout(
-                        "session/close",
-                        Duration::from_secs(3),
-                        connection.send_request(msg).block_task(),
-                    )
-                    .await;
-                }
-            }
-            Ok(setup)
-        },
+    let result = probe_session_setup(
+        &binary,
+        &droid_acp_args(Some(&cwd_str)),
+        &envs,
+        cwd_str,
+        MODEL_FETCH_TIMEOUT,
+        "session/close",
     )
     .await;
 

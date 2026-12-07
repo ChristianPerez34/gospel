@@ -25,6 +25,7 @@ pnpm-workspace.yaml
 .gospel/bounty/scope.yaml
 .gospel/bounty/scope.yml
 .gospel/bounty/runs/
+.gospel/reviews/
 
 # Editor directories and files
 .vscode/*
