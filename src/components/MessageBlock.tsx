@@ -5,7 +5,7 @@ import type { Message } from "../types";
 import { linkSafety } from "./ExternalLinkDialog";
 import { MessageActions } from "./MessageActions";
 
-const userRemarkPlugins = [...Object.values(defaultRemarkPlugins), remarkBreaks];
+const userRemarkPlugins = [defaultRemarkPlugins.gfm, remarkBreaks];
 
 interface MessageBlockProps {
   message: Message;
