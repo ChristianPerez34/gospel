@@ -14,19 +14,11 @@ use serde_json::Value;
 pub struct DialectConfigChoice {
     #[serde(default)]
     pub value: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DialectConfigGroup {
-    #[serde(default)]
-    pub group_id: String,
-    #[serde(default)]
-    pub name: String,
     #[serde(default)]
     pub options: Vec<DialectConfigChoice>,
 }
@@ -37,11 +29,7 @@ pub struct DialectConfigOption {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
-    pub name: String,
-    #[serde(default)]
     pub category: Option<String>,
-    #[serde(default, rename = "type")]
-    pub option_type: String,
     #[serde(default)]
     pub current_value: Value,
     #[serde(default)]
@@ -64,10 +52,6 @@ impl DialectConfigOption {
 pub struct DialectModel {
     #[serde(default)]
     pub model_id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
     #[serde(default, rename = "_meta")]
     pub meta: Option<Value>,
 }
@@ -95,8 +79,6 @@ impl DialectModel {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DialectModelsMetadata {
-    #[serde(default)]
-    pub current_model_id: Option<String>,
     #[serde(default)]
     pub available_models: Vec<DialectModel>,
 }
@@ -175,8 +157,6 @@ pub fn set_config_option_params(session_id: &str, config_id: &str, value: &str) 
 pub struct DialectAuthStatus {
     #[serde(default)]
     pub state: String,
-    #[serde(default)]
-    pub method_id: Option<String>,
 }
 
 impl DialectAuthStatus {

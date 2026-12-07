@@ -48,13 +48,12 @@ pub fn is_credentialed_sync() -> bool {
 }
 
 pub fn resolve_devin_binary() -> Option<PathBuf> {
-    let mut fallbacks = Vec::new();
     #[cfg(target_os = "macos")]
-    {
-        fallbacks.push(PathBuf::from(
-            "/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin",
-        ));
-    }
+    let fallbacks = vec![PathBuf::from(
+        "/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin",
+    )];
+    #[cfg(not(target_os = "macos"))]
+    let fallbacks: Vec<PathBuf> = Vec::new();
     resolve_cli_binary("GOSPEL_DEVIN_PATH", "devin", "devin.exe", &fallbacks)
 }
 
