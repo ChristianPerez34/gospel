@@ -1,5 +1,6 @@
 use crate::agents::{AgentDefinition, DEFAULT_MAX_TURNS};
 use crate::bounty::{BountyHttpTool, BountySignalTool};
+use crate::browser::{build_browser_tools, BROWSER_TOOLS_SYSTEM_PROMPT};
 use crate::review::tools::{
     create_record_review_outcome_tool, create_run_multi_review_tool, create_run_review_tool,
     create_run_security_review_tool, REVIEW_TOOLS_SYSTEM_PROMPT,
@@ -419,8 +420,15 @@ pub fn resolve_harness_profile(
         command_approval.clone(),
     )));
     tools.push(RegisteredTool::from_tool(
-        create_run_github_cli_command_tool(workspace_path, command_approval),
+        create_run_github_cli_command_tool(workspace_path, command_approval.clone()),
     ));
+    // Browser connector drives the user's real browser via the local relay.
+    // Read-only tools run directly; navigate/act gate on command approval
+    // (None = deny, mirroring shell-tool replays).
+    // ponytail: four tools total; browser_act is the escape hatch so Gospel
+    // never tracks browse's full tool list. Add typed tools only when act
+    // measurably confuses the model.
+    tools.extend(build_browser_tools(command_approval));
     tools.extend(
         contributions
             .into_iter()
@@ -613,6 +621,9 @@ fn compose_preamble(
                 &mut sections,
                 Some(HARNESS_CONTROL_AREA_SYSTEM_PROMPT.to_string()),
             );
+            if tool_names.iter().any(|name| name.starts_with("browser_")) {
+                push_section(&mut sections, Some(BROWSER_TOOLS_SYSTEM_PROMPT.to_string()));
+            }
         }
         if tool_names.iter().any(|name| name == "delegate_exploration") {
             push_section(&mut sections, Some(DELEGATION_SYSTEM_PROMPT.to_string()));
@@ -771,6 +782,10 @@ mod tests {
                 "run_shell_command",
                 "run_git_command",
                 "run_github_cli_command",
+                "browser_status",
+                "browser_navigate",
+                "browser_snapshot",
+                "browser_act",
             ]);
         }
         names.into_iter().map(str::to_string).collect()
@@ -845,10 +860,12 @@ mod tests {
                         assert!(preamble.contains("Harness Control Area"));
                         assert!(preamble.contains("Shell, Git, and GitHub CLI Tools"));
                         assert!(preamble.contains("Review Tools"));
+                        assert!(preamble.contains("Browser Connector"));
                     } else {
                         assert!(!preamble.contains("Harness Control Area"));
                         assert!(!preamble.contains("Shell, Git, and GitHub CLI Tools"));
                         assert!(!preamble.contains("Review Tools"));
+                        assert!(!preamble.contains("Browser Connector"));
                     }
 
                     let serialized = serde_json::to_string(&summary).expect("summary JSON");

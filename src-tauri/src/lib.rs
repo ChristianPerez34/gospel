@@ -7,6 +7,7 @@ mod app_config;
 mod agents;
 pub mod approval_broker;
 mod bounty;
+mod browser;
 mod conversation;
 mod copilot_models;
 mod credential_failure;
