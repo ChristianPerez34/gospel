@@ -22,6 +22,10 @@ architecture instead of reimplementing CDP automation:
   hover/drag/scroll/wait_for/screenshot/eval/tabs/handoff/...`.
 - `browser_profile_status` (read-only) — Gospel's own managed profile
   (spike probe; does not launch anything).
+- `browser_profile_ensure` (approval) — start the managed profile and,
+  when `url` is supplied, open that http(s) page in a new tab.
+- `browser_profile_snapshot` (read-only) — read a managed-profile page by
+  `target_id` (or the first page).
 
 `browser_act` intentionally covers the long tail so Gospel never tracks
 browse's full tool list. Add a typed tool only when `act` measurably
@@ -58,9 +62,9 @@ Chrome: free-port pick, headless launch, `/json/version` probe,
 `/json/list` page-tab filter, `PUT /json/new` tab open, and a
 `Runtime.evaluate` snapshot over `tokio-tungstenite`. Wired as three
 tools: the read-only `browser_profile_status` probe, the approval-gated
-`browser_profile_ensure` launcher, and the read-only
-`browser_profile_snapshot` page read. Input (click/fill) over the same
-socket is the next step.
+`browser_profile_ensure` launcher/navigation surface (optional `url`),
+and the read-only `browser_profile_snapshot` page read. Input
+(click/fill) over the same socket is the next step.
 
 ## Setup (tell the user once)
 
@@ -75,8 +79,11 @@ Verify: `browse status`, or Gospel `browser_status`.
 ## Safety
 
 - Agents touch only tabs they opened or the user lent (toolbar button).
-- `browser_navigate` / `browser_act` go through the existing Ask/Auto
-  command approval (`CommandRisk::Mutating`, `workspace_scoped: false`).
+- `browser_navigate` / `browser_act` / `browser_profile_ensure` go
+  through the existing Ask/Auto command approval
+  (`CommandRisk::Mutating`, `workspace_scoped: false`). Approval labels
+  include the full URL or relay arguments being approved; typed input and
+  secret-looking values are redacted.
   No approval channel (replays) = deny.
 - `readOnly` tabs + `allowedOrigins` limit wandering; `eval`/`webmcp` still
   run page JS (not a data boundary) — same contract as browse.

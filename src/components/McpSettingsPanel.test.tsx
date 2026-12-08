@@ -96,10 +96,12 @@ describe("McpSettingsPanel", () => {
   });
 
   it("adds the Playwright bridge preset through the normal add flow", async () => {
-    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    mockInvoke.mockImplementation(async (cmd, args) => {
       if (cmd === "list_mcp_servers") return [];
       if (cmd === "create_mcp_server") {
-        const request = args?.request as { displayName: string };
+        const request = (args as Record<string, unknown> | undefined)?.request as {
+          displayName: string;
+        };
         return sampleServer({ id: "preset-1", displayName: request.displayName });
       }
       if (cmd === "trust_mcp_server" || cmd === "set_mcp_server_enabled") {

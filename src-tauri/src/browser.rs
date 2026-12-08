@@ -20,6 +20,7 @@
 //! `browse install`, add the extension, `browse pair`.
 
 use crate::shell_tools::{CommandApproval, CommandApprovalRequest, CommandRisk};
+use crate::text_utils::truncate_text_bytes;
 use rig::tool::{RegisteredTool, Tool, ToolContext, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,8 +41,8 @@ Gospel can see and drive the user's real browser (tabs, logins, extensions) thro
 - `browser_snapshot` — compact page outline with refs (`e12`) for acting. Needs `tab`. Read-only.
 - `browser_act` — escape hatch for everything else: `click`, `fill`, `type`, `press`, `select`, `hover`, `drag`, `scroll`, `wait_for`, `screenshot`, `eval`, `tabs`, `handoff`, etc. Pass `tool`, `tab` when the tool needs one, and `arguments`. Ask-mode approval required (one rule for all).
 - `browser_profile_status` — Gospel's own managed browser profile (separate Chrome profile, never your everyday tabs). Read-only probe.
-- `browser_profile_ensure` — start the managed profile if needed (headless; `GOSPEL_BROWSER_HEADED=1` for the one-time login). Approval required.
-- `browser_profile_snapshot` — read a managed-profile page (title, URL, visible text) over CDP WebSocket. Read-only.
+- `browser_profile_ensure` — start the managed profile if needed and optionally open an http(s) URL (headless; `GOSPEL_BROWSER_HEADED=1` for the one-time login). Approval required. Returns the opened target id.
+- `browser_profile_snapshot` — read a managed-profile page (title, URL, visible text) over CDP WebSocket. Read-only; pass `target_id` from `browser_profile_ensure` when opening a page.
 - No relay? Settings > MCP offers one-click Playwright / Chrome DevTools bridges to the real browser (same approval rules); their tools appear as `mcp_*`.
 
 ### Guidance
@@ -66,16 +67,17 @@ pub enum BrowserError {
     Failed(String),
 }
 
-fn truncate_text(text: &str) -> (String, bool) {
-    if text.len() <= TEXT_CAP {
-        (text.to_string(), false)
-    } else {
-        let mut end = TEXT_CAP;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        (format!("{}…[truncated]", &text[..end]), true)
-    }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum BrowserTab {
+    Id(u64),
+    Name(String),
+}
+
+fn approval_label(action: &str, arguments: &Value) -> String {
+    let detail = serde_json::to_string(&crate::trace::redacted_browser_arguments(arguments))
+        .unwrap_or_else(|_| "{}".to_string());
+    format!("browser {action} {detail}")
 }
 
 /// Where browse keeps its relay token (same layout as the TS/Rust CLI).
@@ -119,6 +121,46 @@ fn auth_header(token: &str) -> String {
     format!("Bearer {}", token.trim())
 }
 
+fn is_browse_version(body: &Value) -> bool {
+    body.get("runtime").and_then(Value::as_str) == Some("rust")
+        && body.get("extensionProtocol").is_some()
+        && body.get("pairing").is_some()
+}
+
+async fn browse_relay_port(client: &reqwest::Client) -> Result<u16, String> {
+    let mut last_error = "no browse relay answered /version".to_string();
+    for port in relay_ports() {
+        let url = format!("http://127.0.0.1:{port}/version");
+        match client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(body) if is_browse_version(&body) => return Ok(port),
+                    Ok(_) => last_error = format!("127.0.0.1:{port} is not a browse relay"),
+                    Err(error) => {
+                        last_error = format!(
+                            "browse relay on 127.0.0.1:{port} returned invalid JSON: {error}"
+                        )
+                    }
+                }
+            }
+            Ok(response) => {
+                last_error = format!("127.0.0.1:{port} answered {}", response.status());
+            }
+            Err(error) => {
+                last_error = format!("no relay on 127.0.0.1:{port} ({error})");
+            }
+        }
+    }
+    Err(format!(
+        "{last_error}. Is the relay running? Ask the user to run `browse install` and pair the extension."
+    ))
+}
+
 async fn relay_call(name: &str, arguments: Value) -> Result<Value, String> {
     let token = relay_token().ok_or_else(|| {
         "browse relay not set up (no relay-token). Ask the user to run `curl -fsSL https://opencode.ai/browse/install | bash`, then `browse install`, add the extension, `browse pair`."
@@ -128,54 +170,49 @@ async fn relay_call(name: &str, arguments: Value) -> Result<Value, String> {
         .timeout(CALL_TIMEOUT)
         .build()
         .map_err(|e| format!("browser client failed: {e}"))?;
-    let pid = std::process::id().to_string();
-    let mut last_error = String::new();
-    for port in relay_ports() {
-        let url = format!("http://127.0.0.1:{port}/tools/call");
-        let body = json!({ "name": name, "arguments": arguments });
-        match client
-            .post(&url)
-            .header("Authorization", auth_header(&token))
-            .header(CLIENT_HEADER, CLIENT_NAME)
-            .header(PID_HEADER, pid.clone())
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(response) => {
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let text = response.text().await.unwrap_or_default();
-                    last_error = format!("relay answered {status}: {}", text.trim());
-                    // Wrong port (another program) or restarting relay: try next port only
-                    // on connection-level failures below; an answered error is authoritative.
-                    return Err(last_error);
-                }
-                let output = response
-                    .json::<Value>()
-                    .await
-                    .map_err(|e| format!("relay returned invalid JSON: {e}"))?;
-                return Ok(output);
-            }
-            Err(e) => {
-                last_error = format!("no relay on 127.0.0.1:{port} ({e})");
-            }
-        }
+    let port = browse_relay_port(&client).await?;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/tools/call"))
+        .header("Authorization", auth_header(&token))
+        .header(CLIENT_HEADER, CLIENT_NAME)
+        .header(PID_HEADER, std::process::id().to_string())
+        .json(&json!({ "name": name, "arguments": arguments }))
+        .send()
+        .await
+        .map_err(|e| format!("browse relay on 127.0.0.1:{port} stopped answering: {e}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("relay answered {status}: {}", text.trim()));
     }
-    Err(format!(
-        "{last_error}. Is the relay running? Ask the user to run `browse install` and pair the extension."
-    ))
+    response
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("relay returned invalid JSON: {e}"))
+}
+
+fn browser_tab_from_value(value: &Value) -> Option<BrowserTab> {
+    if let Some(id) = value.as_u64() {
+        Some(BrowserTab::Id(id))
+    } else {
+        value
+            .as_str()
+            .map(|name| BrowserTab::Name(name.to_string()))
+    }
 }
 
 /// Flatten a browse `ToolOutput` (`content[]` text parts + `structuredContent`)
 /// into `(text, tab, is_error)`.
-fn flatten_output(output: &Value) -> (String, Option<Value>, bool) {
-    let is_error = output.get("isError").and_then(Value::as_bool).unwrap_or(false);
+fn flatten_output(output: &Value) -> (String, Option<BrowserTab>, bool) {
+    let is_error = output
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let tab = output
         .get("structuredContent")
         .and_then(|s| s.get("tab"))
-        .cloned()
-        .or_else(|| output.get("tab").cloned());
+        .and_then(browser_tab_from_value)
+        .or_else(|| output.get("tab").and_then(browser_tab_from_value));
     let mut parts = Vec::new();
     if let Some(content) = output.get("content").and_then(Value::as_array) {
         for item in content {
@@ -197,6 +234,14 @@ fn flatten_output(output: &Value) -> (String, Option<Value>, bool) {
         }
     }
     (parts.join("\n"), tab, is_error)
+}
+
+fn output_connected(output: &Value) -> bool {
+    output
+        .get("structuredContent")
+        .and_then(|structured| structured.get("connected"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 async fn request_browser_approval(
@@ -263,18 +308,21 @@ impl Tool for BrowserStatusTool {
         match relay_call("status", json!({})).await {
             Ok(output) => {
                 let (text, _, is_error) = flatten_output(&output);
-                let (text, truncated) = truncate_text(&text);
+                let (text, truncated) = truncate_text_bytes(&text, TEXT_CAP);
+                let connected = !is_error && output_connected(&output);
                 Ok(BrowserStatusOutput {
                     success: !is_error,
                     message: if truncated {
                         "Relay reachable; output truncated.".to_string()
                     } else if is_error {
                         "Relay answered with an error.".to_string()
+                    } else if connected {
+                        "Browser connected.".to_string()
                     } else {
-                        "Relay reachable.".to_string()
+                        "Relay reachable; browser extension not connected.".to_string()
                     },
                     reason: None,
-                    connected: !is_error,
+                    connected,
                     text: Some(text),
                 })
             }
@@ -294,7 +342,7 @@ impl Tool for BrowserStatusTool {
 #[derive(Debug, Deserialize)]
 pub struct BrowserNavigateArgs {
     pub url: String,
-    pub tab: Option<Value>,
+    pub tab: Option<BrowserTab>,
     pub group: Option<String>,
     #[serde(rename = "allowedOrigins")]
     pub allowed_origins: Option<Vec<String>>,
@@ -311,10 +359,7 @@ pub struct BrowserNavigateTool {
 impl std::fmt::Debug for BrowserNavigateTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserNavigateTool")
-            .field(
-                "approval",
-                &self.approval.as_ref().map(|_| "<configured>"),
-            )
+            .field("approval", &self.approval.as_ref().map(|_| "<configured>"))
             .finish()
     }
 }
@@ -325,7 +370,7 @@ pub struct BrowserNavigateOutput {
     pub message: String,
     pub reason: Option<String>,
     pub needs_approval: Option<bool>,
-    pub tab: Option<Value>,
+    pub tab: Option<BrowserTab>,
     pub text: Option<String>,
 }
 
@@ -374,27 +419,16 @@ impl Tool for BrowserNavigateTool {
                 text: None,
             });
         }
-        if !request_browser_approval(
-            self.approval.as_ref(),
-            Self::NAME,
-            format!("browser navigate {}", args.url.trim()),
-            "Driving the real browser navigates it as you (history, logins, focus).".to_string(),
-        )
-        .await
-        {
-            return Ok(BrowserNavigateOutput {
-                success: false,
-                message: "The browser navigation was not approved.".to_string(),
-                reason: Some("approval_denied".to_string()),
-                needs_approval: Some(true),
-                tab: None,
-                text: None,
-            });
-        }
         let mut arguments = serde_json::Map::new();
-        arguments.insert("url".to_string(), Value::String(args.url.trim().to_string()));
+        arguments.insert(
+            "url".to_string(),
+            Value::String(args.url.trim().to_string()),
+        );
         if let Some(tab) = args.tab {
-            arguments.insert("tab".to_string(), tab);
+            arguments.insert(
+                "tab".to_string(),
+                serde_json::to_value(tab).unwrap_or(Value::Null),
+            );
         }
         if let Some(group) = args.group {
             arguments.insert("group".to_string(), Value::String(group));
@@ -411,10 +445,28 @@ impl Tool for BrowserNavigateTool {
         if let Some(browser) = args.browser {
             arguments.insert("browser".to_string(), Value::String(browser));
         }
-        match relay_call("navigate", Value::Object(arguments)).await {
+        let arguments = Value::Object(arguments);
+        if !request_browser_approval(
+            self.approval.as_ref(),
+            Self::NAME,
+            approval_label("navigate", &arguments),
+            "Driving the real browser navigates it as you (history, logins, focus).".to_string(),
+        )
+        .await
+        {
+            return Ok(BrowserNavigateOutput {
+                success: false,
+                message: "The browser navigation was not approved.".to_string(),
+                reason: Some("approval_denied".to_string()),
+                needs_approval: Some(true),
+                tab: None,
+                text: None,
+            });
+        }
+        match relay_call("navigate", arguments).await {
             Ok(output) => {
                 let (text, tab, is_error) = flatten_output(&output);
-                let (text, _) = truncate_text(&text);
+                let (text, _) = truncate_text_bytes(&text, TEXT_CAP);
                 Ok(BrowserNavigateOutput {
                     success: !is_error,
                     message: if is_error {
@@ -448,7 +500,7 @@ impl Tool for BrowserNavigateTool {
 
 #[derive(Debug, Deserialize)]
 pub struct BrowserSnapshotArgs {
-    pub tab: Value,
+    pub tab: BrowserTab,
 }
 
 #[derive(Debug, Clone)]
@@ -493,13 +545,22 @@ impl Tool for BrowserSnapshotTool {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        match relay_call("snapshot", json!({ "tab": args.tab })).await {
+        match relay_call(
+            "snapshot",
+            json!({ "tab": serde_json::to_value(args.tab).unwrap_or(Value::Null) }),
+        )
+        .await
+        {
             Ok(output) => {
                 let (text, _, is_error) = flatten_output(&output);
-                let (text, truncated) = truncate_text(&text);
+                let (text, truncated) = truncate_text_bytes(&text, TEXT_CAP);
                 Ok(BrowserSnapshotOutput {
                     success: !is_error,
-                    message: if is_error { text.clone() } else { "Snapshot.".to_string() },
+                    message: if is_error {
+                        text.clone()
+                    } else {
+                        "Snapshot.".to_string()
+                    },
                     reason: if is_error {
                         Some("relay_error".to_string())
                     } else {
@@ -522,21 +583,12 @@ impl Tool for BrowserSnapshotTool {
 
 // ---- browser_act (generic, approval) ----
 
-/// Relay tools safe to expose without a second thought through the generic
-/// hatch. Anything else still works — it just also goes through approval.
-const BROWSER_ACT_TOOLS: &[&str] = &[
-    "click", "fill", "type", "press", "select", "hover", "drag", "scroll", "wait_for", "dialog",
-    "upload", "eval", "screenshot", "screenshot_diff", "network", "console", "recording",
-    "emulate", "webmcp", "tabs", "handoff", "demonstrate", "settings", "status", "snapshot", "navigate",
-    "pdf",
-];
-
 #[derive(Debug, Deserialize)]
 pub struct BrowserActArgs {
     /// Relay tool name, e.g. `click`, `fill`, `screenshot`, `tabs`, `handoff`.
     pub tool: String,
     /// Tab id when the tool needs one.
-    pub tab: Option<Value>,
+    pub tab: Option<BrowserTab>,
     /// Remaining tool arguments as an object.
     pub arguments: Option<Value>,
 }
@@ -549,10 +601,7 @@ pub struct BrowserActTool {
 impl std::fmt::Debug for BrowserActTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserActTool")
-            .field(
-                "approval",
-                &self.approval.as_ref().map(|_| "<configured>"),
-            )
+            .field("approval", &self.approval.as_ref().map(|_| "<configured>"))
             .finish()
     }
 }
@@ -563,7 +612,7 @@ pub struct BrowserActOutput {
     pub message: String,
     pub reason: Option<String>,
     pub needs_approval: Option<bool>,
-    pub tab: Option<Value>,
+    pub tab: Option<BrowserTab>,
     pub text: Option<String>,
     pub truncated: bool,
 }
@@ -612,38 +661,6 @@ impl Tool for BrowserActTool {
                 truncated: false,
             });
         }
-        if !BROWSER_ACT_TOOLS.contains(&tool.as_str()) {
-            return Ok(BrowserActOutput {
-                success: false,
-                message: format!(
-                    "unknown browser tool `{tool}`. Known: {}.",
-                    BROWSER_ACT_TOOLS.join(", ")
-                ),
-                reason: Some("invalid_args".to_string()),
-                needs_approval: None,
-                tab: None,
-                text: None,
-                truncated: false,
-            });
-        }
-        if !request_browser_approval(
-            self.approval.as_ref(),
-            Self::NAME,
-            format!("browser {tool}"),
-            "Driving the real browser acts as you (clicks, typing, uploads, handoffs).".to_string(),
-        )
-        .await
-        {
-            return Ok(BrowserActOutput {
-                success: false,
-                message: "The browser action was not approved.".to_string(),
-                reason: Some("approval_denied".to_string()),
-                needs_approval: Some(true),
-                tab: None,
-                text: None,
-                truncated: false,
-            });
-        }
         let mut relay_args = match args.arguments {
             Some(Value::Object(map)) => map,
             Some(Value::Null) | None => serde_json::Map::new(),
@@ -660,15 +677,41 @@ impl Tool for BrowserActTool {
             }
         };
         if let Some(tab) = args.tab {
-            relay_args.insert("tab".to_string(), tab);
+            relay_args.insert(
+                "tab".to_string(),
+                serde_json::to_value(tab).unwrap_or(Value::Null),
+            );
         }
-        match relay_call(&tool, Value::Object(relay_args)).await {
+        let relay_arguments = Value::Object(relay_args);
+        if !request_browser_approval(
+            self.approval.as_ref(),
+            Self::NAME,
+            approval_label(&tool, &relay_arguments),
+            "Driving the real browser acts as you (clicks, typing, uploads, handoffs).".to_string(),
+        )
+        .await
+        {
+            return Ok(BrowserActOutput {
+                success: false,
+                message: "The browser action was not approved.".to_string(),
+                reason: Some("approval_denied".to_string()),
+                needs_approval: Some(true),
+                tab: None,
+                text: None,
+                truncated: false,
+            });
+        }
+        match relay_call(&tool, relay_arguments).await {
             Ok(output) => {
                 let (text, tab, is_error) = flatten_output(&output);
-                let (text, truncated) = truncate_text(&text);
+                let (text, truncated) = truncate_text_bytes(&text, TEXT_CAP);
                 Ok(BrowserActOutput {
                     success: !is_error,
-                    message: if is_error { text.clone() } else { "Done.".to_string() },
+                    message: if is_error {
+                        text.clone()
+                    } else {
+                        "Done.".to_string()
+                    },
                     reason: if is_error {
                         Some("relay_error".to_string())
                     } else {
@@ -713,9 +756,7 @@ pub fn create_browser_act_tool(approval: Option<Arc<dyn CommandApproval>>) -> Br
 
 /// All four browser tools. Read-only two ignore `approval`; the driving two
 /// gate on it (None = deny, mirroring shell-tool replays).
-pub fn build_browser_tools(
-    approval: Option<Arc<dyn CommandApproval>>,
-) -> Vec<RegisteredTool> {
+pub fn build_browser_tools(approval: Option<Arc<dyn CommandApproval>>) -> Vec<RegisteredTool> {
     vec![
         RegisteredTool::from_tool(create_browser_status_tool()),
         RegisteredTool::from_tool(create_browser_navigate_tool(approval.clone())),
@@ -767,15 +808,82 @@ mod tests {
         });
         let (text, tab, is_error) = flatten_output(&output);
         assert_eq!(text, "hello\nworld");
-        assert_eq!(tab, Some(json!(7)));
+        assert_eq!(tab, Some(BrowserTab::Id(7)));
         assert!(!is_error);
     }
 
     #[test]
-    fn act_rejects_unknown_tools_without_touching_relay() {
-        assert!(!BROWSER_ACT_TOOLS.contains(&"rm -rf"));
-        assert!(BROWSER_ACT_TOOLS.contains(&"click"));
-        assert!(BROWSER_ACT_TOOLS.contains(&"handoff"));
+    fn browse_version_probe_requires_rust_relay_markers() {
+        assert!(is_browse_version(&json!({
+            "runtime": "rust",
+            "extensionProtocol": {"version": 1},
+            "pairing": "code"
+        })));
+        assert!(!is_browse_version(&json!({
+            "extensionProtocol": {"version": 1},
+            "pairing": "code"
+        })));
+        assert!(!is_browse_version(&json!({"version": "not-browse"})));
+    }
+
+    #[test]
+    fn approval_label_shows_arguments() {
+        let label = approval_label("eval", &json!({"tab": 7, "expression": "document.title"}));
+        assert!(label.contains("browser eval"));
+        assert!(label.contains("document.title"));
+        assert!(label.contains("\"tab\":7"));
+    }
+
+    #[test]
+    fn approval_label_redacts_sensitive_keys() {
+        let label = approval_label(
+            "fill",
+            &json!({"tab": 7, "selector": "#password", "password": "hunter2", "nested": {"token": "abc"}}),
+        );
+        assert!(label.contains("#password"));
+        assert!(!label.contains("hunter2"));
+        assert!(!label.contains("abc"));
+        assert!(label.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn approval_label_redacts_canonical_typed_values() {
+        let label = approval_label(
+            "type",
+            &json!({"tab": 7, "selector": "#password", "text": "hunter2"}),
+        );
+        assert!(label.contains("#password"));
+        assert!(!label.contains("hunter2"));
+        assert!(label.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn approval_label_keeps_long_details_visible() {
+        let expression = format!("document.title;{}", "x".repeat(1200));
+        let label = approval_label("eval", &json!({"expression": expression}));
+
+        assert!(label.contains(&"x".repeat(1200)));
+        assert!(!label.contains("[truncated]"));
+    }
+
+    #[test]
+    fn browser_tab_serializes_numeric_or_chosen_id() {
+        assert_eq!(serde_json::to_value(BrowserTab::Id(7)).unwrap(), json!(7));
+        assert_eq!(
+            serde_json::to_value(BrowserTab::Name("work-mail".to_string())).unwrap(),
+            json!("work-mail")
+        );
+    }
+
+    #[test]
+    fn output_connected_reads_structured_status() {
+        assert!(output_connected(
+            &json!({"structuredContent": {"connected": true}})
+        ));
+        assert!(!output_connected(
+            &json!({"structuredContent": {"connected": false}})
+        ));
+        assert!(!output_connected(&json!({"content": []})));
     }
 
     #[test]

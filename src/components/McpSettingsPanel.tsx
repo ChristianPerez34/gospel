@@ -17,8 +17,8 @@ import {
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useMcpServers } from "../hooks/useMcpServers";
-import { formatCount, pluralizeCount } from "../lib/format";
 import { BROWSER_PRESETS, presetRequest } from "../lib/browserPresets";
+import { formatCount, pluralizeCount } from "../lib/format";
 import {
   applySourceText,
   emptyDraft,
@@ -227,8 +227,6 @@ export function McpSettingsPanel() {
     </div>
   );
 }
-
-type McpHook = ReturnType<typeof useMcpServers>;
 
 type McpHook = ReturnType<typeof useMcpServers>;
 

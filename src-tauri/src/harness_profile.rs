@@ -430,8 +430,8 @@ pub fn resolve_harness_profile(
     // never tracks browse's full tool list. Add typed tools only when act
     // measurably confuses the model.
     tools.extend(build_browser_tools(command_approval.clone()));
-    // Managed-profile spike: a read-only probe, an approval-gated launcher,
-    // and a read-only page read.
+    // Managed-profile spike: a read-only probe, an approval-gated
+    // launcher/navigation surface, and a read-only page read.
     tools.extend(build_browser_profile_tools(command_approval));
     tools.extend(
         contributions

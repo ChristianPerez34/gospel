@@ -28,11 +28,15 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::shell_tools::{CommandApproval, CommandApprovalRequest, CommandRisk};
+use crate::text_utils::truncate_text_bytes;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const NAVIGATION_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 const TEXT_CAP: usize = 32 * 1024;
 const STATE_FILE: &str = "gospel-browser.json";
+static ENSURE_RUNNING_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[allow(dead_code)] // Spike reports failures in-band; Error exists for rig's type system.
 #[derive(Debug, Error)]
@@ -75,7 +79,10 @@ fn read_state() -> Option<ProfileState> {
 fn write_state(state: &ProfileState) {
     let dir = profile_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(state_path(), serde_json::to_string(state).unwrap_or_default());
+    let _ = std::fs::write(
+        state_path(),
+        serde_json::to_string(state).unwrap_or_default(),
+    );
 }
 
 /// A free localhost port for the debugging endpoint.
@@ -108,6 +115,24 @@ pub fn resolve_chrome() -> Option<PathBuf> {
 
 fn endpoint(port: u16, path: &str) -> String {
     format!("http://127.0.0.1:{port}{path}")
+}
+
+fn encode_cdp_new_url(url: &str) -> String {
+    let mut encoded = String::new();
+    for &byte in url.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'/' | b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn valid_page_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .unwrap_or(false)
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -184,6 +209,7 @@ pub async fn probe_port(port: u16) -> Result<(String, Vec<ProfileTab>), String> 
 /// the Gospel profile dir, and waits for `/json/version`.
 /// `GOSPEL_BROWSER_HEADED=1` keeps a visible window (for the one-time login).
 pub async fn ensure_running() -> Result<ProfileState, String> {
+    let _guard = ENSURE_RUNNING_LOCK.lock().await;
     if let Some(state) = read_state() {
         if probe_port(state.port).await.is_ok() {
             return Ok(state);
@@ -193,8 +219,12 @@ pub async fn ensure_running() -> Result<ProfileState, String> {
         .ok_or_else(|| "no Chrome/Chromium found (set GOSPEL_BROWSER_CHROME)".to_string())?;
     let port = free_port().ok_or_else(|| "no free localhost port".to_string())?;
     let dir = profile_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("cannot create Gospel browser profile {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!(
+            "cannot create Gospel browser profile {}: {e}",
+            dir.display()
+        )
+    })?;
     let mut cmd = std::process::Command::new(chrome);
     cmd.arg(format!("--user-data-dir={}", dir.display()))
         .arg(format!("--remote-debugging-port={port}"))
@@ -204,7 +234,7 @@ pub async fn ensure_running() -> Result<ProfileState, String> {
     if std::env::var_os("GOSPEL_BROWSER_HEADED").is_none() {
         cmd.arg("--headless=new");
     }
-    let child = cmd
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -214,15 +244,18 @@ pub async fn ensure_running() -> Result<ProfileState, String> {
         port,
         pid: child.id(),
     };
-    // Reaped on purpose: the browser outlives the turn (idle shutdown is next).
-    std::mem::forget(child);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if probe_port(state.port).await.is_ok() {
             write_state(&state);
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Ok(state);
         }
         if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(format!(
                 "Gospel browser on 127.0.0.1:{port} never answered /json/version"
             ));
@@ -234,7 +267,10 @@ pub async fn ensure_running() -> Result<ProfileState, String> {
 /// Open a URL in the managed profile (CDP HTTP only — no WebSocket yet).
 pub async fn open_tab(port: u16, url: &str) -> Result<ProfileTab, String> {
     let response = client()?
-        .put(endpoint(port, &format!("/json/new?{url}")))
+        .put(endpoint(
+            port,
+            &format!("/json/new?{}", encode_cdp_new_url(url)),
+        ))
         .send()
         .await
         .map_err(|e| format!("Gospel browser did not open {url}: {e}"))?;
@@ -442,13 +478,17 @@ pub struct ProfileSnapshot {
     pub truncated: bool,
 }
 
+fn navigation_pending(expected_url: &str, actual_url: &str) -> bool {
+    !expected_url.is_empty() && expected_url != "about:blank" && actual_url == "about:blank"
+}
+
 /// Read a page tab over the CDP WebSocket: title, URL, visible text.
 /// `target_id` selects a `/json/list` page id; without one, the first page.
 pub async fn snapshot_tab(port: u16, target_id: Option<&str>) -> Result<ProfileSnapshot, String> {
     let list = get_json(port, "/json/list").await?;
-    let items = list.as_array().ok_or_else(|| {
-        "Gospel browser returned an unexpected tab list".to_string()
-    })?;
+    let items = list
+        .as_array()
+        .ok_or_else(|| "Gospel browser returned an unexpected tab list".to_string())?;
     let pages: Vec<&Value> = items
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("page"))
@@ -462,58 +502,67 @@ pub async fn snapshot_tab(port: u16, target_id: Option<&str>) -> Result<ProfileS
             .first()
             .ok_or_else(|| "Gospel browser has no open pages".to_string())?,
     };
+    let expected_url = tab
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let ws_url = tab
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
         .ok_or_else(|| "Gospel browser tab has no debugger URL".to_string())?;
     let conn = cdp_connect(ws_url).await?;
-    let evaluated = conn
-        .call(
-            "Runtime.evaluate",
-            json!({
-                "expression": "({title: document.title, url: location.href, text: ((document.documentElement && document.documentElement.innerText) || '').slice(0, 20000)})",
-                "returnByValue": true,
-            }),
-        )
-        .await?;
-    let value = evaluated
-        .get("result")
-        .and_then(|result| result.get("value"))
-        .ok_or_else(|| "Gospel browser returned no page content".to_string())?;
-    let text = value
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let (text, truncated) = if text.len() <= TEXT_CAP {
-        (text, false)
-    } else {
-        let mut end = TEXT_CAP;
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    let deadline = std::time::Instant::now() + NAVIGATION_COMMIT_TIMEOUT;
+    loop {
+        let evaluated = conn
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "({title: document.title, url: location.href, text: ((document.documentElement && document.documentElement.innerText) || '').slice(0, 20000)})",
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+        let value = evaluated
+            .get("result")
+            .and_then(|result| result.get("value"))
+            .ok_or_else(|| "Gospel browser returned no page content".to_string())?;
+        let text = value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let (text, truncated) = truncate_text_bytes(&text, TEXT_CAP);
+        let snapshot = ProfileSnapshot {
+            title: value
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            url: value
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            text,
+            truncated,
+        };
+        if !navigation_pending(&expected_url, &snapshot.url) {
+            return Ok(snapshot);
         }
-        (format!("{}…[truncated]", &text[..end]), true)
-    };
-    Ok(ProfileSnapshot {
-        title: value
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        url: value
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        text,
-        truncated,
-    })
+        if std::time::Instant::now() >= deadline {
+            return Err("Gospel browser tab never left about:blank".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 // ---- browser_profile_ensure (approval-gated launch) ----
 
 #[derive(Debug, Deserialize)]
-pub struct BrowserProfileEnsureArgs {}
+pub struct BrowserProfileEnsureArgs {
+    pub url: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct BrowserProfileEnsureTool {
@@ -523,15 +572,12 @@ pub struct BrowserProfileEnsureTool {
 impl std::fmt::Debug for BrowserProfileEnsureTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserProfileEnsureTool")
-            .field(
-                "approval",
-                &self.approval.as_ref().map(|_| "<configured>"),
-            )
+            .field("approval", &self.approval.as_ref().map(|_| "<configured>"))
             .finish()
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct BrowserProfileEnsureOutput {
     pub success: bool,
     pub message: String,
@@ -540,6 +586,7 @@ pub struct BrowserProfileEnsureOutput {
     pub port: Option<u16>,
     pub pid: Option<u32>,
     pub browser: Option<String>,
+    pub opened: Option<ProfileTab>,
     pub tabs: Vec<ProfileTab>,
 }
 
@@ -551,11 +598,17 @@ impl Tool for BrowserProfileEnsureTool {
     type Output = BrowserProfileEnsureOutput;
 
     fn description(&self) -> String {
-        "Start Gospel's own managed browser profile if it is not running (headless; GOSPEL_BROWSER_HEADED=1 keeps a window for the one-time login). Requires approval — it spawns a browser as you.".to_string()
+        "Start Gospel's own managed browser profile if it is not running, optionally opening an http(s) page (headless; GOSPEL_BROWSER_HEADED=1 keeps a window for the one-time login). Requires approval — it spawns or drives a browser as you.".to_string()
     }
 
     fn parameters(&self) -> Value {
-        json!({ "type": "object", "properties": {}, "required": [] })
+        json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string", "description": "Optional http(s) URL to open in a new managed-profile tab." }
+            },
+            "required": []
+        })
     }
 
     fn map_error(&self, error: Self::Error) -> ToolExecutionError {
@@ -565,73 +618,93 @@ impl Tool for BrowserProfileEnsureTool {
     async fn call(
         &self,
         _context: &mut ToolContext,
-        _args: Self::Args,
+        args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
+        let url = args
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        if let Some(url) = url {
+            if !valid_page_url(url) {
+                return Ok(BrowserProfileEnsureOutput {
+                    message: "url must start with http:// or https://.".to_string(),
+                    reason: Some("invalid_args".to_string()),
+                    ..Default::default()
+                });
+            }
+        }
         let Some(approval) = self.approval.as_ref() else {
             return Ok(BrowserProfileEnsureOutput {
-                success: false,
                 message: "The browser launch was not approved.".to_string(),
                 reason: Some("approval_denied".to_string()),
                 needs_approval: Some(true),
-                port: None,
-                pid: None,
-                browser: None,
-                tabs: Vec::new(),
+                ..Default::default()
             });
+        };
+        let label = match url {
+            Some(url) => {
+                let redacted_url = crate::trace::redacted_text(url);
+                format!("browser start Gospel profile and open {redacted_url}")
+            }
+            None => "browser start Gospel profile".to_string(),
         };
         if !approval
             .request_approval(CommandApprovalRequest {
                 tool_name: Self::NAME,
-                command_label: "browser start Gospel profile".to_string(),
-                reason: "Launches headless Chrome against Gospel's own profile dir (never your everyday profile).".to_string(),
+                command_label: label,
+                reason: "Launches or drives Chrome against Gospel's own profile dir (never your everyday profile).".to_string(),
                 risk: CommandRisk::Mutating,
                 workspace_scoped: false,
             })
             .await
         {
             return Ok(BrowserProfileEnsureOutput {
-                success: false,
                 message: "The browser launch was not approved.".to_string(),
                 reason: Some("approval_denied".to_string()),
                 needs_approval: Some(true),
-                port: None,
-                pid: None,
-                browser: None,
-                tabs: Vec::new(),
+                ..Default::default()
             });
         }
         match ensure_running().await {
-            Ok(state) => match probe_port(state.port).await {
-                Ok((browser, tabs)) => Ok(BrowserProfileEnsureOutput {
-                    success: true,
-                    message: format!("Gospel browser running: {browser}, {} tabs.", tabs.len()),
-                    reason: None,
-                    needs_approval: None,
-                    port: Some(state.port),
-                    pid: Some(state.pid),
-                    browser: Some(browser),
-                    tabs,
-                }),
-                Err(error) => Ok(BrowserProfileEnsureOutput {
-                    success: false,
-                    message: error,
-                    reason: Some("not_running".to_string()),
-                    needs_approval: None,
-                    port: None,
-                    pid: None,
-                    browser: None,
-                    tabs: Vec::new(),
-                }),
-            },
+            Ok(state) => {
+                let opened = match url {
+                    Some(url) => match open_tab(state.port, url).await {
+                        Ok(tab) => Some(tab),
+                        Err(error) => {
+                            return Ok(BrowserProfileEnsureOutput {
+                                message: error,
+                                reason: Some("open_failed".to_string()),
+                                port: Some(state.port),
+                                pid: Some(state.pid),
+                                ..Default::default()
+                            })
+                        }
+                    },
+                    None => None,
+                };
+                match probe_port(state.port).await {
+                    Ok((browser, tabs)) => Ok(BrowserProfileEnsureOutput {
+                        success: true,
+                        message: format!("Gospel browser running: {browser}, {} tabs.", tabs.len()),
+                        port: Some(state.port),
+                        pid: Some(state.pid),
+                        browser: Some(browser),
+                        opened,
+                        tabs,
+                        ..Default::default()
+                    }),
+                    Err(error) => Ok(BrowserProfileEnsureOutput {
+                        message: error,
+                        reason: Some("not_running".to_string()),
+                        ..Default::default()
+                    }),
+                }
+            }
             Err(error) => Ok(BrowserProfileEnsureOutput {
-                success: false,
                 message: error,
                 reason: Some("launch_failed".to_string()),
-                needs_approval: None,
-                port: None,
-                pid: None,
-                browser: None,
-                tabs: Vec::new(),
+                ..Default::default()
             }),
         }
     }
@@ -691,8 +764,9 @@ impl Tool for BrowserProfileSnapshotTool {
         let Some(state) = read_state() else {
             return Ok(BrowserProfileSnapshotOutput {
                 success: false,
-                message: "Gospel browser profile has never started. Run browser_profile_ensure first."
-                    .to_string(),
+                message:
+                    "Gospel browser profile has never started. Run browser_profile_ensure first."
+                        .to_string(),
                 reason: Some("not_running".to_string()),
                 title: None,
                 url: None,
@@ -723,8 +797,8 @@ impl Tool for BrowserProfileSnapshotTool {
     }
 }
 
-/// Spike surface: a read-only probe, an approval-gated launcher, and a
-/// read-only page read. Input (click/fill) is the next step.
+/// Spike surface: a read-only probe, an approval-gated launcher/navigation
+/// surface, and a read-only page read. Input (click/fill) is the next step.
 pub fn build_browser_profile_tools(
     approval: Option<Arc<dyn CommandApproval>>,
 ) -> Vec<RegisteredTool> {
@@ -742,9 +816,14 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn lock_env(key: &str) -> Option<std::ffi::OsString> {
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap()
+    }
+
+    fn lock_env(key: &str, value: &std::path::Path) -> Option<std::ffi::OsString> {
         let old = std::env::var_os(key);
-        std::env::set_var(key, "/tmp/gospel-browser-profile-test");
+        std::env::set_var(key, value);
         old
     }
 
@@ -755,13 +834,52 @@ mod tests {
         }
     }
 
+    async fn read_request_line(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        let body_start = loop {
+            let count = stream.read(&mut buffer).await.unwrap();
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        String::from_utf8_lossy(&request[..body_start])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    async fn write_json_response(stream: &mut tokio::net::TcpStream, status: &str, body: String) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    struct YesApproval {
+        requests: Arc<Mutex<Vec<CommandApprovalRequest>>>,
+    }
+
+    impl CommandApproval for YesApproval {
+        fn request_approval<'a>(
+            &'a self,
+            request: CommandApprovalRequest,
+        ) -> crate::shell_tools::CommandApprovalFuture<'a> {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async { true })
+        }
+    }
+
     #[test]
     fn profile_dir_respects_override() {
-        let old = lock_env("GOSPEL_BROWSER_PROFILE");
-        assert_eq!(
-            profile_dir(),
-            PathBuf::from("/tmp/gospel-browser-profile-test")
-        );
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let old = lock_env("GOSPEL_BROWSER_PROFILE", temp.path());
+        assert_eq!(profile_dir(), temp.path());
         unlock_env("GOSPEL_BROWSER_PROFILE", old);
     }
 
@@ -786,23 +904,14 @@ mod tests {
     }
 
     #[test]
-    fn probe_and_open_against_mock_cdp() {        tokio::runtime::Runtime::new().unwrap().block_on(async {
+    fn probe_and_open_against_mock_cdp() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(async move {
                 for _ in 0..3 {
                     let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    let mut buffer = [0; 4096];
-                    let body_start = loop {
-                        let count = stream.read(&mut buffer).await.unwrap();
-                        request.extend_from_slice(&buffer[..count]);
-                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                    };
-                    let headers = String::from_utf8_lossy(&request[..body_start]);
-                    let first_line = headers.lines().next().unwrap_or_default().to_string();
+                    let first_line = read_request_line(&mut stream).await;
                     let (status, body) = if first_line.contains("PUT /json/new") {
                         (
                             "200 OK",
@@ -821,12 +930,7 @@ mod tests {
                     } else {
                         ("404 Not Found", String::new())
                     };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                    stream.shutdown().await.unwrap();
+                    write_json_response(&mut stream, status, body).await;
                 }
             });
             let (browser, tabs) = probe_port(port).await.expect("probe");
@@ -857,52 +961,59 @@ mod tests {
                     serde_json::from_str(&msg.into_text().expect("text")).expect("json");
                 assert_eq!(command["method"], "Runtime.evaluate");
                 let id = command["id"].clone();
-                let reply = json!({
+                let blank_reply = json!({
                     "id": id,
                     "result": {
                         "result": {
                             "type": "object",
-                            "value": {
-                                "title": "Example",
-                                "url": "https://example.com/",
-                                "text": "Hello"
-                            }
+                            "value": {"title": "", "url": "about:blank", "text": ""}
                         }
                     }
                 })
                 .to_string();
-                ws.send(tokio_tungstenite::tungstenite::Message::text(
-                    reply,
-                ))
-                .await
-                .expect("reply");
+                ws.send(tokio_tungstenite::tungstenite::Message::text(blank_reply))
+                    .await
+                    .expect("blank reply");
+                if let Ok(Some(Ok(msg))) =
+                    tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+                {
+                    let command: Value =
+                        serde_json::from_str(&msg.into_text().expect("text")).expect("json");
+                    assert_eq!(command["method"], "Runtime.evaluate");
+                    let id = command["id"].clone();
+                    let reply = json!({
+                        "id": id,
+                        "result": {
+                            "result": {
+                                "type": "object",
+                                "value": {
+                                    "title": "Example",
+                                    "url": "https://example.com/",
+                                    "text": "Hello"
+                                }
+                            }
+                        }
+                    })
+                    .to_string();
+                    ws.send(tokio_tungstenite::tungstenite::Message::text(reply))
+                        .await
+                        .expect("reply");
+                }
             });
             // Mock CDP HTTP: /json/list points at the mock socket.
             let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let http_port = http_listener.local_addr().unwrap().port();
             let http_server = tokio::spawn(async move {
                 let (mut stream, _) = http_listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0; 4096];
-                loop {
-                    let count = stream.read(&mut buffer).await.unwrap();
-                    request.extend_from_slice(&buffer[..count]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
+                let first_line = read_request_line(&mut stream).await;
+                assert!(first_line.starts_with("GET /json/list"));
                 let body = json!([{
                     "id": "TAB1", "type": "page", "title": "Example",
                     "url": "https://example.com/",
                     "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB1"),
                 }])
                 .to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-                stream.shutdown().await.unwrap();
+                write_json_response(&mut stream, "200 OK", body).await;
             });
             let snapshot = snapshot_tab(http_port, None).await.expect("snapshot");
             assert_eq!(snapshot.title, "Example");
@@ -914,6 +1025,94 @@ mod tests {
         });
     }
 
+    #[test]
+    fn cdp_new_url_encodes_query_delimiters() {
+        assert_eq!(
+            encode_cdp_new_url("https://example.com/search?q=a b&x=#fragment"),
+            "https://example.com/search%3Fq%3Da%20b%26x%3D%23fragment"
+        );
+    }
+
+    #[test]
+    fn page_urls_are_http_or_https() {
+        assert!(valid_page_url("https://example.com/"));
+        assert!(valid_page_url("http://127.0.0.1:3000/"));
+        assert!(!valid_page_url("file:///etc/passwd"));
+        assert!(!valid_page_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn ensure_with_url_opens_tab_against_mock_cdp() {
+        use rig::tool::Tool as _;
+
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let old = lock_env("GOSPEL_BROWSER_PROFILE", temp.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            write_state(&ProfileState {
+                port,
+                pid: std::process::id(),
+            });
+            let server = tokio::spawn(async move {
+                let mut opened = false;
+                for _ in 0..5 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let first_line = read_request_line(&mut stream).await;
+                    let (status, body) = if first_line.starts_with("GET /json/version") {
+                        (
+                            "200 OK",
+                            json!({"Browser": "Chrome/158", "Protocol-Version": "1.3"}).to_string(),
+                        )
+                    } else if first_line.starts_with("PUT /json/new") {
+                        opened = true;
+                        (
+                            "200 OK",
+                            json!({"id": "TAB1", "title": "", "url": "https://example.com/", "type": "page"}).to_string(),
+                        )
+                    } else if first_line.starts_with("GET /json/list") {
+                        let tabs = if opened {
+                            json!([{"id": "TAB1", "type": "page", "title": "Example", "url": "https://example.com/"}])
+                        } else {
+                            json!([])
+                        };
+                        ("200 OK", tabs.to_string())
+                    } else {
+                        ("404 Not Found", String::new())
+                    };
+                    write_json_response(&mut stream, status, body).await;
+                }
+            });
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let tool = BrowserProfileEnsureTool {
+                approval: Some(Arc::new(YesApproval {
+                    requests: requests.clone(),
+                })),
+            };
+            let output = tool
+                .call(
+                    &mut rig::tool::ToolContext::default(),
+                    BrowserProfileEnsureArgs {
+                        url: Some("https://example.com/?access_token=secret-token".to_string()),
+                    },
+                )
+                .await
+                .expect("ensure output");
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("mock CDP saw the ensure/open/probe sequence")
+                .unwrap();
+            assert!(output.success, "{}", output.message);
+            assert_eq!(output.opened.as_ref().map(|tab| tab.id.as_str()), Some("TAB1"));
+            assert_eq!(output.tabs.len(), 1);
+            let requests = requests.lock().unwrap();
+            assert!(!requests[0].command_label.contains("secret-token"));
+            assert!(requests[0].command_label.contains("access_token=[REDACTED]"));
+        });
+        unlock_env("GOSPEL_BROWSER_PROFILE", old);
+    }
+
     #[tokio::test]
     async fn ensure_without_approval_denies_before_launching() {
         use rig::tool::Tool as _;
@@ -922,7 +1121,7 @@ mod tests {
         let output = tool
             .call(
                 &mut rig::tool::ToolContext::default(),
-                BrowserProfileEnsureArgs {},
+                BrowserProfileEnsureArgs { url: None },
             )
             .await
             .expect("in-band denial");
