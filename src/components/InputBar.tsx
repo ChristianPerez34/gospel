@@ -11,6 +11,7 @@ import {
 import { Button } from "@/components/ui/button";
 import type { ModelPreferences } from "../hooks/useModelPreferences";
 import { useSkills } from "../hooks/useSkills";
+import { pluralizeCount } from "../lib/format";
 import type { AgentSummary, ModelOption } from "../types";
 import { filterSkills } from "../utils/skillSearch";
 import {
@@ -599,7 +600,7 @@ export function InputBar({
         <div className="composer-deck min-h-[--input-min-height] rounded-lg p-2">
           <div className="composer-control-strip flex flex-col gap-2 border-b border-surface-overlay/80 pb-2 md:flex-row md:items-center md:justify-between">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2" ref={pickerRef}>
-              <div className="relative min-w-0 flex-[1_1_18rem]">
+              <div className="relative min-w-0 max-w-full flex-[1_1_12rem]">
                 <Button
                   ref={modelTriggerRef}
                   variant="outline"
@@ -628,9 +629,9 @@ export function InputBar({
                   <ChevronDown className="size-3.5 shrink-0 text-text-muted" aria-hidden="true" />
                 </Button>
                 {modelOpen && (
-                  <div className="model-menu absolute bottom-full left-0 mb-2 flex max-h-[320px] w-96 max-w-[calc(100vw-2rem)] origin-bottom-left flex-col overflow-hidden rounded-lg border border-surface-overlay bg-surface-elevated z-(--z-dropdowns)">
+                  <div className="model-menu absolute bottom-full start-0 mb-2 flex max-h-[320px] w-96 max-w-[calc(100vw-2rem)] origin-bottom-left rtl:origin-bottom-right flex-col overflow-hidden rounded-lg border border-surface-overlay bg-surface-elevated z-(--z-dropdowns)">
                     {models.length === 0 ? (
-                      <div className="flex flex-col gap-1 overflow-y-auto p-3 text-body-sm text-text-muted">
+                      <div className="flex flex-col gap-1 overflow-y-auto overscroll-contain p-3 text-body-sm text-text-muted">
                         <strong className="font-medium text-text-primary">
                           {unavailableMessage}
                         </strong>
@@ -668,6 +669,10 @@ export function InputBar({
                               className="h-8 w-full rounded-md border border-transparent bg-surface-base pl-8 pr-2.5 font-body text-body-sm text-text-primary outline-none transition-colors duration-150 ease-out-quart placeholder:text-text-muted focus:border-accent-action"
                               placeholder="Search models"
                               value={modelQuery}
+                              enterKeyHint="search"
+                              autoCapitalize="none"
+                              autoCorrect="off"
+                              spellCheck={false}
                               onChange={(event) => {
                                 // Search changes intentionally reset keyboard selection.
                                 setModelQuery(event.target.value);
@@ -677,7 +682,7 @@ export function InputBar({
                             />
                           </div>
                         </div>
-                        <div className="flex-1 overflow-y-auto">
+                        <div className="flex-1 overflow-y-auto overscroll-contain">
                           <div id="model-menu-listbox" role="listbox" aria-label="Models">
                             {visibleModels.map((m, index) => {
                               const isActive = m.id === selectedModel;
@@ -698,7 +703,7 @@ export function InputBar({
                                     type="button"
                                     id={`model-option-${index}`}
                                     onMouseEnter={() => setActiveOptionIndex(index)}
-                                    className={`flex min-w-0 flex-1 items-center justify-between gap-3 px-1 py-2 text-left ${
+                                    className={`flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 px-1 py-2 text-left ${
                                       isDisabled
                                         ? "cursor-not-allowed opacity-40"
                                         : "cursor-pointer"
@@ -710,13 +715,15 @@ export function InputBar({
                                     disabled={isDisabled}
                                     onClick={() => selectModelFromMenu(m)}
                                   >
-                                    <span className="min-w-0 break-words text-body-sm leading-snug text-text-primary">
+                                    <span className="min-w-0 max-w-full [overflow-wrap:anywhere] text-body-sm leading-snug text-text-primary">
                                       {m.name}
                                     </span>
-                                    <span className="flex shrink-0 items-center gap-1 font-mono text-caption text-text-muted">
-                                      {m.providerLabel ?? m.provider}
+                                    <span className="flex min-w-0 max-w-full items-center gap-1.5 font-mono text-caption text-text-muted">
+                                      <span className="truncate">
+                                        {m.providerLabel ?? m.provider}
+                                      </span>
                                       {m.configured === false && (
-                                        <span className="text-caption uppercase tracking-[0.03em] text-status-error">
+                                        <span className="shrink-0 text-caption uppercase tracking-[0.03em] text-status-error">
                                           Not configured
                                         </span>
                                       )}
@@ -780,8 +787,8 @@ export function InputBar({
                                 aria-expanded={showHiddenModels}
                               >
                                 <span>
-                                  {showHiddenModels ? "Hide" : "Show"} {hiddenModels.length} hidden{" "}
-                                  {hiddenModels.length === 1 ? "model" : "models"}
+                                  {showHiddenModels ? "Hide" : "Show"}{" "}
+                                  {pluralizeCount(hiddenModels.length, "hidden model")}
                                 </span>
                                 <ChevronDown
                                   className={`size-3.5 transition-transform duration-150 ease-out-quart ${showHiddenModels ? "rotate-180" : ""}`}
@@ -792,14 +799,16 @@ export function InputBar({
                                 hiddenModels.map((m) => (
                                   <div
                                     key={m.id}
-                                    className="flex min-h-9 w-full items-center gap-0.5 px-2 opacity-50"
+                                    className="flex min-h-9 w-full items-center gap-1 px-2 opacity-50"
                                   >
-                                    <span className="min-w-0 flex-1 break-words px-1 text-body-sm leading-snug text-text-primary">
-                                      {m.name}
-                                    </span>
-                                    <span className="shrink-0 font-mono text-caption text-text-muted">
-                                      {m.providerLabel ?? m.provider}
-                                    </span>
+                                    <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 px-1">
+                                      <span className="min-w-0 max-w-full [overflow-wrap:anywhere] text-body-sm leading-snug text-text-primary">
+                                        {m.name}
+                                      </span>
+                                      <span className="min-w-0 max-w-full truncate font-mono text-caption text-text-muted">
+                                        {m.providerLabel ?? m.provider}
+                                      </span>
+                                    </div>
                                     <button
                                       type="button"
                                       className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-90"
@@ -820,8 +829,8 @@ export function InputBar({
                 )}
               </div>
               {agents.length > 0 && (
-                <div className="min-w-[10rem] flex-1 sm:flex-none">
-                  <label className="flex h-10 w-full flex-col justify-center rounded-md border border-surface-overlay bg-surface-base px-2.5">
+                <div className="min-w-[min(10rem,100%)] max-w-full flex-1 sm:flex-none">
+                  <label className="flex min-h-10 w-full flex-col justify-center rounded-md border border-surface-overlay bg-surface-base px-2.5 py-1">
                     <span className="text-[10px] font-medium uppercase tracking-[0.12em] text-text-muted">
                       Agent
                     </span>
@@ -843,7 +852,10 @@ export function InputBar({
                 </div>
               )}
               {variants.length > 0 && (
-                <div ref={variantPickerRef} className="relative min-w-[10rem] flex-1 sm:flex-none">
+                <div
+                  ref={variantPickerRef}
+                  className="relative min-w-[min(10rem,100%)] max-w-full flex-1 sm:flex-none"
+                >
                   <Button
                     variant="outline"
                     size="default"
@@ -914,7 +926,7 @@ export function InputBar({
                                 </span>
                               )}
                             </span>
-                            <span className="max-w-[34ch] text-body-sm leading-snug text-text-muted">
+                            <span className="w-full min-w-0 max-w-[34ch] text-body-sm leading-snug text-text-muted [overflow-wrap:anywhere]">
                               {variant.description}
                             </span>
                           </button>
@@ -944,7 +956,8 @@ export function InputBar({
           <div className="flex items-end gap-2 pt-2">
             <textarea
               ref={textareaRef}
-              className="composer-input min-h-12 max-h-[200px] flex-1 resize-none overflow-y-auto rounded-md bg-transparent px-2 py-2 font-body text-body leading-relaxed text-text-primary placeholder:text-text-muted disabled:opacity-50"
+              className="composer-input min-h-12 max-h-[200px] flex-1 resize-none overflow-y-auto overscroll-contain rounded-md bg-transparent px-2 py-2 font-body text-body leading-relaxed text-text-primary placeholder:text-text-muted disabled:opacity-50"
+              enterKeyHint="send"
               placeholder={
                 noModels
                   ? unavailableMessage

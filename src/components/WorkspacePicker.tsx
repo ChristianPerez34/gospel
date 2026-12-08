@@ -1,5 +1,6 @@
 import { ChevronsUpDown, Folder, Plus } from "lucide-react";
 import { type RefObject, useId, useState } from "react";
+import { middleTruncatePath, normalizeSingleLineText } from "../lib/format";
 import type { Workspace } from "../types";
 import { Button } from "./ui/button";
 import {
@@ -26,9 +27,11 @@ export function WorkspaceDetails({
         <Folder size={18} strokeWidth={1.5} aria-hidden="true" />
       </span>
       <span className="workspace-details">
-        <span className="workspace-name">{workspace.name}</span>
+        <span className="workspace-name" dir="auto">
+          {normalizeSingleLineText(workspace.name) || "Untitled workspace"}
+        </span>
         <span className="workspace-path" id={descriptionId} title={workspace.path}>
-          {workspace.path}
+          {middleTruncatePath(workspace.path, 48)}
         </span>
       </span>
     </>
@@ -94,7 +97,14 @@ export function WorkspacePicker({
         <ChevronsUpDown size={15} aria-hidden="true" className="workspace-picker-chevron" />
       </ComboboxTrigger>
       <ComboboxContent>
-        <ComboboxInput aria-label="Search workspaces" placeholder="Search by name or folder…" />
+        <ComboboxInput
+          aria-label="Search workspaces"
+          placeholder="Search by name or folder…"
+          enterKeyHint="search"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+        />
         <ComboboxEmpty>
           {workspaces.length === 0
             ? "Add a project folder to get started."

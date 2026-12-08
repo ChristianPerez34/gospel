@@ -3,6 +3,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { shortcutLabel } from "../hooks/useSessionShortcuts";
 import {
+  formatCount,
+  middleTruncatePath,
+  normalizeSingleLineText,
+  pluralizeCount,
+} from "../lib/format";
+import {
   ACTIVITY_LABELS,
   activityFor,
   buildRailLayout,
@@ -84,6 +90,7 @@ export function TaskRail({
   const railRef = useRef<HTMLElement>(null);
   useFocusTrap({ active: trapFocus, containerRef: railRef, onEscape: onClose });
   const [search, setSearch] = useState("");
+  const [sectionLimits, setSectionLimits] = useState<Record<string, number>>({});
   // Rows keep their place while the pointer is over the list, so a session
   // that changes state can't move out from under a click.
   const [heldLayout, setHeldLayout] = useState<RailLayout | null>(null);
@@ -146,8 +153,8 @@ export function TaskRail({
   const renderRow = (session: Session) => {
     const activity = activityFor(activityBySession, session.id);
     const isActive = !overviewOpen && session.id === activeSessionId;
-    const title = session.title || "Untitled";
-    const project = projectLabel(session.workspaceId ?? "");
+    const title = normalizeSingleLineText(session.title) || "Untitled";
+    const project = normalizeSingleLineText(projectLabel(session.workspaceId ?? "")) || "Unscoped";
     const stateTitle = activity.state === "idle" ? "" : ` — ${ACTIVITY_LABELS[activity.state]}`;
     return (
       <li key={session.id}>
@@ -163,20 +170,24 @@ export function TaskRail({
           <span className="task-rail-dot" aria-hidden="true" />
           <span className="task-rail-main">
             <span className="task-rail-heading">
-              <span className="task-rail-title">{title}</span>
+              <span className="task-rail-title" dir="auto">
+                {title}
+              </span>
               {activity.state !== "running" && (
                 <span className="task-rail-time">{formatRelativeTime(session.timestamp, now)}</span>
               )}
             </span>
             {activity.state === "running" && liveTurnsBySession[session.id] && (
-              <span className="task-rail-preview">
+              <span className="task-rail-preview" dir="auto">
                 {sessionActivityPreview(session, liveTurnsBySession[session.id])}
               </span>
             )}
             <span className="task-rail-meta">
               <span className="task-rail-state">{stateLine(session, activity, now)}</span>
               <span aria-hidden="true">·</span>
-              <span className="task-rail-meta-project">{project}</span>
+              <span className="task-rail-meta-project" dir="auto">
+                {project}
+              </span>
             </span>
           </span>
         </button>
@@ -186,21 +197,35 @@ export function TaskRail({
 
   const renderSection = (label: string, items: Session[], kind?: "needs-you" | "running") => {
     if (items.length === 0) return null;
+    const limit = sectionLimits[label] ?? 80;
+    const visibleItems = items.slice(0, limit);
+    const remaining = items.length - visibleItems.length;
     return (
       <section className="task-rail-group">
         <header className={kind ? `task-rail-group-head is-${kind}` : "task-rail-group-head"}>
           {kind && <span className="task-rail-group-dot" aria-hidden="true" />}
           <span className="task-rail-group-name">{label}</span>
-          <span
-            className="task-rail-group-count"
-            title={`${items.length} ${items.length === 1 ? "task" : "tasks"}`}
-          >
-            {items.length}
+          <span className="task-rail-group-count" title={pluralizeCount(items.length, "task")}>
+            {formatCount(items.length)}
           </span>
         </header>
         <ul className="task-rail-rows" aria-label={label}>
-          {items.map((session) => renderRow(session))}
+          {visibleItems.map((session) => renderRow(session))}
         </ul>
+        {remaining > 0 && (
+          <button
+            type="button"
+            className="mt-1 w-full rounded-md px-2 py-1.5 text-left font-mono text-caption text-accent-structure hover:bg-surface-elevated/60"
+            onClick={() =>
+              setSectionLimits((prev) => ({
+                ...prev,
+                [label]: limit + 80,
+              }))
+            }
+          >
+            Show {formatCount(Math.min(80, remaining))} more ({formatCount(remaining)} left)
+          </button>
+        )}
       </section>
     );
   };
@@ -242,7 +267,8 @@ export function TaskRail({
               aria-current={overviewOpen ? "page" : undefined}
             >
               <LayoutDashboard size={15} aria-hidden="true" />
-              Command center<span className="task-rail-home-count">{sessions.length}</span>
+              Command center
+              <span className="task-rail-home-count">{formatCount(sessions.length)}</span>
             </button>
           </div>
         )}
@@ -255,6 +281,10 @@ export function TaskRail({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             aria-label="Search tasks"
+            enterKeyHint="search"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
           />
         </div>
         <output className="sr-only" aria-live="polite">
@@ -289,10 +319,15 @@ export function TaskRail({
               title={projectPath(activeWorkspaceId ?? "") ?? "Choose a workspace"}
             >
               <Folder size={15} strokeWidth={1.6} aria-hidden="true" />
-              <span>
-                {activeWorkspaceId ? projectLabel(activeWorkspaceId) : "Choose a workspace"}
+              <span dir="auto">
+                <span className="task-rail-workspace-name">
+                  {activeWorkspaceId ? projectLabel(activeWorkspaceId) : "Choose a workspace"}
+                </span>
                 <span className="task-rail-workspace-path">
-                  {projectPath(activeWorkspaceId ?? "") ?? "Open a project directory"}
+                  {middleTruncatePath(
+                    projectPath(activeWorkspaceId ?? "") ?? "Open a project directory",
+                    42
+                  )}
                 </span>
               </span>
               <ChevronDown size={12} aria-hidden="true" />

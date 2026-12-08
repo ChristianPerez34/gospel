@@ -77,13 +77,21 @@ export function NewTaskForm({
               disabled={creating || addingWorkspace}
               triggerRef={workspaceRef}
             />
-            {workspace && gitContext && (
-              <GitContextBadge gitContext={gitContext} className="new-task-git-context" />
+            {workspace && (
+              <div className="new-task-git-slot">
+                {gitContext ? (
+                  <GitContextBadge gitContext={gitContext} className="new-task-git-context" />
+                ) : (
+                  <span className="text-[11px] text-text-muted opacity-60">
+                    Checking Git context…
+                  </span>
+                )}
+              </div>
             )}
             <Button
               variant="ghost"
               size="sm"
-              className="new-task-add"
+              className="new-task-add min-w-[16ch] justify-start"
               onClick={() => {
                 void addWorkspace();
               }}
@@ -102,11 +110,6 @@ export function NewTaskForm({
             </p>
           )}
         </fieldset>
-        {error && (
-          <p role="alert" className="new-task-error">
-            {error}
-          </p>
-        )}
         <footer className="new-task-footer">
           <p>The title is generated automatically from your conversation.</p>
           <div>
@@ -114,7 +117,7 @@ export function NewTaskForm({
               Cancel
             </Button>
             <Button
-              className="command-primary"
+              className="command-primary min-w-[18ch] justify-center"
               type="submit"
               disabled={!workspace || !hasModel || creating || addingWorkspace}
             >
@@ -123,6 +126,11 @@ export function NewTaskForm({
             </Button>
           </div>
         </footer>
+        {error && (
+          <p role="alert" className="new-task-error">
+            {error}
+          </p>
+        )}
       </form>
     </main>
   );

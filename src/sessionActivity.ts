@@ -203,17 +203,35 @@ export function nextSessionNeedingYou(
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+const relativeTimeFormatter = new Intl.RelativeTimeFormat("en", {
+  numeric: "auto",
+  style: "narrow",
+});
 
 /** Compact age for a rail row: "now", "5m", "3h", "2d", then a short date. */
 export function formatRelativeTime(timestamp: Date, now: number): string {
   const time = timestamp.getTime();
-  if (Number.isNaN(time)) return "";
-  const age = Math.max(0, now - time);
-  if (age < MINUTE) return "now";
-  if (age < HOUR) return `${Math.floor(age / MINUTE)}m`;
-  if (age < DAY) return `${Math.floor(age / HOUR)}h`;
-  if (age < 7 * DAY) return `${Math.floor(age / DAY)}d`;
-  return timestamp.toLocaleDateString([], { month: "short", day: "numeric" });
+  if (Number.isNaN(time) || time <= 0) return "";
+  const diff = now - time;
+  if (diff < 0) {
+    const ahead = -diff;
+    if (ahead < MINUTE) return "now";
+    if (ahead < HOUR) return relativeTimeFormatter.format(Math.ceil(ahead / MINUTE), "minute");
+    if (ahead < DAY) return relativeTimeFormatter.format(Math.ceil(ahead / HOUR), "hour");
+    if (ahead < 7 * DAY) return relativeTimeFormatter.format(Math.ceil(ahead / DAY), "day");
+  } else {
+    if (diff < MINUTE) return "now";
+    if (diff < HOUR) return `${Math.floor(diff / MINUTE)}m`;
+    if (diff < DAY) return `${Math.floor(diff / HOUR)}h`;
+    if (diff < 7 * DAY) return `${Math.floor(diff / DAY)}d`;
+  }
+  const sameYear = timestamp.getFullYear() === new Date(now).getFullYear();
+  const includeYear = !sameYear && Math.abs(diff) > 180 * DAY;
+  return timestamp.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    ...(includeYear ? { year: "numeric" } : {}),
+  });
 }
 
 /** Elapsed run time: "12s", "1m 12s", "1h 5m". */

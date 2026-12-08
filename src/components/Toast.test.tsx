@@ -542,5 +542,83 @@ describe("Toast Component", () => {
       expect(screen.getByText("P")).toBeTruthy();
       expect(screen.getByText("S")).toBeTruthy();
     });
+
+    it("pauses auto-dismiss while hovered and resumes with remaining duration", () => {
+      const onDismiss = vi.fn();
+      const toast: ToastData = {
+        id: "toast-hover-pause",
+        type: "info",
+        message: "Hoverable notice",
+        autoDismissMs: 4000,
+      };
+
+      render(<Toast toast={toast} onDismiss={onDismiss} />);
+      const alert = screen.getByRole("alert");
+
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(stackDismissing(alert)).toBeNull();
+
+      fireEvent.mouseEnter(alert);
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(stackDismissing(alert)).toBeNull();
+
+      fireEvent.mouseLeave(alert);
+      act(() => {
+        vi.advanceTimersByTime(2499);
+      });
+      expect(stackDismissing(alert)).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(stackDismissing(alert)).toBe("true");
+    });
+
+    it("pauses auto-dismiss when document becomes hidden and resumes on return", () => {
+      const onDismiss = vi.fn();
+      const toast: ToastData = {
+        id: "toast-visibility-pause",
+        type: "success",
+        message: "Saved",
+        autoDismissMs: 3000,
+      };
+      const hiddenSpy = vi.spyOn(document, "hidden", "get");
+
+      hiddenSpy.mockReturnValue(false);
+      render(<Toast toast={toast} onDismiss={onDismiss} />);
+      const alert = screen.getByRole("alert");
+
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      hiddenSpy.mockReturnValue(true);
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(stackDismissing(alert)).toBeNull();
+
+      hiddenSpy.mockReturnValue(false);
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      act(() => {
+        vi.advanceTimersByTime(1999);
+      });
+      expect(stackDismissing(alert)).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(stackDismissing(alert)).toBe("true");
+
+      hiddenSpy.mockRestore();
+    });
   });
 });

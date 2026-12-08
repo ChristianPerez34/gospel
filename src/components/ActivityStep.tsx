@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { formatCount, pluralizeCount } from "../lib/format";
 import type { ActionCardSection, ActionCard as ActionCardType } from "../types";
 
 interface ActivityStepProps {
@@ -71,7 +72,7 @@ function DiffPreview({ lines }: { lines: string[] }) {
   const rows = lines.map(classifyDiffLine);
 
   return (
-    <pre className="m-0 max-h-[320px] overflow-auto rounded-sm border border-surface-overlay bg-surface-base p-0 font-mono text-mono">
+    <pre className="m-0 max-h-[320px] overflow-auto overscroll-contain rounded-sm border border-surface-overlay bg-surface-base p-0 font-mono text-mono">
       <code className="grid">
         {rows.map((row, index) =>
           row.kind === "hunk" ? (
@@ -128,13 +129,13 @@ function PreviewText({
   const hiddenCount = lines.length - MAX_PREVIEW_LINES;
 
   return (
-    <div className="grid gap-1">
+    <div className="grid min-w-0 gap-1">
       {diff ? (
         <DiffPreview lines={visibleLines} />
       ) : (
         <pre
           className={classNames(
-            "m-0 max-h-[320px] overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface-base p-2 text-text-primary",
+            "m-0 max-h-[320px] overflow-auto overscroll-contain whitespace-pre-wrap [overflow-wrap:anywhere] rounded-sm bg-surface-base p-2 text-text-primary",
             monospace ? "font-mono text-mono" : "font-body text-body-sm"
           )}
         >
@@ -149,7 +150,7 @@ function PreviewText({
           onClick={() => setShowAll((value) => !value)}
           aria-expanded={showAll}
         >
-          {showAll ? "Show less" : `Show ${hiddenCount} more lines`}
+          {showAll ? "Show less" : `Show ${formatCount(hiddenCount)} more lines`}
         </Button>
       )}
     </div>
@@ -159,13 +160,13 @@ function PreviewText({
 function renderSection(section: ActionCardSection, keyPrefix = "") {
   if (section.type === "fields") {
     return (
-      <section className="grid gap-2" key={`${keyPrefix}${section.title}-fields`}>
+      <section className="grid min-w-0 gap-2" key={`${keyPrefix}${section.title}-fields`}>
         {section.title && (
           <h4 className="font-mono text-caption font-semibold uppercase tracking-[0.04em] text-text-muted">
             {section.title}
           </h4>
         )}
-        <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <dl className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
           {section.fields.map((item) => (
             <div
               className="min-w-0 rounded-sm bg-surface-overlay p-2"
@@ -186,7 +187,7 @@ function renderSection(section: ActionCardSection, keyPrefix = "") {
 
   if (section.type === "rows") {
     return (
-      <section className="grid gap-2" key={`${keyPrefix}${section.title}-rows`}>
+      <section className="grid min-w-0 gap-2" key={`${keyPrefix}${section.title}-rows`}>
         {section.title && (
           <h4 className="font-mono text-caption font-semibold uppercase tracking-[0.04em] text-text-muted">
             {section.title}
@@ -197,13 +198,13 @@ function renderSection(section: ActionCardSection, keyPrefix = "") {
             {section.emptyText ?? "No rows returned."}
           </p>
         ) : (
-          <ul className="m-0 grid list-none gap-1 p-0">
+          <ul className="m-0 grid min-w-0 list-none gap-1 p-0">
             {section.rows.map((row, index) => (
               <li
-                className="grid grid-cols-[minmax(0,1fr)_auto] gap-3 rounded-sm bg-surface-base px-2 py-1.5 font-mono text-body-sm"
+                className="flex min-w-0 items-baseline justify-between gap-3 rounded-sm bg-surface-base px-2 py-1.5 font-mono text-body-sm"
                 key={`${row.primary}-${row.meta ?? index}`}
               >
-                <span className="min-w-0">
+                <span className="min-w-0 flex-1">
                   <span className="block truncate text-text-primary" title={row.primary}>
                     {row.primary}
                   </span>
@@ -213,7 +214,11 @@ function renderSection(section: ActionCardSection, keyPrefix = "") {
                     </span>
                   )}
                 </span>
-                {row.meta && <span className="text-text-muted">{row.meta}</span>}
+                {row.meta && (
+                  <span className="max-w-[45%] shrink-0 truncate text-text-muted" title={row.meta}>
+                    {row.meta}
+                  </span>
+                )}
               </li>
             ))}
           </ul>
@@ -223,7 +228,7 @@ function renderSection(section: ActionCardSection, keyPrefix = "") {
   }
 
   return (
-    <section className="grid gap-2" key={`${keyPrefix}${section.title}-text`}>
+    <section className="grid min-w-0 gap-2" key={`${keyPrefix}${section.title}-text`}>
       {section.title && (
         <h4 className="font-mono text-caption font-semibold uppercase tracking-[0.04em] text-text-muted">
           {section.title}
@@ -242,7 +247,7 @@ function renderSection(section: ActionCardSection, keyPrefix = "") {
 function LiveReportTail({ text }: { text: string }) {
   const tail = text.trimEnd().split("\n").slice(-MAX_PREVIEW_LINES).join("\n");
   return (
-    <pre className="m-0 max-h-[160px] overflow-hidden whitespace-pre-wrap break-words rounded-sm bg-surface-base p-2 font-body text-body-sm text-text-secondary">
+    <pre className="m-0 max-h-[160px] overflow-hidden whitespace-pre-wrap [overflow-wrap:anywhere] rounded-sm bg-surface-base p-2 font-body text-body-sm text-text-secondary">
       {tail}
     </pre>
   );
@@ -263,7 +268,7 @@ function RawPayload({ payload }: { payload: string }) {
         {showRaw ? "Hide raw JSON" : "Show raw JSON"}
       </Button>
       {showRaw && (
-        <pre className="m-0 max-h-[260px] overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface-base p-2 font-mono text-mono text-text-primary">
+        <pre className="m-0 max-h-[260px] overflow-auto overscroll-contain whitespace-pre-wrap break-words rounded-sm bg-surface-base p-2 font-mono text-mono text-text-primary">
           {payload}
         </pre>
       )}
@@ -315,7 +320,7 @@ export function ActivityStep({ card, className }: ActivityStepProps) {
     <li className={classNames("activity-step relative", className)} data-type={card.type}>
       <button
         type="button"
-        className="activity-step-trigger grid min-h-9 w-full grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-2 rounded-sm py-1.5 pl-3 pr-2 text-left text-body-sm text-text-secondary transition-colors duration-150 ease-out-quart hover:bg-surface-overlay focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-action disabled:cursor-default motion-reduce:transition-none"
+        className="activity-step-trigger grid min-h-9 w-full grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-2 rounded-sm py-1.5 pl-3 pr-2 text-left text-body-sm text-text-secondary transition-[background-color,transform] duration-150 ease-out-quart enabled:active:scale-[0.99] hover:bg-surface-overlay focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-action disabled:cursor-default motion-reduce:transition-none"
         onClick={() => setExpanded((value) => !value)}
         aria-expanded={expanded}
         aria-label={ariaLabel}
@@ -338,16 +343,16 @@ export function ActivityStep({ card, className }: ActivityStepProps) {
         >
           {TYPE_ICONS[card.type] || TYPE_ICONS.file}
         </span>
-        <span className="flex min-w-0 items-baseline gap-2">
+        <span className="flex min-w-0 flex-1 items-baseline gap-2">
           <span
-            className="shrink-0 font-mono text-body-sm font-medium text-text-primary"
+            className="min-w-0 max-w-[65%] truncate font-mono text-body-sm font-medium text-text-primary"
             data-testid="tool-row-label"
           >
             {card.summary}
           </span>
           {card.target && (
             <span
-              className="min-w-0 truncate font-mono text-caption text-text-muted"
+              className="min-w-0 flex-1 truncate font-mono text-caption text-text-muted"
               title={card.target}
             >
               {card.target}
@@ -357,12 +362,12 @@ export function ActivityStep({ card, className }: ActivityStepProps) {
           {isCancelled && <span className="shrink-0 text-caption text-text-muted">Cancelled</span>}
           {groupCount > 1 && (
             <span className="shrink-0 rounded-sm bg-surface-overlay px-1 font-mono text-caption text-text-muted">
-              {groupCount}×
+              {formatCount(groupCount)}×
             </span>
           )}
           {subagentStepCount > 0 && (
             <span className="shrink-0 font-mono text-caption text-text-muted">
-              {subagentStepCount} {subagentStepCount === 1 ? "step" : "steps"}
+              {pluralizeCount(subagentStepCount, "step")}
             </span>
           )}
         </span>
@@ -403,7 +408,7 @@ export function ActivityStep({ card, className }: ActivityStepProps) {
           aria-hidden={!expanded}
         >
           <div className="activity-step-disclosure-clip">
-            <div className="activity-step-body ml-6 grid max-h-[520px] gap-3 overflow-y-auto rounded-sm p-3">
+            <div className="activity-step-body ms-6 grid min-w-0 max-h-[520px] gap-3 overflow-y-auto overscroll-contain rounded-sm p-3">
               {subagent && subagent.steps.length > 0 && (
                 <section className="grid gap-2" data-testid="subagent-steps">
                   <h4 className="font-mono text-caption font-semibold uppercase tracking-[0.04em] text-text-muted">
@@ -426,7 +431,10 @@ export function ActivityStep({ card, className }: ActivityStepProps) {
               )}
               {card.passes
                 ? card.passes.map((pass, index) => (
-                    <div className="grid gap-2 border-l border-surface-overlay pl-3" key={pass.id}>
+                    <div
+                      className="grid min-w-0 gap-2 border-s border-surface-overlay ps-3"
+                      key={pass.id}
+                    >
                       <h4 className="font-mono text-caption font-semibold uppercase tracking-[0.04em] text-text-muted">
                         Pass {index + 1}
                         {pass.detail ? ` · ${pass.detail}` : ""}

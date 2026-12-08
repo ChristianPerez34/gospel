@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { pluralizeCount } from "../lib/format";
 import { oauthCopy, oauthProviderIds } from "./oauthProviders";
 
 export type ProviderId = string;
@@ -46,9 +47,11 @@ export function providerAvailabilitySummary(provider: ProviderConfig) {
   if (!provider.credentialed) return "Not credentialed";
   if (!provider.visible) return "Hidden";
   if (provider.modelFetchStatus === "failed") return provider.errorDetail || "Model load failed";
-  if (provider.modelFetchStatus === "stale") return `${provider.modelCount} stale models`;
+  if (provider.modelFetchStatus === "stale") {
+    return pluralizeCount(provider.modelCount, "stale model", "stale models");
+  }
   if (provider.modelFetchStatus === "empty") return "No models returned";
-  return `${provider.modelCount} models`;
+  return pluralizeCount(provider.modelCount, "model");
 }
 
 // Shared provider visibility toggle: settings rows and the custom providers
@@ -66,7 +69,7 @@ export function ProviderVisibilitySwitch({
 }) {
   return (
     <button
-      className={`hit-target relative w-9 h-5 border-none rounded-full p-0 transition-all duration-150 ease-out-quart shrink-0 ${
+      className={`hit-target relative w-9 h-5 border-none rounded-full p-0 transition-[background-color,transform] duration-150 ease-out-quart shrink-0 ${
         visible ? "bg-accent-action" : "bg-surface-overlay"
       } ${disabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer active:scale-95"}`}
       onClick={onToggle}
@@ -383,13 +386,13 @@ export function ProviderSelector({
             key={provider.id}
             className={`bg-surface-elevated border rounded-md overflow-hidden transition-colors duration-150 ease-out-quart ${cardBorder}`}
           >
-            <div className="flex items-center justify-between py-3 px-4 gap-3">
-              <div className="flex items-center gap-2">
-                <span className="font-body text-body-sm font-medium text-text-primary">
+            <div className="flex items-start sm:items-center justify-between py-3 px-4 gap-3">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 flex-1">
+                <span className="font-body text-body-sm font-medium text-text-primary min-w-0 [overflow-wrap:anywhere]">
                   {provider.name}
                 </span>
                 <span
-                  className={`text-caption ${
+                  className={`text-caption min-w-0 [overflow-wrap:anywhere] ${
                     !isConfigured
                       ? "text-text-muted"
                       : !isVisible
@@ -403,12 +406,12 @@ export function ProviderSelector({
                 </span>
                 {!isIdle && (
                   <span
-                    className={`inline-flex items-center justify-center w-4 h-4 text-caption font-semibold rounded-full leading-none ${
+                    className={`inline-flex shrink-0 items-center justify-center w-4 h-4 text-caption font-semibold rounded-full leading-none ${
                       isSuccess
                         ? "text-status-success"
                         : isError
                           ? "text-status-error"
-                          : "text-text-muted animate-pulse"
+                          : "text-text-muted animate-pulse motion-reduce:animate-none"
                     }`}
                     title={provider.testMessage}
                   >
@@ -420,12 +423,14 @@ export function ProviderSelector({
                 )}
               </div>
 
-              <ProviderVisibilitySwitch
-                visible={isVisible}
-                disabled={!isConfigured}
-                label={toggleLabel}
-                onToggle={() => handleToggle(provider.id)}
-              />
+              <div className="shrink-0">
+                <ProviderVisibilitySwitch
+                  visible={isVisible}
+                  disabled={!isConfigured}
+                  label={toggleLabel}
+                  onToggle={() => handleToggle(provider.id)}
+                />
+              </div>
             </div>
 
             {(isVisible || !isConfigured) && (
@@ -490,10 +495,13 @@ export function ProviderSelector({
                     )}
                   </div>
                 ) : editingKey ? (
-                  <div className="flex items-center gap-2">
-                    <div className="flex-1 relative flex items-center">
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                    <div className="min-w-0 flex-1 relative flex items-center">
                       <input
                         type={showKey ? "text" : "password"}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         className="w-full py-1.5 pr-8 pl-2.5 bg-surface-base border border-surface-overlay rounded-sm text-text-primary font-mono text-mono outline-none transition-colors duration-150 ease-out-quart placeholder:text-text-muted focus:border-accent-action"
                         placeholder={`${provider.name} API key`}
                         value={provider.apiKey}
@@ -554,11 +562,11 @@ export function ProviderSelector({
                     </Button>
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between gap-2 py-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-1">
                     <span className="text-caption text-status-success font-body font-medium">
                       Key saved
                     </span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 shrink-0">
                       <Button
                         variant="default"
                         size="sm"
@@ -580,7 +588,7 @@ export function ProviderSelector({
 
                 {!isIdle && (
                   <span
-                    className={`text-caption font-body ${
+                    className={`text-caption font-body [overflow-wrap:anywhere] ${
                       isSuccess
                         ? "text-status-success"
                         : isError

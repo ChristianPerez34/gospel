@@ -58,7 +58,7 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
 
   return (
     <aside
-      className="fixed top-0 right-0 z-40 h-full w-[420px] max-w-[90vw] border-l border-border bg-card shadow-xl flex flex-col"
+      className="fixed top-0 right-0 z-40 h-full w-[420px] max-w-[90vw] pt-[env(safe-area-inset-top,0px)] pr-[env(safe-area-inset-right,0px)] pb-[env(safe-area-inset-bottom,0px)] border-l border-border bg-card shadow-xl flex flex-col"
       aria-label="Plan panel (debug preview)"
     >
       <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
@@ -74,7 +74,10 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
             disabled={loading || !workspacePath}
             aria-label="Refresh plan"
           >
-            <RefreshCw className={loading ? "animate-spin" : ""} size={16} />
+            <RefreshCw
+              className={loading ? "animate-spin motion-reduce:animate-none" : ""}
+              size={16}
+            />
             Refresh
           </Button>
           {onClose && (
@@ -85,7 +88,7 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-4 py-3 text-sm">
+      <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3 text-sm">
         {!workspacePath && <p className="text-muted-foreground">No active workspace selected.</p>}
         {error && (
           <p className="text-destructive" role="alert">
@@ -99,7 +102,9 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
               <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 Goal
               </h3>
-              <p className="mt-1 whitespace-pre-wrap">{plan.goal ?? "—"}</p>
+              <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {plan.goal ?? "—"}
+              </p>
             </section>
 
             <section>
@@ -111,9 +116,15 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
               ) : (
                 <ul className="mt-1 space-y-1">
                   {plan.steps.map((step, i) => (
-                    <li key={step.text + i} className="flex gap-2">
-                      <span aria-hidden>{step.done ? "☑" : "☐"}</span>
-                      <span className={step.done ? "line-through text-muted-foreground" : ""}>
+                    <li key={step.text + i} className="flex min-w-0 gap-2">
+                      <span className="shrink-0" aria-hidden="true">
+                        {step.done ? "☑" : "☐"}
+                      </span>
+                      <span
+                        className={`min-w-0 flex-1 [overflow-wrap:anywhere] ${
+                          step.done ? "line-through text-muted-foreground" : ""
+                        }`}
+                      >
                         {step.text}
                       </span>
                     </li>
@@ -131,7 +142,7 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
               ) : (
                 <ul className="mt-1 list-disc pl-5 space-y-1">
                   {plan.evidence.map((e, i) => (
-                    <li key={e + i} className="whitespace-pre-wrap">
+                    <li key={e + i} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
                       {e}
                     </li>
                   ))}
@@ -148,7 +159,7 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
               ) : (
                 <ul className="mt-1 list-disc pl-5 space-y-1">
                   {plan.openQuestions.map((q, i) => (
-                    <li key={q + i} className="whitespace-pre-wrap">
+                    <li key={q + i} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
                       {q}
                     </li>
                   ))}
@@ -160,7 +171,9 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
               <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 Next Action
               </h3>
-              <p className="mt-1 whitespace-pre-wrap">{plan.nextAction ?? "—"}</p>
+              <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {plan.nextAction ?? "—"}
+              </p>
             </section>
           </div>
         )}

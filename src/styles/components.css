@@ -16,6 +16,20 @@
   color: var(--text-primary);
   box-shadow: 0 12px 36px rgb(0 0 0 / 18%);
   transform-origin: var(--transform-origin);
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.combobox-content[data-starting-style] {
+  opacity: 0;
+  transform: scale(0.96);
+}
+.combobox-content[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.96);
+  transition-duration: 110ms;
 }
 .combobox-search {
   display: flex;
@@ -63,7 +77,14 @@
   border-radius: 6px;
   cursor: pointer;
   outline: none;
+  -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+  transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.combobox-item:active {
+  background: var(--surface-overlay);
 }
 .combobox-item[data-highlighted] {
   background: var(--surface-overlay);
@@ -103,11 +124,21 @@
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
-  transition: border-color 120ms ease;
+  transition:
+    border-color 120ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
-.workspace-picker-trigger:hover,
+.workspace-picker-trigger:active:not(:disabled) {
+  transform: scale(0.99);
+}
 .workspace-picker-trigger[data-popup-open] {
   border-color: var(--text-muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .workspace-picker-trigger:hover {
+    border-color: var(--text-muted);
+  }
 }
 .workspace-picker-trigger:disabled {
   opacity: 0.6;
@@ -138,10 +169,12 @@
   white-space: nowrap;
 }
 .workspace-path {
+  overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
   line-height: 1.5;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .workspace-picker-chevron {
   flex-shrink: 0;
@@ -167,7 +200,10 @@
   display: flex;
   flex-direction: column;
   width: min(440px, calc(100vw - 32px));
-  max-height: min(540px, calc(100dvh - 48px));
+  max-height: min(
+    540px,
+    calc(100dvh - 48px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))
+  );
   overflow: hidden;
   border: 1px solid var(--surface-line);
   border-radius: 12px;
@@ -221,4 +257,11 @@
   color: var(--text-secondary);
   font-size: 12px;
   text-align: center;
+}
+
+@media (pointer: coarse) {
+  .combobox-search [data-slot="input"] {
+    height: 40px;
+    font-size: 16px;
+  }
 }

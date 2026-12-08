@@ -1,3 +1,33 @@
+@font-face {
+  font-family: "Geist Variable Fallback";
+  src: local("Arial"), local("Helvetica Neue");
+  font-weight: 100 450;
+  size-adjust: 102%;
+  ascent-override: 97%;
+  descent-override: 25%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Geist Variable Fallback";
+  src: local("Arial"), local("Helvetica Neue");
+  font-weight: 451 550;
+  size-adjust: 104.2%;
+  ascent-override: 95%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Geist Variable Fallback";
+  src: local("Arial Bold"), local("Helvetica Neue Bold"), local("Arial");
+  font-weight: 551 900;
+  size-adjust: 100.3%;
+  ascent-override: 99%;
+  descent-override: 25%;
+  line-gap-override: 0%;
+}
+
 :root {
   --gospel-surface-base: #131418;
   --gospel-surface-elevated: #1a1b21;
@@ -25,8 +55,10 @@
   --gospel-agent-amber: oklch(0.72 0.15 80);
   --gospel-agent-rose: oklch(0.65 0.18 10);
 
-  --gospel-font-display: "Geist Variable", system-ui, -apple-system, sans-serif;
-  --gospel-font-body: "Geist Variable", system-ui, -apple-system, sans-serif;
+  --gospel-font-display:
+    "Geist Variable", "Geist Variable Fallback", system-ui, -apple-system, sans-serif;
+  --gospel-font-body:
+    "Geist Variable", "Geist Variable Fallback", system-ui, -apple-system, sans-serif;
   --gospel-font-mono: "Geist Mono", "JetBrains Mono", "Fira Code", "Menlo", "Consolas", monospace;
 
   --gospel-font-size-display: 32px;
@@ -53,8 +85,9 @@
   --gospel-radius-lg: 10px;
   --gospel-radius-full: 9999px;
 
-  --gospel-ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --gospel-ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
   --gospel-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --gospel-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --gospel-duration-fast: 150ms;
   --gospel-duration-normal: 250ms;
   --gospel-duration-slow: 250ms;
@@ -132,6 +165,7 @@
 
   --ease-out-quart: var(--gospel-ease-out-quart);
   --ease-in-out: var(--gospel-ease-in-out);
+  --ease-drawer: var(--gospel-ease-drawer);
   --duration-fast: var(--gospel-duration-fast);
   --duration-normal: var(--gospel-duration-normal);
   --duration-slow: var(--gospel-duration-slow);

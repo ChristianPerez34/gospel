@@ -48,6 +48,17 @@ export function Toast({ toast, onDismiss }: ToastProps) {
 
   const hasAction = Boolean(toast.action);
   const hasSecondaryAction = Boolean(toast.secondaryAction);
+  const shouldAutoDismiss = Boolean(
+    toast.autoDismissMs && toast.autoDismissMs > 0 && !hasAction && !hasSecondaryAction
+  );
+
+  const [isPaused, setIsPaused] = useState(
+    () => typeof document !== "undefined" && document.hidden
+  );
+  const hoveredRef = useRef(false);
+  const focusedRef = useRef(false);
+  const remainingMsRef = useRef(toast.autoDismissMs ?? 0);
+  const timerStartRef = useRef<number | null>(null);
 
   const finishDismiss = useCallback(() => {
     if (dismissedRef.current) return;
@@ -74,16 +85,38 @@ export function Toast({ toast, onDismiss }: ToastProps) {
     }, 200);
   }, [finishDismiss]);
 
+  const syncPauseState = useCallback(() => {
+    const hidden = typeof document !== "undefined" && document.hidden;
+    setIsPaused(hoveredRef.current || focusedRef.current || hidden);
+  }, []);
+
   useEffect(() => {
-    const shouldAutoDismiss =
-      toast.autoDismissMs && toast.autoDismissMs > 0 && !hasAction && !hasSecondaryAction;
-    if (shouldAutoDismiss && !isDismissingRef.current) {
-      const timer = setTimeout(() => {
-        triggerDismiss();
-      }, toast.autoDismissMs);
-      return () => clearTimeout(timer);
-    }
-  }, [toast.autoDismissMs, hasAction, hasSecondaryAction, triggerDismiss]);
+    remainingMsRef.current = toast.autoDismissMs ?? 0;
+  }, [toast.autoDismissMs]);
+
+  useEffect(() => {
+    if (!shouldAutoDismiss || typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", syncPauseState);
+    return () => document.removeEventListener("visibilitychange", syncPauseState);
+  }, [shouldAutoDismiss, syncPauseState]);
+
+  useEffect(() => {
+    if (!shouldAutoDismiss || isPaused || isDismissingRef.current) return;
+    const remaining = Math.max(0, remainingMsRef.current);
+    timerStartRef.current = Date.now();
+    const timer = setTimeout(() => {
+      remainingMsRef.current = 0;
+      triggerDismiss();
+    }, remaining);
+    return () => {
+      clearTimeout(timer);
+      if (timerStartRef.current !== null) {
+        const elapsed = Date.now() - timerStartRef.current;
+        remainingMsRef.current = Math.max(0, remainingMsRef.current - elapsed);
+        timerStartRef.current = null;
+      }
+    };
+  }, [shouldAutoDismiss, isPaused, triggerDismiss]);
 
   useEffect(() => {
     return () => {
@@ -103,9 +136,27 @@ export function Toast({ toast, onDismiss }: ToastProps) {
     <div className="toast-stack-item" data-dismissing={isDismissing ? "true" : undefined}>
       <div className="toast-stack-item-clip">
         <div
-          className={`toast-notification flex items-center gap-2.5 py-2.5 px-3.5 bg-surface-elevated border rounded-md shadow-[var(--shadow-floating)] pointer-events-auto max-w-[380px] ${TYPE_STYLES[toast.type]}`}
+          className={`toast-notification relative flex items-center gap-2.5 py-2.5 px-3.5 bg-surface-elevated border rounded-md shadow-[var(--shadow-floating)] pointer-events-auto max-w-[min(380px,calc(100vw-2rem))] ${TYPE_STYLES[toast.type]}`}
           role="alert"
           onTransitionEnd={handleTransitionEnd}
+          onMouseEnter={() => {
+            hoveredRef.current = true;
+            syncPauseState();
+          }}
+          onMouseLeave={() => {
+            hoveredRef.current = false;
+            syncPauseState();
+          }}
+          onFocus={() => {
+            focusedRef.current = true;
+            syncPauseState();
+          }}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) {
+              focusedRef.current = false;
+              syncPauseState();
+            }
+          }}
         >
           <div className={`shrink-0 flex items-center ${ICON_STYLES[toast.type]}`}>
             {toast.type === "error" && (
@@ -165,7 +216,7 @@ export function Toast({ toast, onDismiss }: ToastProps) {
               </svg>
             )}
           </div>
-          <span className="flex-1 text-[13px] text-text-secondary leading-snug">
+          <span className="min-w-0 flex-1 text-[13px] text-text-secondary leading-snug [overflow-wrap:anywhere]">
             {toast.message}
           </span>
           <div className="flex gap-1.5 shrink-0">
@@ -219,7 +270,7 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-20 right-4 z-[--z-toast] flex flex-col pointer-events-none">
+    <div className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] right-[max(1rem,env(safe-area-inset-right,0px))] z-[--z-toast] flex flex-col pointer-events-none">
       {toasts.map((toast) => (
         <Toast key={toast.id} toast={toast} onDismiss={onDismiss} />
       ))}

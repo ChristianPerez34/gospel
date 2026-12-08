@@ -1,6 +1,7 @@
 import { Archive, CheckSquare, Download, RotateCcw, Square, Trash2, Upload } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { formatCount, normalizeSingleLineText } from "../lib/format";
 import type { ArchiveStats, Session } from "../types";
 
 interface SessionDrawerProps {
@@ -218,6 +219,10 @@ export function SessionDrawer({
               placeholder={showArchived ? "Search archived sessions..." : "Search sessions..."}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              enterKeyHint="search"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
             />
           </div>
           {hasArchiveMode && (
@@ -279,8 +284,8 @@ export function SessionDrawer({
               <>
                 <span className="session-management-stat">
                   {archiveStats
-                    ? `${archiveStats.archived_count} archived | ${archiveStats.expired_count} expired`
-                    : `${archivedSessions.length} archived`}
+                    ? `${formatCount(archiveStats.archived_count)} archived | ${formatCount(archiveStats.expired_count)} expired`
+                    : `${formatCount(archivedSessions.length)} archived`}
                 </span>
                 {archiveStats &&
                   archiveStats.expired_count > 0 &&
@@ -382,6 +387,9 @@ export function SessionDrawer({
                     onChange={(event) => setImportPayload(event.target.value)}
                     placeholder="Paste archive JSON"
                     aria-label="Archive import JSON"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                   />
                   <div className="session-import-actions">
                     <button
@@ -421,7 +429,7 @@ export function SessionDrawer({
             </div>
           )}
         </div>
-        <div className="flex-1 overflow-y-auto py-2">
+        <div className="flex-1 overflow-y-auto overscroll-contain py-2">
           {groupEntries.length === 0 && (
             <div className="px-3 py-8 text-body-sm text-text-muted">
               {showArchived ? "No archived sessions" : "No sessions"}
@@ -434,35 +442,59 @@ export function SessionDrawer({
               </div>
               {items.map((session) => {
                 const isActive = session.id === activeSessionId;
-                const title = session.title || "Untitled";
+                const title = normalizeSingleLineText(session.title) || "Untitled";
                 const isSelected = selectedIds.has(session.id);
+                const workspaceBadge =
+                  hasCrossWorkspaceSessions && workspaceNames
+                    ? normalizeSingleLineText(getWorkspaceLabel(session) ?? "")
+                    : "";
+                const timeText =
+                  label === "Today"
+                    ? session.timestamp.toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : session.timestamp.toLocaleDateString([], {
+                        ...(session.timestamp.getFullYear() !== new Date().getFullYear()
+                          ? { year: "numeric" }
+                          : {}),
+                        month: "short",
+                        day: "numeric",
+                      });
                 const rowContent = (
                   <>
                     <span className="session-row-dot" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <div className="text-body-sm text-text-primary overflow-hidden text-ellipsis whitespace-nowrap">
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className="text-body-sm text-text-primary overflow-hidden text-ellipsis whitespace-nowrap"
+                        dir="auto"
+                      >
                         {title}
                       </div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-caption text-text-muted">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="min-w-0 truncate font-mono text-caption text-text-muted">
                           {session.variant
                             ? `${session.model} · ${session.variant}`
                             : session.model}
                         </span>
-                        {hasCrossWorkspaceSessions &&
-                          workspaceNames &&
-                          getWorkspaceLabel(session) && (
-                            <span className="max-w-40 truncate rounded-full border border-surface-overlay px-2 py-0.5 text-caption text-text-muted">
-                              {getWorkspaceLabel(session)}
-                            </span>
-                          )}
-                        <time className="font-mono text-caption text-text-muted">
-                          {session.timestamp.toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
+                        <time
+                          className="shrink-0 font-mono text-caption text-text-muted tabular-nums"
+                          title={session.timestamp.toLocaleString()}
+                        >
+                          {timeText}
                         </time>
                       </div>
+                      {workspaceBadge && (
+                        <div className="mt-1">
+                          <span
+                            className="inline-block max-w-full truncate rounded-full border border-surface-overlay px-2 py-0.5 text-caption text-text-muted"
+                            dir="auto"
+                            title={workspaceBadge}
+                          >
+                            {workspaceBadge}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </>
                 );

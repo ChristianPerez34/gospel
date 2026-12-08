@@ -25,7 +25,7 @@ export function SlashCommandMenu({
 
   if (skills.length === 0) {
     return (
-      <div className="absolute bottom-full left-0 mb-1 w-[480px] max-w-full bg-surface-elevated border border-surface-overlay rounded-md shadow-lg z-[--z-palette] p-3">
+      <div className="absolute bottom-full start-0 mb-1 w-[480px] max-w-[calc(100vw-2rem)] bg-surface-elevated border border-surface-overlay rounded-md shadow-lg z-[--z-palette] p-3">
         <div className="text-text-muted text-body-sm">
           No skills found. Add a SKILL.md to{" "}
           <code className="text-text-secondary">
@@ -48,16 +48,16 @@ export function SlashCommandMenu({
 
   if (suggestion) {
     return (
-      <div className="absolute bottom-full left-0 mb-1 w-[480px] max-w-full bg-surface-elevated border border-surface-overlay rounded-md shadow-lg z-[--z-palette]">
+      <div className="absolute bottom-full start-0 mb-1 w-[480px] max-w-[calc(100vw-2rem)] bg-surface-elevated border border-surface-overlay rounded-md shadow-lg z-[--z-palette]">
         <button
-          className="flex min-h-11 items-center justify-between w-full px-3 text-left hover:bg-surface-overlay transition-colors duration-150"
+          className="flex min-h-11 items-center justify-between gap-2 w-full px-3 text-left hover:bg-surface-overlay transition-[background-color,transform] duration-150 ease-out-quart active:scale-[0.99]"
           onClick={() => onSelect(suggestion)}
           type="button"
         >
-          <span className="text-body-sm text-text-primary">
+          <span className="min-w-0 truncate text-body-sm text-text-primary">
             Did you mean: <span className="font-semibold">/{suggestion}</span>?
           </span>
-          <span className="font-mono text-caption text-text-muted">Tab</span>
+          <span className="shrink-0 font-mono text-caption text-text-muted">Tab</span>
         </button>
       </div>
     );
@@ -66,16 +66,20 @@ export function SlashCommandMenu({
   if (filtered.length === 0) return null;
 
   return (
-    <div className="absolute bottom-full left-0 mb-1 w-[480px] max-w-full max-h-[200px] overflow-y-auto bg-surface-elevated border border-surface-overlay rounded-md shadow-lg z-[--z-palette]">
+    <div className="absolute bottom-full start-0 mb-1 w-[480px] max-w-[calc(100vw-2rem)] max-h-[200px] overflow-y-auto overscroll-contain bg-surface-elevated border border-surface-overlay rounded-md shadow-lg z-[--z-palette]">
       {filtered.map((skill) => (
         <button
           key={skill.name}
-          className="flex min-h-11 flex-col justify-center w-full px-3 text-left hover:bg-surface-overlay transition-colors duration-150"
+          className="flex min-h-11 flex-col justify-center w-full min-w-0 px-3 text-left hover:bg-surface-overlay transition-[background-color,transform] duration-150 ease-out-quart active:scale-[0.99]"
           onClick={() => onSelect(skill.name)}
           type="button"
         >
-          <span className="text-body-sm text-text-primary font-mono">/{skill.name}</span>
-          <span className="text-caption text-text-muted line-clamp-1">{skill.description}</span>
+          <span className="max-w-full truncate text-body-sm text-text-primary font-mono">
+            /{skill.name}
+          </span>
+          <span className="max-w-full text-caption text-text-muted line-clamp-1 [overflow-wrap:anywhere]">
+            {skill.description}
+          </span>
         </button>
       ))}
     </div>
