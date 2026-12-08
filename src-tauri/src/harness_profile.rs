@@ -429,10 +429,10 @@ pub fn resolve_harness_profile(
     // ponytail: four tools total; browser_act is the escape hatch so Gospel
     // never tracks browse's full tool list. Add typed tools only when act
     // measurably confuses the model.
-    tools.extend(build_browser_tools(command_approval));
-    // Managed-profile spike: one read-only probe. Auto-launch stays out
-    // until approval wiring lands.
-    tools.extend(build_browser_profile_tools());
+    tools.extend(build_browser_tools(command_approval.clone()));
+    // Managed-profile spike: a read-only probe, an approval-gated launcher,
+    // and a read-only page read.
+    tools.extend(build_browser_profile_tools(command_approval));
     tools.extend(
         contributions
             .into_iter()
@@ -791,6 +791,8 @@ mod tests {
                 "browser_snapshot",
                 "browser_act",
                 "browser_profile_status",
+                "browser_profile_ensure",
+                "browser_profile_snapshot",
             ]);
         }
         names.into_iter().map(str::to_string).collect()

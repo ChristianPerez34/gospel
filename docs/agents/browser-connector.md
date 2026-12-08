@@ -53,12 +53,14 @@ one: `~/.local/share/gospel/browser-profile` (`GOSPEL_BROWSER_PROFILE`
 overrides; `GOSPEL_BROWSER_CHROME` pins the binary;
 `GOSPEL_BROWSER_HEADED=1` keeps a visible window for the one-time login).
 
-`src-tauri/src/browser_profile.rs` proves the mechanics against a real
+`src-tauri/src/browser_profile.rs` proves the mechanics against real
 Chrome: free-port pick, headless launch, `/json/version` probe,
-`/json/list` page-tab filter, `PUT /json/new` tab open. Wired today only
-as the read-only `browser_profile_status` probe; auto-launch +
-WebSocket-backed snapshot/act (needs a CDP socket crate) are the next
-steps, gated on command approval like `browser_navigate`.
+`/json/list` page-tab filter, `PUT /json/new` tab open, and a
+`Runtime.evaluate` snapshot over `tokio-tungstenite`. Wired as three
+tools: the read-only `browser_profile_status` probe, the approval-gated
+`browser_profile_ensure` launcher, and the read-only
+`browser_profile_snapshot` page read. Input (click/fill) over the same
+socket is the next step.
 
 ## Setup (tell the user once)
 
@@ -81,7 +83,9 @@ Verify: `browse status`, or Gospel `browser_status`.
 
 ## Non-goals (MVP)
 
-- No vendored relay/extension, no new deps (reuses `reqwest`).
+- No vendored relay/extension (one new WS crate: `tokio-tungstenite`).
 - No Tauri settings UI yet — `browser_status` text is the status surface.
 - No Firefox BiDi, no PDF labs, no recording controls — reachable later
   through `browser_act` without code changes once the relay offers them.
+- No managed-profile input yet (click/fill) — socket and approval paths
+  are in place; page reads came first.
