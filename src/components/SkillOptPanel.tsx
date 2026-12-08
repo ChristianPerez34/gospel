@@ -2,6 +2,7 @@ import { RefreshCw, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useStagedSkills } from "../hooks/useStagedSkills";
+import { formatCount } from "../lib/format";
 
 interface SkillOptPanelProps {
   workspacePath: string;
@@ -43,15 +44,17 @@ export function SkillOptPanel({
 
   return (
     <aside
-      className="fixed top-0 right-0 z-40 flex h-full w-[420px] max-w-[90vw] flex-col border-l border-border bg-card shadow-xl"
+      className="fixed top-0 right-0 z-40 flex h-full w-[420px] max-w-[90vw] pt-[env(safe-area-inset-top,0px)] pr-[env(safe-area-inset-right,0px)] pb-[env(safe-area-inset-bottom,0px)] flex-col border-l border-border bg-card shadow-xl"
       aria-label="Skill optimization panel"
     >
       <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
-        <div className="flex flex-col">
+        <div className="flex min-w-0 flex-col">
           <h2 className="text-sm font-semibold">Staged skills</h2>
-          <p className="text-xs text-muted-foreground">.gospel/skill-opt (adopt to .agents)</p>
+          <p className="truncate text-xs text-muted-foreground">
+            .gospel/skill-opt (adopt to .agents)
+          </p>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <Button
             variant="ghost"
             size="sm"
@@ -59,7 +62,10 @@ export function SkillOptPanel({
             disabled={loading || !workspacePath}
             aria-label="Refresh staged skills"
           >
-            <RefreshCw className={loading ? "animate-spin" : ""} size={16} />
+            <RefreshCw
+              className={loading ? "animate-spin motion-reduce:animate-none" : ""}
+              size={16}
+            />
             Refresh
           </Button>
           {onClose && (
@@ -70,8 +76,8 @@ export function SkillOptPanel({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-4 py-3 text-sm">
-        <div className="mb-4 flex items-end gap-2">
+      <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3 text-sm">
+        <div className="mb-4 flex flex-wrap items-end gap-2">
           <label className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               Skill to optimize
@@ -81,6 +87,9 @@ export function SkillOptPanel({
               value={skillName}
               onChange={(event) => setSkillName(event.target.value)}
               aria-label="Skill to optimize"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
             />
           </label>
           <Button
@@ -97,19 +106,19 @@ export function SkillOptPanel({
         {trimmedName && harvest?.skill === trimmedName && (
           <p className="mb-3 text-xs text-muted-foreground">
             {harvest.selectionCount > 0
-              ? `${harvest.trainCount} train · ${harvest.selectionCount} hold-out`
+              ? `${formatCount(harvest.trainCount)} train · ${formatCount(harvest.selectionCount)} hold-out`
               : "Need 2+ slash-invoked turns before Optimize can run."}
           </p>
         )}
         {error && (
-          <p className="mb-3 text-destructive" role="alert">
+          <p className="mb-3 text-destructive [overflow-wrap:anywhere]" role="alert">
             {error}
           </p>
         )}
         {!provider || !model ? (
           <p className="mb-3 text-muted-foreground">Select a session model to optimize.</p>
         ) : (
-          <p className="mb-3 text-xs text-muted-foreground">
+          <p className="mb-3 text-xs text-muted-foreground [overflow-wrap:anywhere]">
             Model {provider}/{model}
             {variant ? ` (${variant})` : ""}
           </p>
@@ -120,10 +129,10 @@ export function SkillOptPanel({
         )}
         <ul className="space-y-3">
           {stagedSkills.map((skill) => (
-            <li key={skill.name} className="flex items-center justify-between gap-2">
-              <div>
-                <p>{skill.name}</p>
-                <p className="text-xs text-muted-foreground">
+            <li key={skill.name} className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="[overflow-wrap:anywhere]">{skill.name}</p>
+                <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   {skill.staged ? "Ready to adopt" : "Rejected edits only"}
                   {typeof skill.current_mean === "number" &&
                   typeof skill.candidate_mean === "number"
@@ -131,12 +140,12 @@ export function SkillOptPanel({
                     : ""}
                 </p>
                 {skill.diff ? (
-                  <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap text-xs text-muted-foreground">
+                  <pre className="mt-1 max-h-32 overflow-auto overscroll-contain whitespace-pre-wrap [overflow-wrap:anywhere] text-xs text-muted-foreground">
                     {skill.diff}
                   </pre>
                 ) : (
                   skill.preview && (
-                    <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap text-xs text-muted-foreground">
+                    <pre className="mt-1 max-h-32 overflow-auto overscroll-contain whitespace-pre-wrap [overflow-wrap:anywhere] text-xs text-muted-foreground">
                       {skill.preview}
                     </pre>
                   )
@@ -145,6 +154,7 @@ export function SkillOptPanel({
               {skill.staged && (
                 <Button
                   size="sm"
+                  className="shrink-0"
                   onClick={() => void adopt(skill.name)}
                   aria-label={`Adopt ${skill.name}`}
                 >

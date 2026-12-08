@@ -12,6 +12,7 @@ import {
   Zap,
 } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
+import { formatCount, normalizeSingleLineText, pluralizeCount } from "../lib/format";
 import { needsYouLabel } from "../sessionActivity";
 import type { AgentStatus, AutonomyMode, Workspace, WorkspaceGitContext } from "../types";
 import { GitContextBadge } from "./GitContextBadge";
@@ -19,6 +20,7 @@ import { StatusIndicator } from "./StatusIndicator";
 
 interface TopBarProps {
   workspace: Workspace;
+  workspaceLoading?: boolean;
   gitContext?: WorkspaceGitContext | null;
   sessionTitle: string;
   model: string;
@@ -84,6 +86,7 @@ function SessionTitleControl({
         ref={inputRef}
         className="topbar-session-title topbar-title-input"
         value={title}
+        enterKeyHint="done"
         onChange={(event) => setTitle(event.target.value)}
         onBlur={handleSubmit}
         onKeyDown={(event) => {
@@ -98,15 +101,18 @@ function SessionTitleControl({
     );
   }
 
+  const displayTitle = normalizeSingleLineText(sessionTitle) || "Untitled task";
+
   return (
     <button
       type="button"
       className="topbar-session-title"
+      dir="auto"
       onClick={() => setEditing(true)}
       aria-label="Edit session title"
-      title="Edit session title"
+      title={displayTitle}
     >
-      {sessionTitle || "Untitled task"}
+      {displayTitle}
     </button>
   );
 }
@@ -115,24 +121,35 @@ function WorkspaceScopeControl({
   showWorkspaceSwitch,
   overviewOpen,
   workspace,
+  workspaceLoading = false,
   onWorkspaceSwitch,
 }: {
   showWorkspaceSwitch: boolean;
   overviewOpen: boolean;
   workspace: Workspace;
+  workspaceLoading?: boolean;
   onWorkspaceSwitch: () => void;
 }) {
+  const workspaceLabel =
+    workspaceLoading && !workspace.id
+      ? "Loading…"
+      : normalizeSingleLineText(workspace.name) || "No workspace";
   if (showWorkspaceSwitch) {
     return (
       <button
         type="button"
         className="topbar-workspace-control"
         onClick={onWorkspaceSwitch}
-        aria-label="Switch workspace"
+        aria-label={workspaceLoading && !workspace.id ? "Loading workspace" : "Switch workspace"}
         title={workspace.path || "Choose a workspace"}
       >
         <Folder size={14} strokeWidth={1.6} aria-hidden="true" />
-        <span className="topbar-workspace-text">{workspace.name}</span>
+        <span
+          className={`topbar-workspace-text${workspaceLoading && !workspace.id ? " text-text-muted" : ""}`}
+          dir="auto"
+        >
+          {workspaceLabel}
+        </span>
         <ChevronDown size={12} aria-hidden="true" />
       </button>
     );
@@ -148,13 +165,16 @@ function WorkspaceScopeControl({
   return (
     <span className="topbar-scope" title={workspace.path}>
       <Folder size={14} strokeWidth={1.6} aria-hidden="true" />
-      {workspace.name}
+      <span className="topbar-workspace-text" dir="auto">
+        {workspaceLabel}
+      </span>
     </span>
   );
 }
 
 export function TopBar({
   workspace,
+  workspaceLoading = false,
   gitContext,
   sessionTitle,
   model,
@@ -220,16 +240,21 @@ export function TopBar({
             showWorkspaceSwitch={showWorkspaceSwitch}
             overviewOpen={overviewOpen}
             workspace={workspace}
+            workspaceLoading={workspaceLoading}
             onWorkspaceSwitch={onWorkspaceSwitch}
           />
-          {!globalView && gitContext && <GitContextBadge gitContext={gitContext} />}
-          <ChevronRight className="topbar-breadcrumb-divider" size={13} aria-hidden="true" />
+          <ChevronRight
+            className="topbar-breadcrumb-divider rtl:rotate-180"
+            size={13}
+            aria-hidden="true"
+          />
           <SessionTitleControl
             globalView={globalView}
             taskSetupOpen={taskSetupOpen}
             sessionTitle={sessionTitle}
             onSessionTitleChange={onSessionTitleChange}
           />
+          {!globalView && gitContext && <GitContextBadge gitContext={gitContext} />}
         </div>
       </div>
 
@@ -238,12 +263,12 @@ export function TopBar({
           runningTaskCount > 0 && (
             <span className="topbar-global-status">
               <span className="live-dot is-running" />
-              {runningTaskCount} running
+              {formatCount(runningTaskCount)} running
             </span>
           )
         ) : (
           <>
-            <span className="topbar-model-badge">
+            <span className="topbar-model-badge" title={model}>
               <Cpu size={13} strokeWidth={1.6} aria-hidden="true" />
               <span>{model}</span>
             </span>
@@ -260,7 +285,7 @@ export function TopBar({
                     ? "Autonomous execution active: All shell, git, GitHub CLI, and skill script commands execute without approval, including destructive and restricted commands and commands outside the workspace. Commands matching your deny rules still ask. Enabling Auto also approves commands already waiting in any task. (Click to switch to Ask mode)"
                     : `Ask mode active: Approvals required for mutating commands; restricted commands are blocked${
                         allowedRuleCount > 0
-                          ? ` (${allowedRuleCount} always-allowed rule${allowedRuleCount > 1 ? "s" : ""})`
+                          ? ` (${pluralizeCount(allowedRuleCount, "always-allowed rule")})`
                           : ""
                       } (Click to switch to Autonomous mode)`
                 }
@@ -298,6 +323,7 @@ export function TopBar({
             className="inset-cmd-trigger"
             onClick={onOpenCommandPalette}
             title="Command palette (⌘K)"
+            aria-label="Command palette (⌘K)"
           >
             <Sparkles size={12} aria-hidden="true" />
             <span>Commands</span>
@@ -309,7 +335,7 @@ export function TopBar({
           className="shell-icon-button"
           aria-label="Settings"
           title="Settings"
-          onClick={onOpenSettings}
+          onClick={() => onOpenSettings()}
         >
           <Settings2 size={16} strokeWidth={1.6} aria-hidden="true" />
         </button>

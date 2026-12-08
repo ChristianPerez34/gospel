@@ -40,8 +40,14 @@ export function MessageActions({
 
   return (
     <div className={className}>
-      <div className="message-actions flex gap-3 opacity-0 transition-opacity duration-150 ease-out-quart pl-1 group-hover:opacity-100 group-focus-within:opacity-100">
-        <Button variant="ghost" size="xs" onClick={() => void copy()} aria-label="Copy message">
+      <div className="message-actions flex gap-3 opacity-0 [@media(hover:none)]:opacity-80 transition-opacity duration-150 ease-out-quart pl-1 group-hover:opacity-100 group-focus-within:opacity-100">
+        <Button
+          variant="ghost"
+          size="xs"
+          onClick={() => void copy()}
+          aria-label="Copy message"
+          className="message-actions-copy"
+        >
           {copied ? "Copied" : "Copy"}
         </Button>
         {message.role === "agent" && (

@@ -42,7 +42,7 @@ export function MessageBlock({ message, showActions = true }: MessageBlockProps)
         <time className="font-mono text-caption text-text-muted tracking-[0.02em]">{timeStr}</time>
       </div>
       <div
-        className={`message-body ${bodyRole} text-body leading-relaxed text-text-primary rounded-lg break-words ${bodyBg} px-3 py-3 prose`}
+        className={`message-body ${bodyRole} min-w-0 text-body leading-relaxed text-text-primary rounded-lg [overflow-wrap:anywhere] ${bodyBg} px-3 py-3 prose`}
       >
         <Streamdown
           mode="static"

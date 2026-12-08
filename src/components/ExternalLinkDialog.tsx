@@ -108,7 +108,7 @@ function ExternalLinkDialogContent({
           Open external link?
         </h2>
         <p className="text-sm text-text-secondary">You're about to visit an external website.</p>
-        <div className="max-h-32 overflow-y-auto break-all rounded-md border border-[var(--surface-line)] bg-surface-overlay p-3 font-mono text-sm text-text-primary">
+        <div className="max-h-32 overflow-y-auto overscroll-contain break-all rounded-md border border-[var(--surface-line)] bg-surface-overlay p-3 font-mono text-sm text-text-primary">
           {url}
         </div>
         {error && (
