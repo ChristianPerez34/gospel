@@ -139,7 +139,7 @@ export function AgentMentionMenu({
 
   if (agents.length === 0) {
     return (
-      <div className="model-menu absolute bottom-full left-0 mb-2 w-[480px] max-w-[calc(100vw-2rem)] rounded-lg border border-surface-overlay bg-surface-elevated p-3 z-[--z-palette]">
+      <div className="model-menu origin-bottom-left rtl:origin-bottom-right absolute bottom-full start-0 mb-2 w-[480px] max-w-[calc(100vw-2rem)] rounded-lg border border-surface-overlay bg-surface-elevated p-3 z-[--z-palette]">
         <div className="text-body-sm text-text-muted">
           No agents available. Add an <code className="text-text-secondary">AGENT.md</code> to{" "}
           <code className="text-text-secondary">
@@ -161,7 +161,7 @@ export function AgentMentionMenu({
   }
 
   return (
-    <div className="model-menu absolute bottom-full left-0 mb-2 flex max-h-72 w-[480px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border border-surface-overlay bg-surface-elevated z-[--z-palette]">
+    <div className="model-menu origin-bottom-left rtl:origin-bottom-right absolute bottom-full start-0 mb-2 flex max-h-72 w-[480px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border border-surface-overlay bg-surface-elevated z-[--z-palette]">
       <div className="flex items-center justify-between gap-2 border-b border-surface-overlay px-3 py-1.5">
         <span className="text-[10px] font-medium uppercase tracking-[0.12em] text-text-muted">
           Available agents
@@ -185,7 +185,7 @@ export function AgentMentionMenu({
           No matching agents for <span className="font-mono">@{query}</span>.
         </div>
       ) : (
-        <div className="flex flex-1 flex-col overflow-y-auto">
+        <div className="flex flex-1 flex-col overflow-y-auto overscroll-contain">
           {filteredAgents.map((agent, index) => {
             const isHighlighted = index === clampedIndex;
             return (
@@ -196,15 +196,17 @@ export function AgentMentionMenu({
                 }}
                 type="button"
                 aria-current={isHighlighted ? "true" : undefined}
-                className={`flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left transition-colors duration-150 ${
+                className={`flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left transition-[background-color,transform] duration-150 ease-out-quart active:scale-[0.99] ${
                   isHighlighted ? "bg-surface-overlay" : "hover:bg-surface-overlay/60"
                 }`}
                 onMouseEnter={() => onActiveIndexChange(index)}
                 onClick={() => onSelect(agent.name)}
               >
-                <span className="flex w-full items-center justify-between gap-2">
-                  <span className="font-mono text-caption text-text-primary">@{agent.name}</span>
-                  <span className="flex items-center gap-1.5 text-[10px] font-mono text-text-muted">
+                <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                  <span className="min-w-0 truncate font-mono text-caption text-text-primary">
+                    @{agent.name}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5 text-[10px] font-mono text-text-muted">
                     {agent.orchestration && (
                       <span className="rounded bg-surface-base px-1.5 py-0.5 text-accent-structure">
                         Orchestrator
@@ -213,7 +215,7 @@ export function AgentMentionMenu({
                     <span>{SOURCE_LABELS[agent.source]}</span>
                   </span>
                 </span>
-                <span className="text-caption text-text-muted line-clamp-2">
+                <span className="max-w-full text-caption text-text-muted line-clamp-2 [overflow-wrap:anywhere]">
                   {agent.description}
                 </span>
               </button>

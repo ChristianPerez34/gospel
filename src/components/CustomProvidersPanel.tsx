@@ -56,7 +56,8 @@ export function CustomProvidersPanel({
 
   const load = useCallback(async () => {
     try {
-      setCustomProviders(await invoke<CustomProvider[]>("list_custom_providers"));
+      const list = await invoke<CustomProvider[]>("list_custom_providers");
+      setCustomProviders(Array.isArray(list) ? list : []);
     } catch (error) {
       setError(String(error));
     }
@@ -132,8 +133,8 @@ export function CustomProvidersPanel({
   }
 
   return (
-    <section className="grid gap-3" aria-label="Custom providers">
-      <div className="flex items-center justify-between gap-3">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3" aria-label="Custom providers">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="m-0 text-[13px] font-semibold text-text-secondary">Custom providers</h3>
         <Button
           type="button"
@@ -149,7 +150,7 @@ export function CustomProvidersPanel({
         </Button>
       </div>
       {error && (
-        <p role="alert" className="m-0 text-[13px] text-status-error break-words">
+        <p role="alert" className="m-0 text-[13px] text-status-error [overflow-wrap:anywhere]">
           {error}
         </p>
       )}
@@ -181,6 +182,9 @@ export function CustomProvidersPanel({
               id="custom-provider-base-url"
               type="url"
               required
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               placeholder="https://api.example.com/v1"
               value={draft.baseUrl}
               disabled={busy || draft.id !== null}
@@ -197,6 +201,9 @@ export function CustomProvidersPanel({
             <Textarea
               id="custom-provider-models"
               rows={2}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               placeholder="Leave empty to discover models"
               value={draft.models}
               disabled={busy}
@@ -209,6 +216,9 @@ export function CustomProvidersPanel({
               id="custom-provider-api-key"
               type="password"
               autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               disabled={busy || draft.removeKey}
               value={draft.apiKey}
               onChange={(event) => setDraft({ ...draft, apiKey: event.target.value })}
@@ -253,15 +263,17 @@ export function CustomProvidersPanel({
         return (
           <div
             key={custom.id}
-            className="border border-surface-overlay rounded-md px-3 py-3 grid gap-2"
+            className="min-w-0 border border-surface-overlay rounded-md px-3 py-3 grid grid-cols-[minmax(0,1fr)] gap-2"
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-baseline gap-x-2">
-                  <span className="text-[13px] font-medium text-text-primary break-words">
+                  <span className="min-w-0 text-[13px] font-medium text-text-primary [overflow-wrap:anywhere]">
                     {custom.name}
                   </span>
-                  <span className="text-[11px] text-text-muted">{detail}</span>
+                  <span className="min-w-0 text-[11px] text-text-muted [overflow-wrap:anywhere]">
+                    {detail}
+                  </span>
                 </div>
                 <div className="text-[11px] text-text-muted break-all">{custom.baseUrl}</div>
               </div>
@@ -311,7 +323,7 @@ export function CustomProvidersPanel({
             </div>
             {confirmDelete === custom.id && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[13px] text-status-error">
-                <span>
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                   {custom.hasApiKey
                     ? `Remove ${custom.name} and its saved API key?`
                     : `Remove ${custom.name}?`}

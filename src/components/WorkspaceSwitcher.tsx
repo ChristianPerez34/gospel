@@ -1,6 +1,7 @@
 import { Check, Plus, Search, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { formatCompactCount, pluralizeCount } from "../lib/format";
 import type { Workspace } from "../types";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -72,6 +73,10 @@ export function WorkspaceSwitcher({
             placeholder="Search by name or folder…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            enterKeyHint="search"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
           />
         </div>
         <div className="workspace-switcher-list">
@@ -98,7 +103,12 @@ export function WorkspaceSwitcher({
               >
                 <WorkspaceDetails workspace={ws} />
                 {ws.sessionCount > 0 && (
-                  <span className="workspace-session-count">{ws.sessionCount}</span>
+                  <span
+                    className="workspace-session-count tabular-nums shrink-0"
+                    title={pluralizeCount(ws.sessionCount, "session")}
+                  >
+                    {formatCompactCount(ws.sessionCount)}
+                  </span>
                 )}
                 {ws.id === activeWorkspaceId && (
                   <Check size={15} aria-hidden="true" className="workspace-current-check" />

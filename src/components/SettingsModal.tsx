@@ -59,7 +59,7 @@ export function SettingsModal({
   return (
     <SettingsStudio
       onClose={onClose}
-      initialCategory={TAB_TO_CATEGORY[initialTab]}
+      initialCategory={TAB_TO_CATEGORY[initialTab] ?? "providers"}
       providers={providers}
       onProvidersChange={onProvidersChange}
       onRefreshAvailability={onRefreshAvailability}

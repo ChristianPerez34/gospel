@@ -17,6 +17,7 @@ import {
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useMcpServers } from "../hooks/useMcpServers";
+import { formatCount, pluralizeCount } from "../lib/format";
 import {
   applySourceText,
   emptyDraft,
@@ -33,9 +34,9 @@ import {
 import type { McpServer } from "../types";
 
 const inputClass =
-  "w-full py-1.5 px-2.5 bg-surface-base border border-surface-overlay rounded-sm text-text-primary font-body text-body-sm outline-none transition-colors duration-150 ease-out-quart placeholder:text-text-muted focus:border-accent-action";
+  "w-full min-w-0 py-1.5 px-2.5 bg-surface-base border border-surface-overlay rounded-sm text-text-primary font-body text-body-sm outline-none transition-colors duration-150 ease-out-quart placeholder:text-text-muted focus:border-accent-action";
 const monoInputClass =
-  "w-full py-1.5 px-2.5 bg-surface-base border border-surface-overlay rounded-sm text-text-primary font-mono text-mono outline-none transition-colors duration-150 ease-out-quart placeholder:text-text-muted focus:border-accent-action";
+  "w-full min-w-0 py-1.5 px-2.5 bg-surface-base border border-surface-overlay rounded-sm text-text-primary font-mono text-mono outline-none transition-colors duration-150 ease-out-quart placeholder:text-text-muted focus:border-accent-action";
 
 function draftFromServer(server: McpServer): ServerDraft {
   const commandLine =
@@ -115,20 +116,20 @@ export function McpSettingsPanel() {
   }
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex min-w-0 flex-col gap-5">
       {error && (
-        <div className="rounded-md border border-status-error bg-surface-base px-3 py-2 text-body-sm text-status-error">
+        <div className="rounded-md border border-status-error bg-surface-base px-3 py-2 text-body-sm text-status-error [overflow-wrap:anywhere]">
           {error}
         </div>
       )}
 
       {builtInServers.length > 0 && (
-        <section className="grid gap-3">
+        <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
           <SectionHeading
             title="Built-in"
-            detail={loading ? "Loading" : `${builtInServers.length} available`}
+            detail={loading ? "Loading" : `${formatCount(builtInServers.length)} available`}
           />
-          <div className="grid gap-2">
+          <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
             {builtInServers.map((server) => (
               <ServerRow
                 key={server.id}
@@ -142,9 +143,12 @@ export function McpSettingsPanel() {
         </section>
       )}
 
-      <section className="grid gap-3">
-        <div className="flex items-center justify-between gap-3">
-          <SectionHeading title="Servers" detail={`${customServers.length} configured`} />
+      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <SectionHeading
+            title="Servers"
+            detail={`${formatCount(customServers.length)} configured`}
+          />
           <Button
             type="button"
             size="sm"
@@ -281,16 +285,19 @@ function ImportSection({
   }
 
   return (
-    <section className="grid gap-3">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
       <SectionHeading title="Import" detail="Claude, Cursor, OpenCode, VS Code configs" />
-      <div className="grid gap-2">
-        <div className="flex gap-2">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
+        <div className="flex flex-wrap sm:flex-nowrap gap-2">
           <input
-            className={monoInputClass}
+            className={`${monoInputClass} flex-1`}
             value={importPath}
             onChange={(event) => setImportPath(event.target.value)}
             placeholder="/path/to/mcp-config.json"
             aria-label="MCP config import path"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
           />
           <Button
             type="button"
@@ -315,13 +322,18 @@ function ImportSection({
         </div>
 
         {lastImportSummary && (
-          <div className="text-caption text-status-success">{lastImportSummary}</div>
+          <div className="text-caption text-status-success [overflow-wrap:anywhere]">
+            {lastImportSummary}
+          </div>
         )}
 
         {importPreview && (
-          <div className="grid gap-2 rounded-md border border-surface-overlay p-3">
+          <div className="grid grid-cols-[minmax(0,1fr)] gap-2 rounded-md border border-surface-overlay p-3">
             {importPreview.warnings.map((warning) => (
-              <div key={warning} className="text-caption text-status-warning">
+              <div
+                key={warning}
+                className="text-caption text-status-warning [overflow-wrap:anywhere]"
+              >
                 {warning}
               </div>
             ))}
@@ -331,35 +343,39 @@ function ImportSection({
               return (
                 <label
                   key={server.externalId}
-                  className="grid gap-2 rounded-sm border border-surface-overlay bg-surface-base p-2"
+                  className="grid grid-cols-[minmax(0,1fr)] gap-2 rounded-sm border border-surface-overlay bg-surface-base p-2"
                 >
-                  <span className="flex items-start justify-between gap-3">
-                    <span className="flex items-center gap-2">
+                  <span className="flex flex-wrap items-start justify-between gap-2">
+                    <span className="flex min-w-0 flex-1 items-center gap-2">
                       <input
                         type="checkbox"
+                        className="shrink-0"
                         checked={selected}
                         onChange={(event) => toggleImport(server.externalId, event.target.checked)}
                         aria-label={`Select ${server.name}`}
                       />
-                      <span className="font-body text-body-sm font-medium text-text-primary">
+                      <span className="min-w-0 font-body text-body-sm font-medium text-text-primary [overflow-wrap:anywhere]">
                         {server.name}
                       </span>
                     </span>
-                    <span className="font-mono text-caption text-text-muted">
+                    <span className="shrink-0 font-mono text-caption text-text-muted">
                       {server.proposed.transport ?? "stdio"}
                       {server.matchedServerId ? " - match" : " - new"}
                     </span>
                   </span>
 
-                  <span className="font-mono text-caption text-text-muted">
+                  <span className="font-mono text-caption text-text-muted [overflow-wrap:anywhere]">
                     {server.proposed.url ??
                       `${server.proposed.command ?? ""} ${(server.proposed.args ?? []).join(" ")}`}
                   </span>
 
                   {server.fieldDiffs.length > 0 && (
-                    <span className="grid gap-1">
+                    <span className="grid grid-cols-[minmax(0,1fr)] gap-1">
                       {server.fieldDiffs.map((diff) => (
-                        <span key={diff.field} className="text-caption text-text-muted">
+                        <span
+                          key={diff.field}
+                          className="text-caption text-text-muted [overflow-wrap:anywhere]"
+                        >
                           {diff.field}: {diff.current ?? "(empty)"} -&gt;{" "}
                           {diff.incoming ?? "(empty)"}
                         </span>
@@ -368,7 +384,10 @@ function ImportSection({
                   )}
 
                   {server.warnings.map((warning) => (
-                    <span key={warning} className="text-caption text-status-warning">
+                    <span
+                      key={warning}
+                      className="text-caption text-status-warning [overflow-wrap:anywhere]"
+                    >
                       {warning}
                     </span>
                   ))}
@@ -444,20 +463,22 @@ function ServerDetails({
   const signedIn = server.transport === "http" && server.authStatus === "authorized";
 
   return (
-    <div className="min-w-0 grid gap-1">
+    <div className="min-w-0 flex-1 grid grid-cols-[minmax(0,1fr)] gap-1">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-body text-body-sm font-medium text-text-primary">
+        <span className="min-w-0 font-body text-body-sm font-medium text-text-primary [overflow-wrap:anywhere]">
           {server.displayName}
         </span>
-        <span className="rounded-sm bg-surface-overlay px-1.5 py-0.5 font-mono text-caption text-text-muted">
+        <span className="shrink-0 rounded-sm bg-surface-overlay px-1.5 py-0.5 font-mono text-caption text-text-muted">
           {server.transport}
         </span>
-        <span className={`font-mono text-caption ${statusColor(server)}`}>
+        <span className={`shrink-0 font-mono text-caption ${statusColor(server)}`}>
           {server.enabled ? healthLabel(server) : "disabled"}
         </span>
       </div>
       {server.description && (
-        <div className="text-body-sm text-text-muted">{server.description}</div>
+        <div className="text-body-sm text-text-muted [overflow-wrap:anywhere]">
+          {server.description}
+        </div>
       )}
       <div className="truncate font-mono text-caption text-text-muted">
         {server.transport === "http"
@@ -466,8 +487,10 @@ function ServerDetails({
       </div>
       {server.inventory.length > 0 && (
         <div className="text-caption text-text-muted">
-          {server.inventory.length} tools
-          {mutatingCount > 0 ? ` (${mutatingCount} need approval)` : ""}
+          {pluralizeCount(server.inventory.length, "tool")}
+          {mutatingCount > 0
+            ? ` (${formatCount(mutatingCount)} ${mutatingCount === 1 ? "needs" : "need"} approval)`
+            : ""}
         </div>
       )}
       {server.lastResolvedExecutablePath && (
@@ -507,16 +530,18 @@ function ServerNotices({
   return (
     <>
       {showLastError && (
-        <div className="text-caption text-status-warning">{server.lastErrorSummary}</div>
+        <div className="text-caption text-status-warning [overflow-wrap:anywhere]">
+          {server.lastErrorSummary}
+        </div>
       )}
       {server.kind === "custom" && !server.trusted && (
-        <div className="text-caption text-status-error">
+        <div className="text-caption text-status-error [overflow-wrap:anywhere]">
           Not approved — nothing will run until you approve it
           {server.trustRevokedReason ? ` (${labelize(server.trustRevokedReason)})` : ""}
         </div>
       )}
       {missingSecrets.length > 0 && (
-        <div className="text-caption text-status-warning">
+        <div className="text-caption text-status-warning [overflow-wrap:anywhere]">
           Missing secret values: {missingSecrets.join(", ")} — edit to fill them in.
         </div>
       )}
@@ -562,19 +587,43 @@ function OAuthControls({
   return null;
 }
 
+const TOOL_CHIP_PREVIEW_LIMIT = 12;
+
 function ToolChips({ inventory }: { inventory: McpServer["inventory"] }) {
+  const [expanded, setExpanded] = useState(false);
+  const visible = expanded ? inventory : inventory.slice(0, TOOL_CHIP_PREVIEW_LIMIT);
+  const hiddenCount = inventory.length - visible.length;
+
   return (
-    <div className="flex flex-wrap gap-1 pt-1">
-      {inventory.map((tool) => (
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 pt-1">
+      {visible.map((tool) => (
         <span
           key={tool.name}
-          className="rounded-sm border border-surface-overlay px-1.5 py-0.5 font-mono text-caption text-text-muted"
+          className="max-w-full truncate rounded-sm border border-surface-overlay px-1.5 py-0.5 font-mono text-caption text-text-muted"
           title={tool.description ?? tool.name}
         >
           {tool.name}
           {tool.readOnly ? "" : "*"}
         </span>
       ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          className="rounded-sm bg-surface-base px-1.5 py-0.5 font-mono text-caption text-text-secondary transition-[color,background-color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-[0.97] cursor-pointer"
+        >
+          +{formatCount(hiddenCount)} more
+        </button>
+      )}
+      {expanded && inventory.length > TOOL_CHIP_PREVIEW_LIMIT && (
+        <button
+          type="button"
+          onClick={() => setExpanded(false)}
+          className="rounded-sm bg-surface-base px-1.5 py-0.5 font-mono text-caption text-text-muted transition-[color,background-color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-[0.97] cursor-pointer"
+        >
+          Show less
+        </button>
+      )}
     </div>
   );
 }
@@ -604,7 +653,7 @@ function ServerRow({
 }) {
   return (
     <div className="rounded-md border border-surface-overlay bg-surface-elevated p-3">
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex min-w-0 items-start justify-between gap-3">
         <ServerDetails server={server} saving={saving} onSignIn={onSignIn} onSignOut={onSignOut} />
 
         <div className="flex shrink-0 flex-col items-end gap-2">
@@ -738,6 +787,9 @@ function PairRows({
           <input
             className={monoInputClass}
             value={entry.key}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             onChange={(event) => {
               // Secret-looking keys start out locked; the user can unlock.
               const key = event.target.value;
@@ -750,6 +802,9 @@ function PairRows({
             className={`${monoInputClass} ${entry.needsValue ? "border-status-warning" : ""}`}
             type={entry.secret ? "password" : "text"}
             autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={entry.value}
             onChange={(event) => update(entry.id, { value: event.target.value })}
             placeholder={
@@ -839,6 +894,9 @@ function CustomServerEditor({
         <textarea
           className={`${monoInputClass} min-h-[52px] resize-y`}
           value={draft.sourceText}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           onChange={(event) => onChange(applySourceText(draft, event.target.value))}
           placeholder={
             "https://api.mobbin.com/mcp\nor npx -y @modelcontextprotocol/server-everything\nor a JSON config from Claude / Cursor / OpenCode / VS Code"
@@ -869,7 +927,11 @@ function CustomServerEditor({
           URL
           <input
             className={monoInputClass}
+            type="url"
             value={draft.url}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             onChange={(event) => onChange({ ...draft, url: event.target.value })}
             placeholder="https://api.mobbin.com/mcp"
           />
@@ -880,6 +942,9 @@ function CustomServerEditor({
           <input
             className={monoInputClass}
             value={draft.commandLine}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             onChange={(event) => onChange({ ...draft, commandLine: event.target.value })}
             placeholder="npx -y @modelcontextprotocol/server-everything"
           />
@@ -893,7 +958,9 @@ function CustomServerEditor({
       >
         <ChevronDown
           aria-hidden="true"
-          className={`size-4 transition-transform ${draft.showAdvanced ? "rotate-180" : ""}`}
+          className={`size-4 transition-transform duration-150 ease-out-quart ${
+            draft.showAdvanced ? "rotate-180" : ""
+          }`}
         />
         {draft.transport === "http" ? "Headers" : "Environment"}
       </button>

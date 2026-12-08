@@ -1,6 +1,7 @@
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { shortcutLabel } from "../hooks/useSessionShortcuts";
+import { formatCount, normalizeSingleLineText } from "../lib/format";
 import {
   ACTIVITY_LABELS,
   activityFor,
@@ -152,7 +153,7 @@ export function CommandPalette({
           id: `session-${session.id}`,
           group: "Sessions" as const,
           icon: session.id === activeSessionId ? "A" : "S",
-          label: session.title || "Untitled session",
+          label: normalizeSingleLineText(session.title) || "Untitled session",
           detail,
           keywords: `session conversation ${session.model} ${session.variant ?? ""} ${workspaceName ? workspaceName.toLowerCase() : ""} ${stateLabel.toLowerCase()}${activity?.needsYou ? " needs you" : ""}`,
           action: closeAfter(() => onSelectSession(session)),
@@ -164,8 +165,8 @@ export function CommandPalette({
       return {
         id: `workspace-${ws.id}`,
         group: "Workspaces" as const,
-        icon: "Folder",
-        label: ws.name,
+        icon: "W",
+        label: normalizeSingleLineText(ws.name) || "Untitled workspace",
         detail: ws.path,
         shortcut: isActive ? "Active" : undefined,
         keywords: `workspace folder ${ws.name} ${ws.path}`,
@@ -362,7 +363,8 @@ export function CommandPalette({
     () => allResults.filter((result) => includesQuery(result, query)),
     [allResults, query]
   );
-  const groupedResults = useMemo(() => groupResults(filteredResults), [filteredResults]);
+  const renderedResults = useMemo(() => filteredResults.slice(0, 60), [filteredResults]);
+  const groupedResults = useMemo(() => groupResults(renderedResults), [renderedResults]);
 
   useFocusTrap({
     active: open,
@@ -387,7 +389,7 @@ export function CommandPalette({
   if (!open) return null;
 
   const runActive = () => {
-    const result = filteredResults[activeIndex];
+    const result = renderedResults[activeIndex];
     if (!result) return;
     result.action();
   };
@@ -408,7 +410,7 @@ export function CommandPalette({
           if (event.key === "ArrowDown") {
             event.preventDefault();
             setActiveIndex((current) =>
-              Math.min(current + 1, Math.max(filteredResults.length - 1, 0))
+              Math.min(current + 1, Math.max(renderedResults.length - 1, 0))
             );
             return;
           }
@@ -431,6 +433,10 @@ export function CommandPalette({
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Search workspaces, sessions, settings, models, commands"
             aria-label="Search commands"
+            enterKeyHint="search"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
           />
         </div>
 
@@ -466,11 +472,17 @@ export function CommandPalette({
                         {result.icon}
                       </span>
                       <span className="min-w-0">
-                        <span className="block truncate text-body-sm font-medium text-text-primary">
+                        <span
+                          className="block truncate text-body-sm font-medium text-text-primary"
+                          dir="auto"
+                        >
                           {result.label}
                         </span>
                         {result.detail && (
-                          <span className="block truncate font-mono text-caption text-text-muted">
+                          <span
+                            className="block truncate font-mono text-caption text-text-muted"
+                            dir="auto"
+                          >
                             {result.detail}
                           </span>
                         )}
@@ -486,6 +498,12 @@ export function CommandPalette({
               </div>
             </section>
           ))}
+          {filteredResults.length > renderedResults.length && (
+            <div className="px-3 py-2 text-center font-mono text-caption text-text-muted">
+              Showing {formatCount(renderedResults.length)} of {formatCount(filteredResults.length)}{" "}
+              matches — type to filter
+            </div>
+          )}
         </div>
       </div>
     </>

@@ -202,7 +202,9 @@ function AppShellContent() {
 
   const openSettings = useCallback((tab: SettingsTab = "models") => {
     if (creatingTaskRef.current) return;
-    setSettingsInitialTab(tab);
+    const validTab: SettingsTab =
+      tab === "general" || tab === "models" || tab === "data" ? tab : "models";
+    setSettingsInitialTab(validTab);
     setSettingsOpen(true);
   }, []);
 
@@ -239,6 +241,7 @@ function AppShellContent() {
   } = useAutonomyPolicy();
 
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const sessionLoadGenerationRef = useRef(0);
   const [archivedSessions, setArchivedSessions] = useState<Session[]>([]);
   const [showArchivedSessions, setShowArchivedSessions] = useState(false);
@@ -318,6 +321,15 @@ function AppShellContent() {
 
   const selectTask = (target: Session) => {
     if (creatingTaskRef.current) return;
+    if (target.provider && target.model) {
+      const targetSelection = {
+        provider: target.provider,
+        model: target.model,
+        variant: target.variant ?? null,
+      };
+      setSelectedModel(targetSelection);
+      selectedModelRef.current = targetSelection;
+    }
     setOverviewOpen(false);
     if (window.innerWidth < 1000) setTaskRailCollapsed(true);
     void session.handleSessionSelect(target);
@@ -500,14 +512,25 @@ function AppShellContent() {
       }
     };
 
-    void loadWorkspaceSessions().catch((error) => {
-      if (!cancelled) showError(`Failed to load session history: ${error}`);
-    });
+    void loadWorkspaceSessions()
+      .catch((error) => {
+        if (!cancelled) showError(`Failed to load session history: ${error}`);
+      })
+      .finally(() => {
+        if (!cancelled && !workspacesLoading) setSessionsLoaded(true);
+      });
 
     return () => {
       cancelled = true;
     };
-  }, [activeWorkspace?.id, applySessionHistory, loadArchiveMeta, showError, workspaces]);
+  }, [
+    activeWorkspace?.id,
+    applySessionHistory,
+    loadArchiveMeta,
+    showError,
+    workspaces,
+    workspacesLoading,
+  ]);
 
   const reloadArchiveData = useCallback(async () => {
     const ids = workspaces.map((item) => item.id);
@@ -1073,6 +1096,22 @@ function AppShellContent() {
   useEffect(() => {
     document.documentElement.dataset.theme = resolvedTheme;
     document.documentElement.dataset.themePreference = themePreference;
+    document.documentElement.style.colorScheme = resolvedTheme;
+
+    const themeColors = { dark: "#131418", light: "#f9fafc" } as const;
+    const activeColor = themeColors[resolvedTheme];
+    const darkMeta = document.querySelector<HTMLMetaElement>(
+      'meta[name="theme-color"][media*="dark"]'
+    );
+    const lightMeta = document.querySelector<HTMLMetaElement>(
+      'meta[name="theme-color"][media*="light"]'
+    );
+    if (darkMeta) {
+      darkMeta.content = themePreference === "system" ? themeColors.dark : activeColor;
+    }
+    if (lightMeta) {
+      lightMeta.content = themePreference === "system" ? themeColors.light : activeColor;
+    }
   }, [resolvedTheme, themePreference]);
 
   useEffect(() => {
@@ -1105,6 +1144,7 @@ function AppShellContent() {
     >
       <TopBar
         workspace={activeWorkspace ?? { id: "", name: "No workspace", path: "", sessionCount: 0 }}
+        workspaceLoading={workspacesLoading && !activeWorkspace}
         gitContext={gitContext}
         sessionTitle={sessionTitle}
         onSessionTitleChange={handleSessionTitleChange}
@@ -1189,6 +1229,7 @@ function AppShellContent() {
                 activityBySession={activityBySession}
                 liveTurnsBySession={liveTurns}
                 workspaces={workspaces}
+                loading={workspacesLoading || !sessionsLoaded}
                 onSelect={selectTask}
                 onPrefetchSession={session.prefetchSession}
                 onNewTask={newTask}

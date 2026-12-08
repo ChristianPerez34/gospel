@@ -1,3 +1,4 @@
+import { formatCount, pluralizeCount } from "./lib/format";
 import type {
   ActionCard,
   ActionCardField,
@@ -596,7 +597,11 @@ function codeReviewScopeCard(activity: ToolCallActivity): Partial<ActionCard> {
     target,
     detail: compactList([
       result?.target,
-      result?.files !== undefined ? `${result.files} files` : undefined,
+      result?.files !== undefined
+        ? typeof result.files === "number"
+          ? pluralizeCount(result.files, "file")
+          : `${result.files} files`
+        : undefined,
     ]),
     sections,
   };
@@ -612,7 +617,11 @@ function codeReviewPlanCard(activity: ToolCallActivity): Partial<ActionCard> {
     return {
       primary: label,
       secondary: displayValue(record.rationale),
-      meta: fileCount ? `${fileCount} files` : undefined,
+      meta: fileCount
+        ? Number.isFinite(Number(fileCount))
+          ? pluralizeCount(Number(fileCount), "file")
+          : `${fileCount} files`
+        : undefined,
     };
   });
   const target = displayValue(args?.target);
@@ -633,7 +642,7 @@ function codeReviewPlanCard(activity: ToolCallActivity): Partial<ActionCard> {
   return {
     target,
     detail: compactList([
-      specialists.length > 0 ? `${specialists.length} specialists` : undefined,
+      specialists.length > 0 ? pluralizeCount(specialists.length, "specialist") : undefined,
       result?.summary ?? args?.target,
     ]),
     sections,
@@ -680,7 +689,7 @@ function codeReviewSpecialistCard(activity: ToolCallActivity): Partial<ActionCar
       result?.error
         ? "failed"
         : findingsCount !== undefined
-          ? `${findingsCount} findings`
+          ? `${typeof findingsCount === "number" ? formatCount(findingsCount) : findingsCount} findings`
           : undefined,
     ]),
     sections,
@@ -710,7 +719,9 @@ function codeReviewSynthesizeCard(activity: ToolCallActivity): Partial<ActionCar
     target: verdict,
     detail: compactList([
       verdict,
-      result?.findings !== undefined ? `${result.findings} findings` : undefined,
+      result?.findings !== undefined
+        ? `${typeof result.findings === "number" ? formatCount(result.findings) : result.findings} findings`
+        : undefined,
     ]),
     sections,
   };

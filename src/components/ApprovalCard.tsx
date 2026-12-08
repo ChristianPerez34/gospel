@@ -154,9 +154,9 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
         <div
           className={`${
             expanded ? "max-h-none" : "max-h-48"
-          } overflow-y-auto overflow-x-hidden break-words [overflow-wrap:anywhere] whitespace-pre-wrap select-text ${
+          } overflow-y-auto overflow-x-hidden overscroll-contain break-words [overflow-wrap:anywhere] whitespace-pre-wrap select-text ${
             isLongSummary ? "pr-14" : "pr-7"
-          } font-mono text-mono transition-[max-height] duration-200 ease-out`}
+          } font-mono text-mono`}
           title={block.summary}
         >
           {block.summary}
@@ -181,7 +181,7 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
           <button
             type="button"
             onClick={copySummary}
-            className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-0 transition-[color,background-color,opacity,transform] duration-150 ease-out hover:bg-surface-overlay hover:text-text-primary focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
+            className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-0 [@media(hover:none)]:opacity-80 transition-[color,background-color,opacity,transform] duration-150 ease-out hover:bg-surface-overlay hover:text-text-primary focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
             title={copied ? "Copied" : "Copy command"}
             aria-label={copied ? "Copied" : "Copy command"}
           >
@@ -194,7 +194,9 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
         </div>
       </div>
 
-      <p className="m-0 text-body-sm text-text-secondary">{block.reason}</p>
+      <p className="m-0 text-body-sm text-text-secondary [overflow-wrap:anywhere]">
+        {block.reason}
+      </p>
 
       {isPending && (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">

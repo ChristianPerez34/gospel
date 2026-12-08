@@ -111,18 +111,20 @@ function isNearBottom(element: HTMLElement) {
  * first transcript page loads. */
 function HistorySkeleton() {
   return (
-    <div className="flex flex-col gap-5" data-testid="chat-history-skeleton" aria-hidden="true">
-      <div className="flex items-start gap-2.5 animate-pulse motion-reduce:animate-none">
-        <span className="w-[22px] h-[22px] rounded-[6px] bg-surface-overlay shrink-0" />
-        <span className="h-3.5 mt-1 rounded-[6px] bg-surface-elevated border border-surface-overlay w-[58%]" />
+    <div className="flex flex-col gap-6" data-testid="chat-history-skeleton" aria-hidden="true">
+      <div className="flex flex-col gap-2 max-w-[680px] w-full animate-pulse motion-reduce:animate-none">
+        <div className="flex items-center gap-2">
+          <span className="w-[22px] h-[22px] rounded-full bg-surface-overlay shrink-0" />
+          <span className="h-3.5 w-16 rounded bg-surface-overlay" />
+        </div>
+        <div className="ml-[30px] h-12 rounded-lg bg-surface-elevated border border-surface-overlay w-[72%]" />
       </div>
-      <div className="flex items-start gap-2.5 animate-pulse motion-reduce:animate-none [animation-delay:0.15s]">
-        <span className="w-[22px] h-[22px] rounded-[6px] bg-surface-overlay shrink-0" />
-        <span className="h-3.5 mt-1 rounded-[6px] bg-surface-elevated border border-surface-overlay w-[42%]" />
-      </div>
-      <div className="flex items-start gap-2.5 animate-pulse motion-reduce:animate-none [animation-delay:0.3s]">
-        <span className="w-[22px] h-[22px] rounded-[6px] bg-surface-overlay shrink-0" />
-        <span className="h-3.5 mt-1 rounded-[6px] bg-surface-elevated border border-surface-overlay w-[34%]" />
+      <div className="flex flex-col gap-2 max-w-[680px] w-full animate-pulse motion-reduce:animate-none [animation-delay:0.15s]">
+        <div className="flex items-center gap-2">
+          <span className="w-[22px] h-[22px] rounded-[6px] bg-surface-overlay shrink-0" />
+          <span className="h-3.5 w-20 rounded bg-surface-overlay" />
+        </div>
+        <div className="ml-[30px] h-24 rounded-lg bg-surface-base border border-surface-overlay w-[88%]" />
       </div>
     </div>
   );
@@ -173,12 +175,12 @@ function EarlierHistorySentinel({
 function ErrorBlock({ message }: { message: string }) {
   return (
     <div
-      className="agent-error-card ml-16 rounded-lg border border-status-error bg-surface-elevated px-3 py-3"
+      className="agent-error-card ml-16 min-w-0 max-w-[680px] rounded-lg border border-status-error bg-surface-elevated px-3 py-3 [overflow-wrap:anywhere]"
       role="alert"
     >
-      <div className="flex items-start gap-2 text-body-sm text-text-primary">
+      <div className="flex min-w-0 items-start gap-2 text-body-sm text-text-primary">
         <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-status-error" aria-hidden="true" />
-        <span>{message}</span>
+        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{message}</span>
       </div>
     </div>
   );
@@ -291,7 +293,7 @@ function AgentTextBlock({ block, live }: { block: TextTurnBlock; live: boolean }
   if (!block.text) return null;
 
   return (
-    <div className="agent-text-block ml-16 w-[calc(100%-3.25rem)] max-w-[680px] rounded-lg border border-surface-overlay bg-surface-base px-3 py-3 text-body leading-relaxed text-text-primary break-words prose">
+    <div className="agent-text-block ml-16 w-[calc(100%-3.25rem)] min-w-0 max-w-[680px] rounded-lg border border-surface-overlay bg-surface-base px-3 py-3 text-body leading-relaxed text-text-primary [overflow-wrap:anywhere] prose">
       <Streamdown animated={live} plugins={{ code: codePlugin }} linkSafety={linkSafety}>
         {block.text}
       </Streamdown>
@@ -303,7 +305,7 @@ function ReasoningBlock({ block }: { block: ReasoningTurnBlock }) {
   if (!block.text) return null;
   return (
     <div
-      className="agent-reasoning-block ml-16 w-[calc(100%-3.25rem)] max-w-[680px] rounded-md border border-dashed border-surface-overlay bg-surface-base/40 px-3 py-2 text-caption text-text-muted font-mono whitespace-pre-wrap break-words"
+      className="agent-reasoning-block ml-16 w-[calc(100%-3.25rem)] min-w-0 max-w-[680px] rounded-md border border-dashed border-surface-overlay bg-surface-base/40 px-3 py-2 text-caption text-text-muted font-mono whitespace-pre-wrap [overflow-wrap:anywhere]"
       data-testid={`agent-reasoning-${block.id}`}
       aria-live="polite"
     >
@@ -496,7 +498,12 @@ export function ChatView({
           <p className="text-body-sm text-text-secondary">
             Send a message to get started. Your other tasks can keep running.
           </p>
-          <p className="font-mono text-mono text-text-muted">{workspacePath}</p>
+          <p
+            className="max-w-full px-4 text-center font-mono text-mono text-text-muted [overflow-wrap:anywhere]"
+            dir="auto"
+          >
+            {workspacePath}
+          </p>
         </div>
       </main>
     );
