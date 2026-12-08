@@ -20,10 +20,45 @@ architecture instead of reimplementing CDP automation:
 - `browser_snapshot` (read-only) — page outline with refs.
 - `browser_act` (approval) — escape hatch: `click/fill/type/press/select/
   hover/drag/scroll/wait_for/screenshot/eval/tabs/handoff/...`.
+- `browser_profile_status` (read-only) — Gospel's own managed profile
+  (spike probe; does not launch anything).
 
 `browser_act` intentionally covers the long tail so Gospel never tracks
 browse's full tool list. Add a typed tool only when `act` measurably
 confuses the model.
+
+## Bridges (no Gospel hosting)
+
+Settings > MCP > "Real browser" offers one-click presets that ride the
+normal add flow (create + trust + enable). Nothing here is hosted by us:
+
+- **Real browser via Playwright** (Microsoft): `npx -y
+  @playwright/mcp@latest --extension` + optional
+  `PLAYWRIGHT_MCP_EXTENSION_TOKEN` secret (skips per-connection approval;
+  without it, approve the tab in the browser on first connect). Needs the
+  Playwright MCP Bridge extension in the target profile.
+- **Real browser via Chrome DevTools** (Google): `npx -y
+  chrome-devtools-mcp@latest --autoConnect --no-usage-statistics
+  --no-performance-crux`. Needs Chrome 144+ with remote debugging enabled
+  at `chrome://inspect/#remote-debugging`; Chrome asks once per
+  connection.
+
+Both surface as `mcp_*` tools under the existing approval rules
+(`readOnlyHint` tools run directly, the rest ask).
+
+## Managed profile (in-house spike)
+
+Gospel can own a separate Chrome profile instead of touching the everyday
+one: `~/.local/share/gospel/browser-profile` (`GOSPEL_BROWSER_PROFILE`
+overrides; `GOSPEL_BROWSER_CHROME` pins the binary;
+`GOSPEL_BROWSER_HEADED=1` keeps a visible window for the one-time login).
+
+`src-tauri/src/browser_profile.rs` proves the mechanics against a real
+Chrome: free-port pick, headless launch, `/json/version` probe,
+`/json/list` page-tab filter, `PUT /json/new` tab open. Wired today only
+as the read-only `browser_profile_status` probe; auto-launch +
+WebSocket-backed snapshot/act (needs a CDP socket crate) are the next
+steps, gated on command approval like `browser_navigate`.
 
 ## Setup (tell the user once)
 

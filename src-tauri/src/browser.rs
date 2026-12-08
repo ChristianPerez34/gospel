@@ -39,6 +39,8 @@ Gospel can see and drive the user's real browser (tabs, logins, extensions) thro
 - `browser_navigate` — open a URL in a new background tab; returns its `tab` id. Ask-mode approval required.
 - `browser_snapshot` — compact page outline with refs (`e12`) for acting. Needs `tab`. Read-only.
 - `browser_act` — escape hatch for everything else: `click`, `fill`, `type`, `press`, `select`, `hover`, `drag`, `scroll`, `wait_for`, `screenshot`, `eval`, `tabs`, `handoff`, etc. Pass `tool`, `tab` when the tool needs one, and `arguments`. Ask-mode approval required (one rule for all).
+- `browser_profile_status` — Gospel's own managed browser profile (separate Chrome profile, never your everyday tabs). Read-only probe.
+- No relay? Settings > MCP offers one-click Playwright / Chrome DevTools bridges to the real browser (same approval rules); their tools appear as `mcp_*`.
 
 ### Guidance
 

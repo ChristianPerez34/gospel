@@ -94,4 +94,52 @@ describe("McpSettingsPanel", () => {
       expect(screen.getByText("Connection timed out")).toBeTruthy();
     });
   });
+
+  it("adds the Playwright bridge preset through the normal add flow", async () => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_mcp_servers") return [];
+      if (cmd === "create_mcp_server") {
+        const request = args?.request as { displayName: string };
+        return sampleServer({ id: "preset-1", displayName: request.displayName });
+      }
+      if (cmd === "trust_mcp_server" || cmd === "set_mcp_server_enabled") {
+        return sampleServer({ id: "preset-1", displayName: "Playwright browser" });
+      }
+      return undefined;
+    });
+
+    render(<McpSettingsPanel />);
+
+    const add = await screen.findByRole("button", { name: /add real browser via playwright/i });
+    add.click();
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "create_mcp_server",
+        expect.objectContaining({
+          request: expect.objectContaining({
+            displayName: "Playwright browser",
+            command: "npx",
+          }),
+        })
+      );
+    });
+  });
+
+  it("marks a preset as added when its server already exists", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_mcp_servers") {
+        return [sampleServer({ id: "preset-1", displayName: "Playwright browser" })];
+      }
+      return undefined;
+    });
+
+    render(<McpSettingsPanel />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /real browser via playwright added/i })
+      ).toBeTruthy();
+    });
+  });
 });

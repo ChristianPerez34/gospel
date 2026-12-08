@@ -8,6 +8,10 @@ mod agents;
 pub mod approval_broker;
 mod bounty;
 mod browser;
+/// Spike: managed-profile launch/probe live here until auto-launch approval
+/// wiring lands; the unused launch helpers are the next step, not dead code.
+#[allow(dead_code)]
+mod browser_profile;
 mod conversation;
 mod copilot_models;
 mod credential_failure;

@@ -1,6 +1,7 @@
 use crate::agents::{AgentDefinition, DEFAULT_MAX_TURNS};
 use crate::bounty::{BountyHttpTool, BountySignalTool};
 use crate::browser::{build_browser_tools, BROWSER_TOOLS_SYSTEM_PROMPT};
+use crate::browser_profile::build_browser_profile_tools;
 use crate::review::tools::{
     create_record_review_outcome_tool, create_run_multi_review_tool, create_run_review_tool,
     create_run_security_review_tool, REVIEW_TOOLS_SYSTEM_PROMPT,
@@ -429,6 +430,9 @@ pub fn resolve_harness_profile(
     // never tracks browse's full tool list. Add typed tools only when act
     // measurably confuses the model.
     tools.extend(build_browser_tools(command_approval));
+    // Managed-profile spike: one read-only probe. Auto-launch stays out
+    // until approval wiring lands.
+    tools.extend(build_browser_profile_tools());
     tools.extend(
         contributions
             .into_iter()
@@ -786,6 +790,7 @@ mod tests {
                 "browser_navigate",
                 "browser_snapshot",
                 "browser_act",
+                "browser_profile_status",
             ]);
         }
         names.into_iter().map(str::to_string).collect()
