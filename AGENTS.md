@@ -46,7 +46,7 @@ Gospel exposes three agent-facing tools for workspace command execution:
 - In Ask mode, mutating and destructive commands require one-time approval, and restricted commands fail without a prompt. Restricted commands are:
   - Recursive root deletion (e.g., `rm -rf /`, `rm -rf /*`, or long-form `rm --recursive /`)
   - Commands containing shell metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `<`, `>`, newline, carriage return, NUL) or secret-like path arguments
-  - Shell interpreters (`sh`, `bash`, `zsh`, `powershell`, etc.), `curl`, and low-level disk tools (`dd`, `mkfs`, `fdisk`, `parted`) invoked through `run_shell_command`
+  - Shell interpreters (`sh`, `bash`, `zsh`, `powershell`, etc.) and low-level disk tools (`dd`, `mkfs`, `fdisk`, `parted`) invoked through `run_shell_command`
   - `git push --force`, `git reset --hard`, `git clean`
   - `gh repo delete`, `gh auth token`
 - Ask mode can always-allow eligible workspace-scoped mutating commands. Workspace-escaping command calls require per-request approval.
