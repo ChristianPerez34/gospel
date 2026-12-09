@@ -206,13 +206,19 @@ const SENSITIVE_KEYS: &[&str] = &[
     "api_key",
     "apiKey",
     "api-key",
+    "apikey",
     "access_token",
     "accessToken",
     "refresh_token",
     "refreshToken",
     "password",
+    "passwd",
     "secret",
     "token",
+    "credential",
+    "credentials",
+    "authorization",
+    "cookie",
     "old_text",
     "new_text",
     "content",
@@ -421,17 +427,70 @@ fn app_data_dir() -> PathBuf {
         .join("gospel")
 }
 
+fn browser_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "text"
+        || key == "value"
+        || [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "credential",
+            "authorization",
+            "cookie",
+            "api_key",
+            "apikey",
+        ]
+        .iter()
+        .any(|needle| key.contains(needle))
+}
+
+fn redact_browser_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if browser_sensitive_key(key) {
+                    *child = serde_json::Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_browser_value(child);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                redact_browser_value(child);
+            }
+        }
+        serde_json::Value::String(text) => redact_sensitive(text),
+        _ => {}
+    }
+}
+
+/// Browser tool arguments can carry typed input in canonical `text`/`value`
+/// fields, plus credentials embedded in URLs or JavaScript strings.
+pub(crate) fn redacted_browser_arguments(arguments: &serde_json::Value) -> serde_json::Value {
+    let mut redacted = arguments.clone();
+    redact_browser_value(&mut redacted);
+    redacted
+}
+
 /// Tool arguments as they may be shown in the UI and transcripts: `source_edit`
-/// replacement text is redacted because it can carry large or sensitive snippets.
+/// replacement text and browser inputs are redacted because they can carry
+/// large or sensitive snippets.
 pub(crate) fn observable_tool_arguments(
     name: &str,
     arguments: &serde_json::Value,
 ) -> serde_json::Value {
+    let mut redacted = if name.starts_with("browser_") {
+        redacted_browser_arguments(arguments)
+    } else {
+        arguments.clone()
+    };
     if name != "source_edit" {
-        return arguments.clone();
+        return redacted;
     }
 
-    let mut redacted = arguments.clone();
     if let serde_json::Value::Object(map) = &mut redacted {
         if map.contains_key("old_text") {
             map.insert(
@@ -600,5 +659,56 @@ mod tests {
         let mut s2 = format!("authorization: Bearer  {generic_token}");
         redact_sensitive(&mut s2);
         assert_eq!(s2, "authorization: Bearer  [REDACTED]");
+    }
+    #[test]
+    fn observable_browser_arguments_redact_typed_input() {
+        let arguments = serde_json::json!({
+            "tool": "type",
+            "tab": 7,
+            "arguments": {
+                "selector": "#password",
+                "text": "hunter2"
+            }
+        });
+
+        let observed = observable_tool_arguments("browser_act", &arguments);
+
+        assert_eq!(observed["arguments"]["text"], "[REDACTED]");
+        assert_eq!(observed["arguments"]["selector"], "#password");
+        assert!(!serde_json::to_string(&observed)
+            .unwrap()
+            .contains("hunter2"));
+    }
+
+    #[test]
+    fn observable_browser_arguments_redact_fill_values_and_url_tokens() {
+        let arguments = serde_json::json!({
+            "tool": "fill",
+            "arguments": {
+                "fields": [{"selector": "#password", "value": "hunter2"}],
+                "url": "https://example.com/?access_token=secret-token"
+            }
+        });
+
+        let observed = observable_tool_arguments("browser_act", &arguments);
+
+        assert_eq!(observed["arguments"]["fields"][0]["value"], "[REDACTED]");
+        assert_eq!(observed["arguments"]["fields"][0]["selector"], "#password");
+        assert_eq!(
+            observed["arguments"]["url"],
+            "https://example.com/?access_token=[REDACTED]"
+        );
+        assert!(!serde_json::to_string(&observed)
+            .unwrap()
+            .contains("hunter2"));
+    }
+
+    #[test]
+    fn observable_non_browser_value_keys_are_not_redacted() {
+        let arguments = serde_json::json!({"value": "ordinary input"});
+
+        let observed = observable_tool_arguments("some_tool", &arguments);
+
+        assert_eq!(observed["value"], "ordinary input");
     }
 }

@@ -17,6 +17,7 @@ import {
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useMcpServers } from "../hooks/useMcpServers";
+import { BROWSER_PRESETS, presetRequest } from "../lib/browserPresets";
 import { formatCount, pluralizeCount } from "../lib/format";
 import {
   applySourceText,
@@ -143,6 +144,15 @@ export function McpSettingsPanel() {
         </section>
       )}
 
+      <BrowserPresetsSection
+        customServers={customServers}
+        loading={loading}
+        onAdd={(presetId) => {
+          const preset = BROWSER_PRESETS.find((item) => item.id === presetId);
+          if (preset) void addAndConnect(presetRequest(preset));
+        }}
+      />
+
       <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <SectionHeading
@@ -219,6 +229,59 @@ export function McpSettingsPanel() {
 }
 
 type McpHook = ReturnType<typeof useMcpServers>;
+
+function BrowserPresetsSection({
+  customServers,
+  loading,
+  onAdd,
+}: {
+  customServers: McpServer[];
+  loading: boolean;
+  onAdd: (presetId: (typeof BROWSER_PRESETS)[number]["id"]) => void;
+}) {
+  return (
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+      <SectionHeading
+        title="Real browser"
+        detail="One-click bridges to your logged-in browser — maintained by Microsoft and Google, not Gospel"
+      />
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
+        {BROWSER_PRESETS.map((preset) => {
+          const added = customServers.some(
+            (server) => server.displayName === preset.draft().displayName
+          );
+          return (
+            <div
+              key={preset.id}
+              className="rounded-md border border-surface-overlay bg-surface-elevated p-3"
+            >
+              <div className="flex min-w-0 items-start justify-between gap-3">
+                <div className="grid min-w-0 flex-1 gap-1">
+                  <div className="font-body text-body-sm font-medium text-text-primary">
+                    {preset.title}
+                  </div>
+                  <div className="text-body-sm text-text-muted">{preset.description}</div>
+                  <div className="text-caption text-text-muted">{preset.setupHint}</div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={added || loading}
+                  onClick={() => onAdd(preset.id)}
+                  aria-label={added ? `${preset.title} added` : `Add ${preset.title}`}
+                >
+                  <Plus aria-hidden="true" />
+                  {added ? "Added" : "Add"}
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
 
 function ImportSection({
   loading,
