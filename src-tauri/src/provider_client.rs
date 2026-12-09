@@ -102,10 +102,9 @@ pub(crate) async fn completion_model(
             )))
         }
         other => match crate::providers::custom_provider(other) {
-            Some(provider) => custom_openai_config(&provider.id, &provider.base_url, api_key)
-                .client()
-                .chat(model)
-                .into(),
+            Some(provider) => {
+                custom_completion_model(&provider, api_key, rig::rig_reqwest::shared(), model)
+            }
             None => return Err(ProviderClientError::Unsupported(other.to_string())),
         },
     };
@@ -136,6 +135,41 @@ pub(crate) fn custom_openai_config(
         .with_base_url(base_url)
         .with_auth(openai::wire::Auth::OptionalBearer)
         .with_route(openai::Route::Chat)
+}
+
+/// Routes custom OpenAI-compatible models that Rig's OpenAI catalog forbids from
+/// calling tools on Chat Completions to the Responses API; other models stay on
+/// Chat Completions.
+pub(crate) fn custom_openai_route(model: &str) -> openai::Route {
+    let id = model.to_ascii_lowercase();
+    let chat_tools_refused = rig::catalog::Catalog::builtin()
+        .resolve(&format!("openai/{id}"))
+        .ok()
+        .is_some_and(|resolved| match resolved.spec.compat.chat_tools {
+            Some(rig::catalog::ChatTools::Never) => true,
+            Some(rig::catalog::ChatTools::ReasoningOff) => {
+                resolved.spec.reasoning.can_disable() == Some(false)
+            }
+            Some(rig::catalog::ChatTools::Any) | Some(_) | None => false,
+        });
+    if chat_tools_refused {
+        openai::Route::Responses
+    } else {
+        openai::Route::Chat
+    }
+}
+
+fn custom_completion_model(
+    provider: &CustomProvider,
+    api_key: &str,
+    http: impl rig::http_client::HttpClientExt + 'static,
+    model: &str,
+) -> CompletionModel {
+    custom_openai_config(&provider.id, &provider.base_url, api_key)
+        .with_route(custom_openai_route(model))
+        .connect(http)
+        .completion(model)
+        .into()
 }
 
 /// Model entries for the model IDs the user typed in. Saving already normalized them.
@@ -650,6 +684,125 @@ mod tests {
             assert_eq!(body["stream"], true);
             assert!(body.get("stream_options").is_none());
         }
+    }
+
+    const RESPONSES_TOOL_TURN: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\",\"status\":\"completed\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[]}}\n\n",
+    );
+    const RESPONSES_FINAL_TURN: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"Done\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done\",\"annotations\":[]}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"output\":[]}}\n\n",
+    );
+
+    #[test]
+    fn custom_openai_route_uses_responses_for_responses_only_openai_models() {
+        for model in [
+            "gpt-6.1-terra",
+            "GPT-6.1-Terra",
+            "gpt-6.1-terra-2026-10-26",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+        ] {
+            assert_eq!(
+                custom_openai_route(model),
+                openai::Route::Responses,
+                "{model}"
+            );
+        }
+
+        for model in [
+            "gpt-4o",
+            "gpt-5.2",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "llama-3",
+            "openai/gpt-6.1-terra",
+            "",
+        ] {
+            assert_eq!(custom_openai_route(model), openai::Route::Chat, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_provider_routes_gpt_6_1_terra_with_tools_via_responses_api() {
+        let provider = crate::providers::CustomProvider {
+            id: "custom_test".into(),
+            name: "Gateway".into(),
+            base_url: "https://example.test/v1".into(),
+            models: vec!["gpt-6.1-terra".into()],
+        };
+
+        {
+            let _lock = crate::keychain::lock_config_home();
+            let _registry =
+                crate::providers::RegisteredCustomProviders::new(vec![provider.clone()]);
+            let built = completion_model("custom_test", "gpt-6.1-terra", "token", Some("session"))
+                .await
+                .unwrap();
+            assert_eq!(built.name(), "custom_test");
+            assert_eq!(built.id(), Some("gpt-6.1-terra"));
+        }
+
+        let first_http = sse_replies(&[RESPONSES_TOOL_TURN, RESPONSES_FINAL_TURN]);
+        let model: CompletionModel =
+            custom_completion_model(&provider, "token", first_http.clone(), "gpt-6.1-terra");
+        let first = crate::agent_runtime::run(lookup_run(model, "Look it up", vec![]), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first.full_response, "Done");
+
+        let requests = first_http.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].uri, "https://example.test/v1/responses");
+        let first_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(first_body["model"], "gpt-6.1-terra");
+        assert_eq!(first_body["tools"][0]["type"], "function");
+        assert_eq!(first_body["tools"][0]["name"], "lookup");
+        let second_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(second_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "function_call_output" && item["call_id"] == "call_1"));
+
+        let stored = serde_json::to_string(&first.history.unwrap()).unwrap();
+        let restored = crate::conversation::parse_model_history(&stored).unwrap();
+
+        let second_http = sse_replies(&[RESPONSES_FINAL_TURN]);
+        let model: CompletionModel =
+            custom_completion_model(&provider, "token", second_http.clone(), "gpt-6.1-terra");
+        crate::agent_runtime::run(lookup_run(model, "And again", restored), |_| {})
+            .await
+            .unwrap();
+
+        let replay_requests = second_http.requests();
+        assert_eq!(replay_requests[0].uri, "https://example.test/v1/responses");
+        let replay_body: serde_json::Value =
+            serde_json::from_slice(&replay_requests[0].body).unwrap();
+        let input = replay_body["input"].as_array().unwrap();
+        let call = input
+            .iter()
+            .position(|item| {
+                item["type"] == "function_call"
+                    && item["call_id"] == "call_1"
+                    && item["name"] == "lookup"
+            })
+            .expect("the stored Responses tool call is replayed");
+        let output = input
+            .iter()
+            .position(|item| item["type"] == "function_call_output" && item["call_id"] == "call_1")
+            .expect("the stored Responses tool output is replayed");
+        let prompt = input.len() - 1;
+        assert!(call < output && output < prompt);
+        assert_eq!(input[prompt]["role"], "user");
+        assert!(input[prompt].to_string().contains("And again"));
     }
 
     fn header_value(headers: &HeaderMap, name: impl reqwest::header::AsHeaderName) -> String {
