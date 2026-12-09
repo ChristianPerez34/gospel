@@ -42,6 +42,7 @@ pub async fn start_provider_oauth(
         "grok" => start_grok(app).await,
         "factory_droid" => start_factory_droid(app).await,
         "devin" => start_devin(app).await,
+        "gemini_cli" => start_gemini(app).await,
         other => Err(format!("Provider {} does not support OAuth", other)),
     }
 }
@@ -194,6 +195,47 @@ fn start_devin(
                 async move {
                     crate::acp::devin::authenticate_browser(move |challenge| on_prompt(challenge))
                         .await
+                }
+            })
+        })
+        .await
+    })
+}
+
+fn start_gemini(
+    app: tauri::AppHandle,
+) -> Pin<Box<dyn Future<Output = Result<OauthChallenge, String>> + Send>> {
+    Box::pin(async move {
+        let browser_app = app.clone();
+        start_registered_oauth_flow(app, "gemini_cli", "Gemini CLI", move |on_prompt| {
+            if crate::acp::gemini::resolve_gemini_binary().is_none() {
+                return Err(
+                    "Gemini CLI (`gemini`) was not found on PATH. Install with `npm install -g @google/gemini-cli` or set GOSPEL_GEMINI_PATH."
+                        .to_string(),
+                );
+            }
+            let browser_app = browser_app.clone();
+            Ok(move || {
+                let on_prompt = Arc::clone(&on_prompt);
+                let browser_app = browser_app.clone();
+                async move {
+                    crate::acp::gemini::authenticate_browser(move |challenge| {
+                        let mapped = match challenge {
+                            OauthChallenge::Browser { authorize_url, .. } => {
+                                let browser_launched = browser_app
+                                    .opener()
+                                    .open_url(&authorize_url, None::<String>)
+                                    .is_ok();
+                                OauthChallenge::Browser {
+                                    authorize_url,
+                                    browser_launched,
+                                }
+                            }
+                            other => other,
+                        };
+                        on_prompt(mapped);
+                    })
+                    .await
                 }
             })
         })

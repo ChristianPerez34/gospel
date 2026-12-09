@@ -732,6 +732,30 @@ async fn set_config_option_if_needed(
     }
 }
 
+async fn set_gemini_mode(connection: &ConnectionTo<Agent>, session_id: &str, mode_id: &str) {
+    let params = serde_json::json!({ "sessionId": session_id, "modeId": mode_id });
+    if let Ok(msg) = UntypedMessage::new("session/set_mode", &params) {
+        let _ = with_timeout(
+            "session/set_mode",
+            SESSION_OP_TIMEOUT,
+            connection.send_request(msg).block_task(),
+        )
+        .await;
+    }
+}
+
+async fn set_gemini_model(connection: &ConnectionTo<Agent>, session_id: &str, model_id: &str) {
+    let params = serde_json::json!({ "sessionId": session_id, "modelId": model_id });
+    if let Ok(msg) = UntypedMessage::new("session/set_model", &params) {
+        let _ = with_timeout(
+            "session/set_model",
+            SESSION_OP_TIMEOUT,
+            connection.send_request(msg).block_task(),
+        )
+        .await;
+    }
+}
+
 async fn apply_session_config(
     connection: &ConnectionTo<Agent>,
     session_id: &str,
@@ -741,6 +765,15 @@ async fn apply_session_config(
     setup: &DialectSessionSetup,
     backend: super::AcpBackend,
 ) {
+    // Gemini speaks `session/set_mode` + `session/set_model` (no configOptions).
+    if backend == super::AcpBackend::GeminiCli {
+        let (_, desired_mode) = backend.desired_permission_config(source_edit_allowed);
+        set_gemini_mode(connection, session_id, desired_mode).await;
+        if !model.trim().is_empty() {
+            set_gemini_model(connection, session_id, model.trim()).await;
+        }
+        return;
+    }
     let (permission_key, desired_permission) =
         backend.desired_permission_config(source_edit_allowed);
     if let Some(permission_opt) = setup.config_option(permission_key) {

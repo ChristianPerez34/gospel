@@ -115,6 +115,7 @@ pub enum ModelFetchKind {
     CustomOpenCodeGo,
     AcpFactoryDroid,
     AcpDevin,
+    AcpGeminiCli,
     StaticHardcoded,
 }
 
@@ -251,6 +252,18 @@ pub const CREDENTIALED_PROVIDERS: &[CredentialedProviderRegistration] = &[
             delete_session: clear_devin_cached_auth,
         }),
     },
+    CredentialedProviderRegistration {
+        id: crate::acp::gemini::GEMINI_CLI_PROVIDER_ID,
+        display_name: "Gemini CLI",
+        auth_kind: ProviderAuthKind::Oauth,
+        model_fetch: ModelFetchKind::AcpGeminiCli,
+        model_cache_scope: ModelCacheScope::Shared,
+        oauth: Some(OauthProviderHooks {
+            auth_complete_event: "gemini-cli-auth-complete",
+            has_session: crate::acp::gemini::is_credentialed_sync,
+            delete_session: clear_gemini_cached_auth,
+        }),
+    },
 ];
 
 fn clear_factory_droid_cached_auth() -> Result<(), KeychainError> {
@@ -260,6 +273,11 @@ fn clear_factory_droid_cached_auth() -> Result<(), KeychainError> {
 
 fn clear_devin_cached_auth() -> Result<(), KeychainError> {
     crate::acp::devin::set_cached_authenticated(Some(false));
+    Ok(())
+}
+
+fn clear_gemini_cached_auth() -> Result<(), KeychainError> {
+    crate::acp::gemini::set_cached_authenticated(Some(false));
     Ok(())
 }
 
@@ -417,7 +435,8 @@ mod tests {
                 "mistral",
                 "opencode_go",
                 "factory_droid",
-                "devin"
+                "devin",
+                "gemini_cli"
             ]
         );
     }
@@ -431,7 +450,8 @@ mod tests {
                 "github_copilot",
                 "grok",
                 "factory_droid",
-                "devin"
+                "devin",
+                "gemini_cli"
             ]
         );
         for id in oauth_provider_ids() {
@@ -441,6 +461,7 @@ mod tests {
         }
         assert!(is_acp_provider("factory_droid"));
         assert!(is_acp_provider("devin"));
+        assert!(is_acp_provider("gemini_cli"));
         assert!(!is_acp_provider("chatgpt"));
     }
 
