@@ -362,6 +362,9 @@ static FACTORY_DROID_FALLBACK_MODELS: LazyLock<Vec<&'static str>> = LazyLock::ne
 static DEVIN_FALLBACK_MODELS: LazyLock<Vec<&'static str>> =
     LazyLock::new(|| crate::acp::devin::DEVIN_CURATED_MODELS.to_vec());
 
+static GEMINI_CLI_FALLBACK_MODELS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| crate::acp::gemini::GEMINI_CURATED_MODELS.to_vec());
+
 /// Models the signed-in ChatGPT account listed on its last fetch, which may
 /// include models newer than the bundled catalog.
 static LIVE_CHATGPT_MODELS: LazyLock<StdRwLock<HashSet<String>>> =
@@ -794,6 +797,7 @@ impl ModelRegistry {
             "opencode_go" => OPENCODE_GO_MODELS,
             "factory_droid" => FACTORY_DROID_FALLBACK_MODELS.as_slice(),
             "devin" => DEVIN_FALLBACK_MODELS.as_slice(),
+            "gemini_cli" => GEMINI_CLI_FALLBACK_MODELS.as_slice(),
             _ => &[],
         }
     }
@@ -1848,7 +1852,8 @@ mod tests {
                 "github_copilot",
                 "grok",
                 "factory_droid",
-                "devin"
+                "devin",
+                "gemini_cli"
             ]
         );
         assert_eq!(
@@ -1865,7 +1870,8 @@ mod tests {
                 "mistral",
                 "opencode_go",
                 "factory_droid",
-                "devin"
+                "devin",
+                "gemini_cli"
             ]
         );
         assert!(ModelRegistry::is_oauth_provider("chatgpt"));
@@ -1873,17 +1879,23 @@ mod tests {
         assert!(ModelRegistry::is_oauth_provider("grok"));
         assert!(ModelRegistry::is_oauth_provider("factory_droid"));
         assert!(ModelRegistry::is_oauth_provider("devin"));
+        assert!(ModelRegistry::is_oauth_provider("gemini_cli"));
         assert!(!ModelRegistry::is_oauth_provider("openai"));
         assert_eq!(ModelRegistry::provider_auth_type("chatgpt"), "oauth");
         assert_eq!(ModelRegistry::provider_auth_type("grok"), "oauth");
         assert_eq!(ModelRegistry::provider_auth_type("factory_droid"), "oauth");
         assert_eq!(ModelRegistry::provider_auth_type("devin"), "oauth");
+        assert_eq!(ModelRegistry::provider_auth_type("gemini_cli"), "oauth");
         assert_eq!(ModelRegistry::provider_auth_type("openai"), "api_key");
         assert_eq!(
             ModelRegistry::provider_display_name("factory_droid"),
             "Factory Droid"
         );
         assert_eq!(ModelRegistry::provider_display_name("devin"), "Devin");
+        assert_eq!(
+            ModelRegistry::provider_display_name("gemini_cli"),
+            "Gemini CLI"
+        );
         assert_eq!(
             ModelRegistry::provider_display_name("chatgpt"),
             "ChatGPT Plus/Pro"

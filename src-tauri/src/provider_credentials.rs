@@ -130,10 +130,11 @@ pub fn ensure_oauth_session(provider_id: &str) -> Result<(), CredentialError> {
 }
 
 pub fn store_api_key(provider_id: &str, api_key: &str) -> Result<(), CredentialError> {
-    // Factory Droid is OAuth-first (device pairing) but also accepts an
-    // optional FACTORY_API_KEY override, so its key may be stored alongside
-    // the OAuth session.
+    // Factory Droid (FACTORY_API_KEY) and Gemini CLI (GEMINI_API_KEY) are
+    // OAuth-first but accept an optional API-key override, so their keys may
+    // be stored alongside the OAuth session.
     if provider_id != crate::acp::droid::FACTORY_DROID_PROVIDER_ID
+        && provider_id != crate::acp::gemini::GEMINI_CLI_PROVIDER_ID
         && find_provider(provider_id).is_some_and(|entry| entry.auth_kind == ProviderAuthKind::Oauth)
     {
         return Err(CredentialError::ApiKeyStorageUnsupported(
