@@ -14,7 +14,9 @@ use std::time::Duration;
 use agent_client_protocol::{Error, ErrorCode};
 use serde_json::json;
 
-use super::client::{agent_config, connect, initialize_request, with_timeout, NoOpAcpHandler, AcpSessionHandler};
+use super::client::{
+    agent_config, connect, initialize_request, with_timeout, AcpSessionHandler, NoOpAcpHandler,
+};
 use super::dialect::{
     extract_auth_challenge_from_text, extract_auth_challenge_from_value, DialectAuthStatus,
     DialectSessionSetup, ExtractedAuthChallenge,
@@ -46,43 +48,154 @@ pub(crate) struct DroidCuratedModel {
 /// Curated model catalog from `droid exec --help` (v1.21.0), used as fallback
 /// before an online `session/new` listing succeeds or if live listing fails.
 pub(crate) const FACTORY_DROID_CURATED_MODELS: &[DroidCuratedModel] = &[
-    DroidCuratedModel { id: "auto", efforts: &[] },
-    DroidCuratedModel { id: "claude-opus-5-5", efforts: &["low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "claude-opus-5-5-fast", efforts: &["low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "claude-opus-5", efforts: &["off", "low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "claude-sonnet-5", efforts: &["off", "low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "claude-opus-4-8", efforts: &["off", "low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "claude-opus-4-7", efforts: &["off", "low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "claude-opus-4-6", efforts: &["off", "low", "medium", "high", "max"] },
-    DroidCuratedModel { id: "claude-sonnet-4-6", efforts: &["off", "low", "medium", "high", "max"] },
-    DroidCuratedModel { id: "claude-haiku-4-5-20251001", efforts: &["off", "low", "medium", "high"] },
-    DroidCuratedModel { id: "claude-fable-5.1", efforts: &["off", "low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "claude-fable-5", efforts: &["off", "low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "gpt-5.5", efforts: &["low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "gpt-5.5-pro", efforts: &["medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "gpt-5.4", efforts: &["low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "gpt-5.4-mini", efforts: &["low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "gpt-5.3-codex", efforts: &["low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "gpt-5.2", efforts: &["off", "low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "gemini-3.1-pro-preview", efforts: &["low", "medium", "high"] },
-    DroidCuratedModel { id: "gemini-3.8-flash", efforts: &["low", "medium", "high"] },
-    DroidCuratedModel { id: "gemini-3.7-flash", efforts: &["low", "medium", "high"] },
-    DroidCuratedModel { id: "gemini-3.5-flash", efforts: &["minimal", "low", "medium", "high"] },
-    DroidCuratedModel { id: "gemini-3-flash-preview", efforts: &["minimal", "low", "medium", "high"] },
-    DroidCuratedModel { id: "grok-4.7", efforts: &["low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "grok-4.6", efforts: &["low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "grok-4.5", efforts: &["low", "medium", "high"] },
-    DroidCuratedModel { id: "glm-5.3", efforts: &["low", "high", "max"] },
-    DroidCuratedModel { id: "glm-5.3-flash", efforts: &["low", "high", "max"] },
-    DroidCuratedModel { id: "glm-5.2", efforts: &["off", "high", "max"] },
-    DroidCuratedModel { id: "kimi-k3", efforts: &["off", "low", "high", "max"] },
-    DroidCuratedModel { id: "qwen3.8-max", efforts: &["low", "medium", "xhigh"] },
-    DroidCuratedModel { id: "deepseek-v4.1-flash", efforts: &["off", "low", "high", "max"] },
-    DroidCuratedModel { id: "minimax-m3", efforts: &["high"] },
-    DroidCuratedModel { id: "muse-spark-1.3", efforts: &["low", "medium", "high", "xhigh"] },
-    DroidCuratedModel { id: "mistral-medium-3.5", efforts: &["off", "high"] },
-    DroidCuratedModel { id: "inkling", efforts: &["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
-    DroidCuratedModel { id: "nemotron-3-ultra", efforts: &["off", "high"] },
+    DroidCuratedModel {
+        id: "auto",
+        efforts: &[],
+    },
+    DroidCuratedModel {
+        id: "claude-opus-5-5",
+        efforts: &["low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-opus-5-5-fast",
+        efforts: &["low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-opus-5",
+        efforts: &["off", "low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-sonnet-5",
+        efforts: &["off", "low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-opus-4-8",
+        efforts: &["off", "low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-opus-4-7",
+        efforts: &["off", "low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-opus-4-6",
+        efforts: &["off", "low", "medium", "high", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-sonnet-4-6",
+        efforts: &["off", "low", "medium", "high", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-haiku-4-5-20251001",
+        efforts: &["off", "low", "medium", "high"],
+    },
+    DroidCuratedModel {
+        id: "claude-fable-5.1",
+        efforts: &["off", "low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "claude-fable-5",
+        efforts: &["off", "low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "gpt-5.5",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "gpt-5.5-pro",
+        efforts: &["medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "gpt-5.4",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "gpt-5.4-mini",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "gpt-5.3-codex",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "gpt-5.2",
+        efforts: &["off", "low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "gemini-3.1-pro-preview",
+        efforts: &["low", "medium", "high"],
+    },
+    DroidCuratedModel {
+        id: "gemini-3.8-flash",
+        efforts: &["low", "medium", "high"],
+    },
+    DroidCuratedModel {
+        id: "gemini-3.7-flash",
+        efforts: &["low", "medium", "high"],
+    },
+    DroidCuratedModel {
+        id: "gemini-3.5-flash",
+        efforts: &["minimal", "low", "medium", "high"],
+    },
+    DroidCuratedModel {
+        id: "gemini-3-flash-preview",
+        efforts: &["minimal", "low", "medium", "high"],
+    },
+    DroidCuratedModel {
+        id: "grok-4.7",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "grok-4.6",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "grok-4.5",
+        efforts: &["low", "medium", "high"],
+    },
+    DroidCuratedModel {
+        id: "glm-5.3",
+        efforts: &["low", "high", "max"],
+    },
+    DroidCuratedModel {
+        id: "glm-5.3-flash",
+        efforts: &["low", "high", "max"],
+    },
+    DroidCuratedModel {
+        id: "glm-5.2",
+        efforts: &["off", "high", "max"],
+    },
+    DroidCuratedModel {
+        id: "kimi-k3",
+        efforts: &["off", "low", "high", "max"],
+    },
+    DroidCuratedModel {
+        id: "qwen3.8-max",
+        efforts: &["low", "medium", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "deepseek-v4.1-flash",
+        efforts: &["off", "low", "high", "max"],
+    },
+    DroidCuratedModel {
+        id: "minimax-m3",
+        efforts: &["high"],
+    },
+    DroidCuratedModel {
+        id: "muse-spark-1.3",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    DroidCuratedModel {
+        id: "mistral-medium-3.5",
+        efforts: &["off", "high"],
+    },
+    DroidCuratedModel {
+        id: "inkling",
+        efforts: &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    },
+    DroidCuratedModel {
+        id: "nemotron-3-ultra",
+        efforts: &["off", "high"],
+    },
 ];
 
 pub fn set_cached_authenticated(authenticated: Option<bool>) {
@@ -161,7 +274,9 @@ pub async fn check_droid_version(binary: &std::path::Path) -> Result<(u64, u64, 
     }
     let output = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::process::Command::new(binary).arg("--version").output(),
+        tokio::process::Command::new(binary)
+            .arg("--version")
+            .output(),
     )
     .await
     .map_err(|_| "droid --version timed out".to_string())
@@ -232,16 +347,21 @@ pub async fn probe_auth_status() -> bool {
             with_timeout(
                 "initialize",
                 AUTH_PROBE_TIMEOUT,
-                connection.send_request(initialize_request(false, false)).block_task(),
+                connection
+                    .send_request(initialize_request(false, false))
+                    .block_task(),
             )
             .await?;
             let status_value = with_timeout(
                 "auth/status",
                 AUTH_PROBE_TIMEOUT,
-                connection.send_request(untyped_request("auth/status", &json!({}))?).block_task(),
+                connection
+                    .send_request(untyped_request("auth/status", &json!({}))?)
+                    .block_task(),
             )
             .await?;
-            let status: DialectAuthStatus = serde_json::from_value(status_value).unwrap_or_default();
+            let status: DialectAuthStatus =
+                serde_json::from_value(status_value).unwrap_or_default();
             Ok(status.is_authenticated())
         },
     )
@@ -338,7 +458,9 @@ where
                 let init = with_timeout(
                     "initialize",
                     AUTH_PROBE_TIMEOUT,
-                    connection.send_request(initialize_request(false, false)).block_task(),
+                    connection
+                        .send_request(initialize_request(false, false))
+                        .block_task(),
                 )
                 .await?;
 
@@ -357,7 +479,9 @@ where
                 if let Ok(status_value) = with_timeout(
                     "auth/status",
                     AUTH_PROBE_TIMEOUT,
-                    connection.send_request(untyped_request("auth/status", &json!({}))?).block_task(),
+                    connection
+                        .send_request(untyped_request("auth/status", &json!({}))?)
+                        .block_task(),
                 )
                 .await
                 {
@@ -380,9 +504,12 @@ where
                 let auth_result = with_timeout(
                     "authenticate",
                     AUTH_FLOW_TIMEOUT,
-                    connection.send_request(
-                        untyped_request("authenticate", &json!({ "methodId": "device-pairing" }))?,
-                    ).block_task(),
+                    connection
+                        .send_request(untyped_request(
+                            "authenticate",
+                            &json!({ "methodId": "device-pairing" }),
+                        )?)
+                        .block_task(),
                 )
                 .await;
 
@@ -396,7 +523,9 @@ where
                         let confirmed = with_timeout(
                             "auth/status",
                             AUTH_PROBE_TIMEOUT,
-                            connection.send_request(untyped_request("auth/status", &json!({}))?).block_task(),
+                            connection
+                                .send_request(untyped_request("auth/status", &json!({}))?)
+                                .block_task(),
                         )
                         .await
                         .map(|v| {
@@ -451,13 +580,17 @@ pub async fn logout() -> Result<(), String> {
             let _ = with_timeout(
                 "initialize",
                 AUTH_PROBE_TIMEOUT,
-                connection.send_request(initialize_request(false, false)).block_task(),
+                connection
+                    .send_request(initialize_request(false, false))
+                    .block_task(),
             )
             .await;
             with_timeout(
                 "auth/logout",
                 AUTH_PROBE_TIMEOUT,
-                connection.send_request(untyped_request("auth/logout", &json!({}))?).block_task(),
+                connection
+                    .send_request(untyped_request("auth/logout", &json!({}))?)
+                    .block_task(),
             )
             .await?;
             Ok(())
@@ -479,7 +612,12 @@ pub fn effort_levels_for_model(model: &str) -> Option<Vec<Effort>> {
         .get(model)
         .cloned()
     {
-        return Some(levels.iter().filter_map(|s| parse_droid_effort(s)).collect());
+        return Some(
+            levels
+                .iter()
+                .filter_map(|s| parse_droid_effort(s))
+                .collect(),
+        );
     }
 
     FACTORY_DROID_CURATED_MODELS

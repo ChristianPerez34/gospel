@@ -87,10 +87,9 @@ mod tests {
             {"role":"assistant","content":"later","blocks":[]}
         ])
         .to_string();
-        let kept: Vec<serde_json::Value> = serde_json::from_str(
-            &transcript_through_prompt(&transcript, 1, "second").unwrap(),
-        )
-        .unwrap();
+        let kept: Vec<serde_json::Value> =
+            serde_json::from_str(&transcript_through_prompt(&transcript, 1, "second").unwrap())
+                .unwrap();
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[2]["content"], "second");
         // A failed turn leaves prompt + error row in the transcript; retrying
@@ -102,10 +101,9 @@ mod tests {
             {"role":"assistant","content":"Error: down","blocks":[],"error":true}
         ])
         .to_string();
-        let kept: Vec<serde_json::Value> = serde_json::from_str(
-            &transcript_through_prompt(&failed, 1, "second").unwrap(),
-        )
-        .unwrap();
+        let kept: Vec<serde_json::Value> =
+            serde_json::from_str(&transcript_through_prompt(&failed, 1, "second").unwrap())
+                .unwrap();
         assert_eq!(kept.len(), 3);
         // The retried prompt may never have persisted: its only turn failed
         // before writing. Drop the failed attempt's error row and re-add it.
@@ -115,18 +113,16 @@ mod tests {
             {"role":"assistant","content":"Error: down","blocks":[],"error":true}
         ])
         .to_string();
-        let kept: Vec<serde_json::Value> = serde_json::from_str(
-            &transcript_through_prompt(&missing, 1, "second").unwrap(),
-        )
-        .unwrap();
+        let kept: Vec<serde_json::Value> =
+            serde_json::from_str(&transcript_through_prompt(&missing, 1, "second").unwrap())
+                .unwrap();
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[2]["role"], "user");
         assert_eq!(kept[2]["content"], "second");
         // A missing prompt with no trailing failure rows appends at the end.
-        let kept: Vec<serde_json::Value> = serde_json::from_str(
-            &transcript_through_prompt(&transcript, 2, "third").unwrap(),
-        )
-        .unwrap();
+        let kept: Vec<serde_json::Value> =
+            serde_json::from_str(&transcript_through_prompt(&transcript, 2, "third").unwrap())
+                .unwrap();
         assert_eq!(kept.len(), 5);
         assert_eq!(kept[4]["content"], "third");
         assert!(transcript_through_prompt("not json", 0, "x").is_err());

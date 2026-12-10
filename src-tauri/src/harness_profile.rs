@@ -522,22 +522,20 @@ fn build_custom_agent_tools(
             "find_files" => tools.push(RegisteredTool::from_tool(create_find_files_tool(
                 workspace_path.to_path_buf(),
             ))),
-            "list_directory" => tools.push(RegisteredTool::from_tool(
-                create_list_directory_tool(workspace_path.to_path_buf()),
-            )),
+            "list_directory" => tools.push(RegisteredTool::from_tool(create_list_directory_tool(
+                workspace_path.to_path_buf(),
+            ))),
             "write_harness_file" => tools.push(RegisteredTool::from_tool(
                 create_write_harness_file_tool(workspace_path.to_path_buf()),
             )),
-            "http_request" if agent.network => {
-                match BountyHttpTool::new(workspace_path, run_id) {
-                    Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),
-                    Err(error) => tracing::warn!(
-                        "Failed to register http_request for agent '{}': {}",
-                        agent.name,
-                        error
-                    ),
-                }
-            }
+            "http_request" if agent.network => match BountyHttpTool::new(workspace_path, run_id) {
+                Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),
+                Err(error) => tracing::warn!(
+                    "Failed to register http_request for agent '{}': {}",
+                    agent.name,
+                    error
+                ),
+            },
             "record_bounty_signal" if agent.network => {
                 match BountySignalTool::new(workspace_path, run_id) {
                     Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),
@@ -548,11 +546,12 @@ fn build_custom_agent_tools(
                     ),
                 }
             }
-            "bounty_checkpoint" if agent.network => tools.push(
-                RegisteredTool::from_tool(crate::bounty::BountyCheckpointTool::new(
-                    crate::bounty::http_tool::run_dir(workspace_path, run_id),
+            "bounty_checkpoint" if agent.network => tools.push(RegisteredTool::from_tool(
+                crate::bounty::BountyCheckpointTool::new(crate::bounty::http_tool::run_dir(
+                    workspace_path,
+                    run_id,
                 )),
-            ),
+            )),
             "bounty_surface" if agent.network => {
                 match crate::bounty::surface::BountySurfaceTool::new(workspace_path, run_id) {
                     Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),

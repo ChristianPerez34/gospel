@@ -64,9 +64,7 @@ pub fn approve_checkpoint(run_dir: &Path) -> Result<(), String> {
             std::fs::write(run_dir.join(APPROVED_FILE), chrono::Utc::now().to_rfc3339())
                 .map_err(|error| error.to_string())
         }
-        CheckpointState::None => {
-            Err("no pending checkpoint for this run".to_string())
-        }
+        CheckpointState::None => Err("no pending checkpoint for this run".to_string()),
     }
 }
 

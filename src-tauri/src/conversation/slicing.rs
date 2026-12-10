@@ -101,7 +101,9 @@ pub(crate) fn transcript_through_prompt(
         None => {
             while entries.last().is_some_and(|entry| {
                 entry.get("error").and_then(|value| value.as_bool()) == Some(true)
-                    || entry.get("controlled_stop").and_then(|value| value.as_bool())
+                    || entry
+                        .get("controlled_stop")
+                        .and_then(|value| value.as_bool())
                         == Some(true)
             }) {
                 entries.pop();
@@ -148,8 +150,9 @@ pub(crate) fn transcript_through_response(
         accumulated.push_str(text);
         if normalize(text) == target || normalize(&accumulated) == target {
             entries.truncate(index + 1);
-            return serde_json::to_string(&entries)
-                .map_err(|error| ConversationError::UnwriteableDisplayTranscript(error.to_string()));
+            return serde_json::to_string(&entries).map_err(|error| {
+                ConversationError::UnwriteableDisplayTranscript(error.to_string())
+            });
         }
     }
     Err(ConversationError::ResponseMismatch)

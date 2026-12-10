@@ -21,13 +21,13 @@ use std::{
     pin::Pin,
 };
 
-use crate::conversation::transcript::{FailedTurn, EMPTY_RESPONSE_FALLBACK};
+#[cfg(test)]
+use crate::conversation::transcript::build_display_transcript;
 #[cfg(test)]
 use crate::conversation::transcript::{
     failure_turn_persistence, merge_display_transcripts, successful_turn_persistence,
 };
-#[cfg(test)]
-use crate::conversation::transcript::build_display_transcript;
+use crate::conversation::transcript::{FailedTurn, EMPTY_RESPONSE_FALLBACK};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokedSkillRequest {
@@ -100,7 +100,6 @@ pub trait SessionTurnSessions: Send + Sync {
         model: &str,
         variant: Option<&str>,
     ) -> Result<(), String>;
-
 }
 
 pub trait SessionTurnSkills: Send + Sync {
@@ -1459,7 +1458,6 @@ mod tests {
         },
     }
 
-    
     #[derive(Debug)]
     struct CapturedStreamRequest {
         provider: String,
@@ -1625,10 +1623,9 @@ mod tests {
             ));
             Ok(())
         }
-
     }
 
-        impl SessionTurnSkills for FakeSessionTurnAdapters {
+    impl SessionTurnSkills for FakeSessionTurnAdapters {
         fn load_skills(&self, _workspace_path: Option<&Path>) -> Vec<Skill> {
             self.skills.clone()
         }
@@ -2123,7 +2120,14 @@ mod tests {
         assert_eq!(
             contents,
             vec![
-                "first", "one", "second", "Error: down", "third", "three", "fourth", "four"
+                "first",
+                "one",
+                "second",
+                "Error: down",
+                "third",
+                "three",
+                "fourth",
+                "four"
             ]
         );
     }
@@ -2964,16 +2968,17 @@ mod tests {
             user_message("write code"),
             assistant_message("```rust\nfn main() {}\n```"),
         ];
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
-            full_response: "```rust\nfn main() {}\n```".to_string(),
-            history: Some(history.clone()),
-            source_edit_succeeded: false,
-            prompt_tokens: 18,
-            response_tokens: 6,
-            tool_calls: 1,
-            acp_session_id: None,
-            acp_turn_blocks: None,
-        }));
+        let mut adapters =
+            FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
+                full_response: "```rust\nfn main() {}\n```".to_string(),
+                history: Some(history.clone()),
+                source_edit_succeeded: false,
+                prompt_tokens: 18,
+                response_tokens: 6,
+                tool_calls: 1,
+                acp_session_id: None,
+                acp_turn_blocks: None,
+            }));
         adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
@@ -3237,9 +3242,9 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_turn_failure_persists_controlled_stop_with_failed_prompt() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ControlledStop(
-            "Agent stopped".to_string(),
-        )));
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(
+            LlmError::ControlledStop("Agent stopped".to_string()),
+        ));
         let prior_history = vec![user_message("before"), assistant_message("answer")];
         let prior_history_json = serde_json::to_string(&prior_history).unwrap();
         adapters.seed_store(
@@ -3384,10 +3389,9 @@ mod tests {
 
     #[tokio::test]
     async fn textless_turn_emits_and_persists_the_fallback_without_touching_model_history() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
-            "do the task",
-            "",
-        )));
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(
+            successful_history_turn("do the task", ""),
+        ));
         adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
@@ -3418,9 +3422,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_delegated_turn_keeps_the_effective_prompt_in_model_history() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
-            "boom".to_string(),
-        )));
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(
+            LlmError::ProviderError("boom".to_string()),
+        ));
         adapters.seed_store("session-1", "[]", Some("[]"));
         let mut request =
             streaming_request("run-delegated-fail", "original prompt", Some("session-1"));
@@ -3625,10 +3629,9 @@ mod tests {
 
     #[tokio::test]
     async fn successful_persist_schedules_memory_ingest_once() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
-            "write code",
-            "```rust\nfn main() {}\n```",
-        )));
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(
+            successful_history_turn("write code", "```rust\nfn main() {}\n```"),
+        ));
         adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
@@ -3663,10 +3666,9 @@ mod tests {
 
     #[tokio::test]
     async fn persist_failure_does_not_schedule_memory_ingest() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
-            "write code",
-            "```rust\nfn main() {}\n```",
-        )));
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(
+            successful_history_turn("write code", "```rust\nfn main() {}\n```"),
+        ));
         // A store without the session row makes every persist fail; the turn
         // still completes but no Memory ingest may be scheduled.
         adapters.store = Some(crate::session_store::SessionStore::in_memory_for_test().unwrap());
@@ -3693,9 +3695,9 @@ mod tests {
 
     #[tokio::test]
     async fn provider_failure_does_not_schedule_memory_ingest() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(LlmError::ProviderError(
-            "boom".to_string(),
-        )));
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Err(
+            LlmError::ProviderError("boom".to_string()),
+        ));
         let model_history =
             serde_json::to_string(&vec![user_message("prior"), assistant_message("answer")])
                 .unwrap();
@@ -3718,10 +3720,9 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_turn_recalls_and_schedules_memory_ingest() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn(
-            "inspect",
-            "looks fine",
-        )));
+        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(
+            successful_history_turn("inspect", "looks fine"),
+        ));
         adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(
@@ -3776,16 +3777,17 @@ mod tests {
 
     #[tokio::test]
     async fn successful_stream_without_model_history_does_not_schedule_memory_ingest() {
-        let mut adapters = FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
-            full_response: "done".to_string(),
-            history: None,
-            source_edit_succeeded: false,
-            prompt_tokens: 1,
-            response_tokens: 1,
-            tool_calls: 0,
-            acp_session_id: None,
-            acp_turn_blocks: None,
-        }));
+        let mut adapters =
+            FakeSessionTurnAdapters::with_stream_result(Ok(StreamCompletionResult {
+                full_response: "done".to_string(),
+                history: None,
+                source_edit_succeeded: false,
+                prompt_tokens: 1,
+                response_tokens: 1,
+                tool_calls: 0,
+                acp_session_id: None,
+                acp_turn_blocks: None,
+            }));
         adapters.seed_store("session-1", "[]", None);
 
         let result = run_streaming_turn(

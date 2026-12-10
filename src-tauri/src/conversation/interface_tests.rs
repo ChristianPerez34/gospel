@@ -50,7 +50,6 @@ fn llm_error() -> LlmError {
     LlmError::ProviderError("provider exploded".to_string())
 }
 
-
 fn seed_two_turns(store: &SessionStore, id: &str) {
     let transcript = serde_json::json!([
         {"role": "user", "content": "p1"},
@@ -66,9 +65,7 @@ fn seed_two_turns(store: &SessionStore, id: &str) {
         Message::assistant("a2"),
     ])
     .unwrap();
-    store
-        .persist_turn(id, &transcript, Some(&history))
-        .unwrap();
+    store.persist_turn(id, &transcript, Some(&history)).unwrap();
 }
 
 #[test]
@@ -86,9 +83,12 @@ fn retry_truncates_model_history_but_keeps_the_prompt_visible() {
         .unwrap();
 
     let history = parse_model_history(detail.model_history.as_deref().unwrap()).unwrap();
-    assert_eq!(history.len(), 2, "history truncated before the retried prompt");
-    let entries: Vec<serde_json::Value> =
-        serde_json::from_str(&detail.display_transcript).unwrap();
+    assert_eq!(
+        history.len(),
+        2,
+        "history truncated before the retried prompt"
+    );
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&detail.display_transcript).unwrap();
     let user_count = entries.iter().filter(|e| e["role"] == "user").count();
     assert_eq!(user_count, 2, "the retried prompt stays visible");
     assert!(
@@ -134,7 +134,10 @@ fn fork_copies_through_the_selected_response_and_leaves_the_source_untouched() {
     assert!(!fork_entries.iter().any(|e| e["content"] == "p2"));
 
     let source_after = detail(&store, &id);
-    assert_eq!(source_before.display_transcript, source_after.display_transcript);
+    assert_eq!(
+        source_before.display_transcript,
+        source_after.display_transcript
+    );
     assert_eq!(source_before.model_history, source_after.model_history);
 }
 
@@ -224,7 +227,10 @@ fn retry_supports_legacy_failed_turn_and_avoids_double_prefixed_errors() {
             prompt: "p1",
         })
         .unwrap_err();
-    assert!(matches!(err, ConversationError::InvalidDisplayTranscript(_)));
+    assert!(matches!(
+        err,
+        ConversationError::InvalidDisplayTranscript(_)
+    ));
     assert_eq!(
         err.to_string()
             .matches("Unable to read conversation transcript: ")
@@ -318,8 +324,14 @@ fn record_success_applies_the_empty_response_fallback_to_display_only() {
     let history = history(&store, &id);
     match &history[1] {
         Message::Assistant(message) => {
-            let empty = message.content.iter().any(|c| matches!(c, AssistantContent::Text(t) if t.text.is_empty()));
-            assert!(empty, "the assistant entry is the verbatim empty provider response");
+            let empty = message
+                .content
+                .iter()
+                .any(|c| matches!(c, AssistantContent::Text(t) if t.text.is_empty()));
+            assert!(
+                empty,
+                "the assistant entry is the verbatim empty provider response"
+            );
         }
         other => panic!("expected assistant message, got {other:?}"),
     }
@@ -329,7 +341,10 @@ fn record_success_applies_the_empty_response_fallback_to_display_only() {
 fn record_success_merges_across_turns_preserving_failed_rows() {
     let (store, id) = store_and_conversation();
     conv(&store, &id)
-        .record_success(&completion("first answer", exchange("first", "first answer")))
+        .record_success(&completion(
+            "first answer",
+            exchange("first", "first answer"),
+        ))
         .unwrap();
     conv(&store, &id)
         .record_failure(FailedTurn {
@@ -423,7 +438,10 @@ fn record_failure_with_malformed_persisted_history_leaves_it_unchanged() {
         .iter()
         .find(|e| e["error"] == true)
         .expect("failure row present");
-    assert_eq!(failure["prompt_in_model_history"], false, "row is display-only");
+    assert_eq!(
+        failure["prompt_in_model_history"], false,
+        "row is display-only"
+    );
 }
 
 #[test]
@@ -460,7 +478,9 @@ fn continuation_is_empty_for_missing_or_malformed_history() {
     assert!(conv(&store, "missing").continuation().is_empty());
     let record = store.create_session("t", "p", "m", None).unwrap();
     assert!(conv(&store, &record.id).continuation().is_empty());
-    store.persist_turn(&record.id, "[]", Some("garbage")).unwrap();
+    store
+        .persist_turn(&record.id, "[]", Some("garbage"))
+        .unwrap();
     assert!(conv(&store, &record.id).continuation().is_empty());
 }
 
@@ -503,10 +523,16 @@ fn acp_record_turn_success_retry_and_fork_work_without_model_history() {
     };
 
     conv(&store, &s.id)
-        .record_turn_success(Some("first question"), &acp_completion("first answer", "acp-1"))
+        .record_turn_success(
+            Some("first question"),
+            &acp_completion("first answer", "acp-1"),
+        )
         .unwrap();
     conv(&store, &s.id)
-        .record_turn_success(Some("second question"), &acp_completion("second answer", "acp-1"))
+        .record_turn_success(
+            Some("second question"),
+            &acp_completion("second answer", "acp-1"),
+        )
         .unwrap();
 
     let after = detail(&store, &s.id);
@@ -542,10 +568,16 @@ fn acp_record_turn_success_retry_and_fork_work_without_model_history() {
 
     // Re-running the retried turn must not duplicate the trailing user entry.
     conv(&store, &s.id)
-        .record_turn_success(Some("second question"), &acp_completion("better answer", "acp-2"))
+        .record_turn_success(
+            Some("second question"),
+            &acp_completion("better answer", "acp-2"),
+        )
         .unwrap();
     let final_entries = transcript_entries(&store, &s.id);
     assert_eq!(final_entries.len(), 4);
     assert_eq!(final_entries[3]["content"], "better answer");
-    assert_eq!(detail(&store, &s.id).acp_session_id.as_deref(), Some("acp-2"));
+    assert_eq!(
+        detail(&store, &s.id).acp_session_id.as_deref(),
+        Some("acp-2")
+    );
 }

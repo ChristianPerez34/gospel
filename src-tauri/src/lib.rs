@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 mod acp;
-mod app_config;
+mod agent_runtime;
 mod agents;
+mod app_config;
 pub mod approval_broker;
 mod bounty;
 mod browser;
@@ -12,7 +13,6 @@ mod browser_profile;
 mod conversation;
 mod copilot_models;
 mod credential_failure;
-mod agent_runtime;
 mod git_context;
 mod grok_oauth;
 mod harness_plan;
@@ -460,7 +460,10 @@ fn save_custom_provider_in(
     if remove_key && api_key.as_deref().is_some_and(|key| !key.trim().is_empty()) {
         return Err("Cannot replace and remove the API key at the same time".into());
     }
-    if id.as_deref().is_some_and(|id| !providers::is_custom_provider(id)) {
+    if id
+        .as_deref()
+        .is_some_and(|id| !providers::is_custom_provider(id))
+    {
         return Err("Custom provider not found".into());
     }
     let provider = store
@@ -1347,7 +1350,6 @@ impl session_turn::SessionTurnSessions for TauriSessionTurnAdapters<'_> {
             None => Err("session store unavailable".to_string()),
         }
     }
-
 }
 
 impl session_turn::SessionTurnSkills for TauriSessionTurnAdapters<'_> {
@@ -1386,11 +1388,8 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
                     if let (Some(store), Some(sid)) =
                         (&self.session_store_state.store, request.session_id)
                     {
-                        let existing_sid = store
-                            .get_session(sid)
-                            .ok()
-                            .flatten()
-                            .and_then(|detail| {
+                        let existing_sid =
+                            store.get_session(sid).ok().flatten().and_then(|detail| {
                                 detail
                                     .acp_session_id_for_backend(request.provider)
                                     .map(str::to_string)
@@ -2158,11 +2157,7 @@ fn list_bounty_findings(
     run_id: Option<String>,
 ) -> Result<bounty::findings::BountyFindings, String> {
     let workspace_path = match &app_config.store {
-        Some(store) => store
-            .get_workspace_path()
-            .ok()
-            .flatten()
-            .map(PathBuf::from),
+        Some(store) => store.get_workspace_path().ok().flatten().map(PathBuf::from),
         None => None,
     };
     let Some(workspace_path) = workspace_path else {
@@ -2191,11 +2186,7 @@ fn set_bounty_verdict(
     rationale: Option<String>,
 ) -> Result<(), String> {
     let workspace_path = match &app_config.store {
-        Some(store) => store
-            .get_workspace_path()
-            .ok()
-            .flatten()
-            .map(PathBuf::from),
+        Some(store) => store.get_workspace_path().ok().flatten().map(PathBuf::from),
         None => None,
     };
     let Some(workspace_path) = workspace_path else {
@@ -2217,20 +2208,13 @@ fn approve_bounty_checkpoint(
     run_id: String,
 ) -> Result<(), String> {
     let workspace_path = match &app_config.store {
-        Some(store) => store
-            .get_workspace_path()
-            .ok()
-            .flatten()
-            .map(PathBuf::from),
+        Some(store) => store.get_workspace_path().ok().flatten().map(PathBuf::from),
         None => None,
     };
     let Some(workspace_path) = workspace_path else {
         return Err("no active workspace".to_string());
     };
-    bounty::checkpoint::approve_checkpoint(&bounty::http_tool::run_dir(
-        &workspace_path,
-        &run_id,
-    ))
+    bounty::checkpoint::approve_checkpoint(&bounty::http_tool::run_dir(&workspace_path, &run_id))
 }
 
 #[tauri::command]
@@ -2811,9 +2795,11 @@ async fn generate_session_title(
     // persisted excerpt if credentials, the provider, or the deadline fail.
     let generated = if providers::is_acp_provider(&detail.provider) {
         match providers::fallback_rig_credentials() {
-            Some((provider, model, api_key)) => llm::generate_session_title(&provider, &model, &api_key, &prompt)
-                .await
-                .unwrap_or_else(|_| fallback.clone()),
+            Some((provider, model, api_key)) => {
+                llm::generate_session_title(&provider, &model, &api_key, &prompt)
+                    .await
+                    .unwrap_or_else(|_| fallback.clone())
+            }
             None => fallback.clone(),
         }
     } else {
@@ -2832,9 +2818,11 @@ async fn generate_session_title(
         .map_err(|error| error.to_string())
 }
 
-use crate::conversation::ExportFormat;
 #[cfg(test)]
-use crate::conversation::projection::{project_debug, project_transcript, slice_display_transcript};
+use crate::conversation::projection::{
+    project_debug, project_transcript, slice_display_transcript,
+};
+use crate::conversation::ExportFormat;
 
 /// A page of a session's Display Transcript. `transcript_start` is the index of
 /// the first returned entry within the full transcript; `transcript_total` is
@@ -2888,7 +2876,8 @@ fn run_session_message_action_in(
         // Workspace authorization stays at the command layer; the
         // Conversation owns every history-shaped consequence of the action.
         validate_session_access(store, &request.session_id, app_config)?;
-        let conversation = crate::conversation::Conversation::for_session(store, &request.session_id);
+        let conversation =
+            crate::conversation::Conversation::for_session(store, &request.session_id);
         if request.fork {
             let prompt_index = request
                 .turn_count
@@ -2931,8 +2920,7 @@ async fn run_session_message_action(
     } else {
         None
     };
-    let is_latest_fork =
-        request.fork && request.turn_count == request.expected_user_turns;
+    let is_latest_fork = request.fork && request.turn_count == request.expected_user_turns;
     let forked = run_session_message_action_in(
         store,
         app_config.inner(),
@@ -4706,13 +4694,9 @@ mod session_access {
             .unwrap();
         session_store.delete_archived_session(&s.id).unwrap();
 
-        let imported_active = import_archived_sessions_checked(
-            &session_store,
-            &app_state,
-            &export,
-            Some(&first_id),
-        )
-        .unwrap();
+        let imported_active =
+            import_archived_sessions_checked(&session_store, &app_state, &export, Some(&first_id))
+                .unwrap();
         assert_eq!(imported_active.len(), 1);
         assert_eq!(
             imported_active[0].workspace_id.as_deref(),
@@ -4819,7 +4803,9 @@ mod custom_provider_command_tests {
             )
             .unwrap();
         assert!(!renamed.provider.has_api_key);
-        assert!(!provider_credentials::has_api_key(&keyed.provider.provider.id));
+        assert!(!provider_credentials::has_api_key(
+            &keyed.provider.provider.id
+        ));
     }
 
     #[test]
@@ -4869,9 +4855,12 @@ mod custom_provider_command_tests {
             .unwrap();
         let id = saved.provider.provider.id;
 
-        let snapshot =
-            build_model_availability([(id.clone(), true)].into_iter().collect(), Vec::new(), false)
-                .await;
+        let snapshot = build_model_availability(
+            [(id.clone(), true)].into_iter().collect(),
+            Vec::new(),
+            false,
+        )
+        .await;
         let custom = snapshot
             .providers
             .iter()

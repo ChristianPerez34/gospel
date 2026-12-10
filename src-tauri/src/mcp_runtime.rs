@@ -505,8 +505,8 @@ pub struct McpOAuthFlow {
 /// Validate an OAuth authorization URL returned by remote server metadata
 /// before handing it to the OS URL opener.
 pub(crate) fn validate_oauth_auth_url(raw: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(raw)
-        .map_err(|_| "OAuth authorization URL is invalid.".to_string())?;
+    let parsed =
+        reqwest::Url::parse(raw).map_err(|_| "OAuth authorization URL is invalid.".to_string())?;
     let scheme = parsed.scheme();
     if !matches!(scheme, "https" | "http") {
         return Err(format!(
@@ -1130,7 +1130,9 @@ mod tests {
 
     #[test]
     fn validate_oauth_auth_url_accepts_https_and_http() {
-        assert!(validate_oauth_auth_url("https://auth.example.com/authorize?client_id=abc").is_ok());
+        assert!(
+            validate_oauth_auth_url("https://auth.example.com/authorize?client_id=abc").is_ok()
+        );
         assert!(validate_oauth_auth_url("http://127.0.0.1:8080/authorize").is_ok());
     }
 
@@ -1176,11 +1178,7 @@ mod tests {
             );
         }
 
-        let invalid = [
-            "https://user:pass@example.com/auth",
-            "",
-            "/relative/path",
-        ];
+        let invalid = ["https://user:pass@example.com/auth", "", "/relative/path"];
         for url in invalid {
             assert!(
                 validate_oauth_auth_url(url).is_err(),
@@ -1235,7 +1233,10 @@ mod tests {
         let callback_url = server.await.unwrap().unwrap();
         assert_eq!(
             callback_url,
-            format!("http://127.0.0.1:{}/callback?code=abc&state=xyz", addr.port())
+            format!(
+                "http://127.0.0.1:{}/callback?code=abc&state=xyz",
+                addr.port()
+            )
         );
     }
 
