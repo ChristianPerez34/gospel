@@ -112,14 +112,14 @@ function isNearBottom(element: HTMLElement) {
 function HistorySkeleton() {
   return (
     <div className="flex flex-col gap-6" data-testid="chat-history-skeleton" aria-hidden="true">
-      <div className="flex flex-col gap-2 max-w-[680px] w-full animate-pulse motion-reduce:animate-none">
+      <div className="flex flex-col gap-2 max-w-[680px] w-full">
         <div className="flex items-center gap-2">
           <span className="w-[22px] h-[22px] rounded-full bg-surface-overlay shrink-0" />
           <span className="h-3.5 w-16 rounded bg-surface-overlay" />
         </div>
         <div className="ml-[30px] h-12 rounded-lg bg-surface-elevated border border-surface-overlay w-[72%]" />
       </div>
-      <div className="flex flex-col gap-2 max-w-[680px] w-full animate-pulse motion-reduce:animate-none [animation-delay:0.15s]">
+      <div className="flex flex-col gap-2 max-w-[680px] w-full">
         <div className="flex items-center gap-2">
           <span className="w-[22px] h-[22px] rounded-[6px] bg-surface-overlay shrink-0" />
           <span className="h-3.5 w-20 rounded bg-surface-overlay" />
@@ -194,9 +194,9 @@ function RunningPill({ toolBlocks }: { toolBlocks: ToolTurnBlock[] }) {
   if (!liveStatus) return null;
 
   return (
-    <div className="running-pill sticky top-2 z-10 inline-flex max-w-full self-start rounded-full border border-surface-overlay bg-surface-base px-2 py-1 text-caption text-text-muted animate-fade-slide-in-fast motion-reduce:animate-none">
+    <div className="running-pill sticky top-2 z-10 inline-flex max-w-full self-start rounded-full border border-surface-overlay bg-surface-base px-2 py-1 text-caption text-text-muted">
       <span
-        className="mr-2 mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent-action animate-pulse motion-reduce:animate-none"
+        className="mr-2 mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent-action"
         aria-hidden="true"
       />
       <span className="truncate font-mono">{liveStatus}</span>

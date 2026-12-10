@@ -315,7 +315,7 @@ describe("ApprovalCard", () => {
     expect(command.classList.contains("[overflow-wrap:anywhere]")).toBe(true);
     expect(command.classList.contains("whitespace-pre-wrap")).toBe(true);
     expect(command.classList.contains("truncate")).toBe(false);
-    expect(command.classList.contains("max-h-48")).toBe(true);
+    expect(command.classList.contains("transition-[height]")).toBe(true);
     // Status must remain visible on the card
     const status = screen.getByText("Allowed");
     expect(status.classList.contains("shrink-0")).toBe(true);
@@ -354,16 +354,17 @@ describe("ApprovalCard", () => {
 
     const expandBtn = screen.getByRole("button", { name: /expand full command/i });
     const command = screen.getByTitle(/^python3 -c/);
-    expect(command.classList.contains("max-h-48")).toBe(true);
+    expect(command.style.height).toBe("192px");
+    expect(command.classList.contains("transition-[height]")).toBe(true);
     expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
 
     fireEvent.click(expandBtn);
-    expect(command.classList.contains("max-h-none")).toBe(true);
+    expect(command.style.height).toBe("192px");
     expect(screen.getByRole("button", { name: /collapse command/i })).toBeTruthy();
     expect(expandBtn.getAttribute("aria-expanded")).toBe("true");
 
     fireEvent.click(expandBtn);
-    expect(command.classList.contains("max-h-48")).toBe(true);
+    expect(command.style.height).toBe("192px");
     expect(screen.getByRole("button", { name: /expand full command/i })).toBeTruthy();
     expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
   });

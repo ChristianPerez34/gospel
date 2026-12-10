@@ -50,7 +50,7 @@ export function SlashCommandMenu({
     return (
       <div className="absolute bottom-full start-0 mb-1 w-[480px] max-w-[calc(100vw-2rem)] bg-surface-elevated border border-surface-overlay rounded-md shadow-lg z-[--z-palette]">
         <button
-          className="flex min-h-11 items-center justify-between gap-2 w-full px-3 text-left hover:bg-surface-overlay transition-[background-color,transform] duration-150 ease-out-quart active:scale-[0.99]"
+          className="flex min-h-11 items-center justify-between gap-2 w-full px-3 text-left hover:bg-surface-overlay"
           onClick={() => onSelect(suggestion)}
           type="button"
         >
@@ -70,7 +70,7 @@ export function SlashCommandMenu({
       {filtered.map((skill) => (
         <button
           key={skill.name}
-          className="flex min-h-11 flex-col justify-center w-full min-w-0 px-3 text-left hover:bg-surface-overlay transition-[background-color,transform] duration-150 ease-out-quart active:scale-[0.99]"
+          className="flex min-h-11 flex-col justify-center w-full min-w-0 px-3 text-left hover:bg-surface-overlay"
           onClick={() => onSelect(skill.name)}
           type="button"
         >

@@ -196,7 +196,7 @@ export function AgentMentionMenu({
                 }}
                 type="button"
                 aria-current={isHighlighted ? "true" : undefined}
-                className={`flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left transition-[background-color,transform] duration-150 ease-out-quart active:scale-[0.99] ${
+                className={`flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left ${
                   isHighlighted ? "bg-surface-overlay" : "hover:bg-surface-overlay/60"
                 }`}
                 onMouseEnter={() => onActiveIndexChange(index)}

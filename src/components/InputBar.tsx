@@ -695,7 +695,7 @@ export function InputBar({
                                   ref={(el) => {
                                     modelOptionRefs.current[index] = el;
                                   }}
-                                  className={`group flex min-h-11 w-full items-center gap-0.5 px-2 transition-colors duration-150 ease-out-quart ${
+                                  className={`group flex min-h-11 w-full items-center gap-0.5 px-2 ${
                                     isHighlighted ? "bg-surface-overlay" : ""
                                   }`}
                                 >
@@ -731,7 +731,7 @@ export function InputBar({
                                   </button>
                                   <button
                                     type="button"
-                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-90"
+                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
                                     aria-label={
                                       isFavorite
                                         ? `Remove ${m.name} from favorites`
@@ -753,7 +753,7 @@ export function InputBar({
                                   </button>
                                   <button
                                     type="button"
-                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-90"
+                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
                                     aria-label={`Hide ${m.name} from picker`}
                                     title="Hide from picker"
                                     onClick={(event) => {
@@ -811,7 +811,7 @@ export function InputBar({
                                     </div>
                                     <button
                                       type="button"
-                                      className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-90"
+                                      className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
                                       aria-label={`Show ${m.name} in picker`}
                                       title="Show in picker"
                                       onClick={() => modelPreferences.onToggleHidden(m.id)}
@@ -896,7 +896,7 @@ export function InputBar({
                         const isActive = selectedVariant === variant.id;
                         const isDisabled = currentModel?.configured === false;
                         const baseClass =
-                          "variant-option flex w-full flex-col items-start gap-1 px-3 py-2.5 text-left transition-colors duration-150 ease-out-quart";
+                          "variant-option flex w-full flex-col items-start gap-1 px-3 py-2.5 text-left";
                         const activeClass = isActive ? " bg-surface-overlay" : "";
                         const disabledClass = isDisabled
                           ? " opacity-40 cursor-not-allowed hover:bg-transparent"
