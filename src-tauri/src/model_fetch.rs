@@ -75,6 +75,9 @@ pub async fn fetch_models_for_provider(
                     crate::acp::droid::fetch_models(api_key).await
                 }
                 Some(ModelFetchKind::AcpDevin) => crate::acp::devin::fetch_models(api_key).await,
+                Some(ModelFetchKind::AcpGeminiCli) => {
+                    crate::acp::gemini::fetch_models(api_key).await
+                }
                 Some(ModelFetchKind::StaticHardcoded) | None => {
                     Ok(ModelRegistry::hardcoded_models_for(provider_id))
                 }

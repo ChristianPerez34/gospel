@@ -94,6 +94,13 @@ to its least permissive mode consistent with the turn's edit policy:
   and external actions still route through Gospel's Approval Broker. If Devin
   ACP later exposes a coding mode that prompts on file edits, Gospel must pin
   that mode instead.
+- Gemini CLI pins `session/set_mode` to `plan` when `source_edit_allowed` is
+  false and to `default` when edits are allowed. Unlike legacy best-effort
+  configuration, failure to establish the requested mode or model aborts the
+  turn rather than silently running under a more permissive or unintended
+  session configuration. Gemini CLI v0.73 does not expose sign-out over ACP;
+  Gospel reports that limitation instead of claiming a local-only cache clear
+  is a provider sign-out.
 
 **Deferred.** Two spec items are deliberately deferred and tracked as
 follow-ups, documented here so the deferral is explicit: (1) long-lived ACP

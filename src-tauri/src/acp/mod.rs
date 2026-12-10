@@ -5,6 +5,7 @@
 //! - `dialect`: ACP payload dialect (config options, extensions)
 //! - `droid`: Factory Droid binary discovery, auth, model catalog
 //! - `devin`: Devin binary discovery, auth, model catalog
+//! - `gemini`: Gemini CLI binary discovery, auth, model catalog
 //! - `turn`: prompt execution, streaming, cancellation, fork
 //! - `workspace`: containment, filesystem policy, approval classification
 
@@ -20,6 +21,7 @@ pub mod client;
 pub mod devin;
 pub mod dialect;
 pub mod droid;
+pub mod gemini;
 pub mod turn;
 pub mod workspace;
 
@@ -160,6 +162,7 @@ pub(crate) async fn probe_session_setup(
 pub enum AcpBackend {
     FactoryDroid,
     Devin,
+    GeminiCli,
 }
 
 impl AcpBackend {
@@ -167,6 +170,7 @@ impl AcpBackend {
         match provider {
             droid::FACTORY_DROID_PROVIDER_ID => Some(Self::FactoryDroid),
             devin::DEVIN_PROVIDER_ID => Some(Self::Devin),
+            gemini::GEMINI_CLI_PROVIDER_ID => Some(Self::GeminiCli),
             _ => None,
         }
     }
@@ -175,6 +179,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::FACTORY_DROID_PROVIDER_ID,
             Self::Devin => devin::DEVIN_PROVIDER_ID,
+            Self::GeminiCli => gemini::GEMINI_CLI_PROVIDER_ID,
         }
     }
 
@@ -186,6 +191,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::resolve_droid_binary(),
             Self::Devin => devin::resolve_devin_binary(),
+            Self::GeminiCli => gemini::resolve_gemini_binary(),
         }
     }
 
@@ -195,6 +201,9 @@ impl AcpBackend {
                 "Factory Droid CLI not found. Install droid or set GOSPEL_DROID_PATH."
             }
             Self::Devin => "Devin CLI not found. Install devin or set GOSPEL_DEVIN_PATH.",
+            Self::GeminiCli => {
+                "Gemini CLI not found. Install with `npm install -g @google/gemini-cli` or set GOSPEL_GEMINI_PATH."
+            }
         }
     }
 
@@ -202,6 +211,7 @@ impl AcpBackend {
         let override_env = match self {
             Self::FactoryDroid => "GOSPEL_DROID_PATH",
             Self::Devin => "GOSPEL_DEVIN_PATH",
+            Self::GeminiCli => "GOSPEL_GEMINI_PATH",
         };
         cfg!(test) && std::env::var_os(override_env).is_none()
     }
@@ -227,6 +237,16 @@ impl AcpBackend {
                     "ask"
                 },
             ),
+            // Gemini has no `session/set_config_option`; `apply_session_config`
+            // pins it via `session/set_mode` instead. Kept for docs parity.
+            Self::GeminiCli => (
+                "mode",
+                if source_edit_allowed {
+                    "default"
+                } else {
+                    "plan"
+                },
+            ),
         }
     }
 
@@ -245,6 +265,7 @@ impl AcpBackend {
                 args
             }
             Self::Devin => devin::acp_args(Some(model)),
+            Self::GeminiCli => gemini::acp_args(Some(model)),
         }
     }
 
@@ -252,6 +273,8 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::droid_acp_args(Some(cwd)),
             Self::Devin => devin::acp_args(None),
+            // `cwd` travels in `session/new` params; the CLI takes no `--cwd`.
+            Self::GeminiCli => gemini::acp_args(None),
         }
     }
 
@@ -259,6 +282,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::api_key_envs(explicit_api_key),
             Self::Devin => Vec::new(),
+            Self::GeminiCli => gemini::api_key_envs(explicit_api_key),
         }
     }
 
@@ -266,6 +290,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::set_cached_authenticated(authenticated),
             Self::Devin => devin::set_cached_authenticated(authenticated),
+            Self::GeminiCli => gemini::set_cached_authenticated(authenticated),
         }
     }
 
@@ -273,6 +298,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::is_credentialed_sync(),
             Self::Devin => devin::is_credentialed_sync(),
+            Self::GeminiCli => gemini::is_credentialed_sync(),
         }
     }
 
@@ -280,6 +306,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::probe_auth_status().await,
             Self::Devin => devin::probe_auth_status().await,
+            Self::GeminiCli => gemini::probe_auth_status().await,
         }
     }
 
@@ -287,6 +314,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::logout().await,
             Self::Devin => devin::logout().await,
+            Self::GeminiCli => gemini::logout().await,
         }
     }
 }
@@ -315,7 +343,11 @@ mod tests {
 
     #[test]
     fn backend_display_names_project_from_provider_registry() {
-        for backend in [AcpBackend::FactoryDroid, AcpBackend::Devin] {
+        for backend in [
+            AcpBackend::FactoryDroid,
+            AcpBackend::Devin,
+            AcpBackend::GeminiCli,
+        ] {
             assert_eq!(
                 backend.display_name(),
                 crate::providers::provider_display_name(backend.provider_id())
@@ -340,6 +372,14 @@ mod tests {
         assert_eq!(
             AcpBackend::Devin.desired_permission_config(false),
             ("mode", "ask")
+        );
+        assert_eq!(
+            AcpBackend::GeminiCli.desired_permission_config(true),
+            ("mode", "default")
+        );
+        assert_eq!(
+            AcpBackend::GeminiCli.desired_permission_config(false),
+            ("mode", "plan")
         );
     }
 }

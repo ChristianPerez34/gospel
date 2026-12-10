@@ -21,7 +21,7 @@ You can run commands in the active workspace with `run_shell_command`, `run_git_
 ### Safety Rules
 
 - Read-only commands run directly in either mode.
-- In Ask mode, mutating and destructive commands require approval, and restricted commands are blocked. Restricted commands include shell interpreters, shell metacharacters, secret-like arguments, `gh auth token`, recursive root deletion, low-level disk tools, `curl`, force pushes, hard resets, `git clean`, and `gh repo delete`.
+- In Ask mode, mutating and destructive commands require approval, and restricted commands are blocked. Restricted commands include shell interpreters, shell metacharacters, secret-like arguments, `gh auth token`, recursive root deletion, low-level disk tools, force pushes, hard resets, `git clean`, and `gh repo delete`.
 - In Auto mode, every command runs without approval, including destructive and restricted commands and commands outside the workspace. Only commands matching a deny rule the user saved still require approval.
 - External-path requests always require per-request approval; MCP tools need explicit server/tool allow rules.
 - Empty command invocations are always blocked.
@@ -747,12 +747,6 @@ fn is_restricted_shell_pattern(program: &str, args: &[String]) -> bool {
     }
 
     if matches!(program, "dd" | "mkfs" | "fdisk" | "parted") {
-        return true;
-    }
-
-    // curl piped to a shell is caught via shell metacharacters; restricting curl
-    // itself encourages direct program use.
-    if program == "curl" {
         return true;
     }
 
@@ -1968,10 +1962,10 @@ mod tests {
             policy.classify_shell("dd", &[], &workspace()),
             CommandSafety::Restricted(_)
         ));
-        assert!(matches!(
+        assert_eq!(
             policy.classify_shell("curl", &["https://example.com".to_string()], &workspace()),
-            CommandSafety::Restricted(_)
-        ));
+            CommandSafety::Mutating
+        );
     }
 
     #[test]

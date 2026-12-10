@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Gospel application icon</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#08090d" />
+      <stop offset="0.48" stop-color="#121319" />
+      <stop offset="1" stop-color="#1a1b21" />
+    </linearGradient>
+    <radialGradient id="halo" cx="34%" cy="24%" r="72%">
+      <stop offset="0" stop-color="#aba6ee" stop-opacity="0.16" />
+      <stop offset="0.46" stop-color="#6e64cf" stop-opacity="0.06" />
+      <stop offset="1" stop-color="#6e64cf" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="violet" x1="0.18" y1="0" x2="0.86" y2="1">
+      <stop offset="0" stop-color="#dedbff" />
+      <stop offset="0.46" stop-color="#aba6ee" />
+      <stop offset="1" stop-color="#665cc8" />
+    </linearGradient>
+    <filter id="glyph-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000000" flood-opacity="0.22" />
+    </filter>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#bg)" />
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#halo)" />
+  <rect x="34" y="34" width="956" height="956" rx="218" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="4" />
+  <g filter="url(#glyph-shadow)" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(512 512) scale(1.055) translate(-512 -512)">
+    <path d="M742 282 L424 282 Q306 282 306 410 L306 614 Q306 742 434 742 L660 742 Q778 742 778 614 L778 548 L502 548" stroke="url(#violet)" stroke-width="118" />
+    <path d="M528 642 L656 642" stroke="#79bd9a" stroke-width="54" />
+  </g>
+</svg>

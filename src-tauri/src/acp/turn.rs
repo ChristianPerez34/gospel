@@ -732,6 +732,33 @@ async fn set_config_option_if_needed(
     }
 }
 
+async fn set_gemini_session_option(
+    connection: &ConnectionTo<Agent>,
+    session_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), Error> {
+    let method = match key {
+        "modeId" => "session/set_mode",
+        "modelId" => "session/set_model",
+        _ => unreachable!("unsupported Gemini session option"),
+    };
+    let params = if key == "modeId" {
+        serde_json::json!({ "sessionId": session_id, "modeId": value })
+    } else {
+        serde_json::json!({ "sessionId": session_id, "modelId": value })
+    };
+    let msg = UntypedMessage::new(method, &params)
+        .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+    with_timeout(
+        method,
+        SESSION_OP_TIMEOUT,
+        connection.send_request(msg).block_task(),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn apply_session_config(
     connection: &ConnectionTo<Agent>,
     session_id: &str,
@@ -740,7 +767,16 @@ async fn apply_session_config(
     source_edit_allowed: bool,
     setup: &DialectSessionSetup,
     backend: super::AcpBackend,
-) {
+) -> Result<(), Error> {
+    // Gemini speaks `session/set_mode` + `session/set_model` (no configOptions).
+    if backend == super::AcpBackend::GeminiCli {
+        let (_, desired_mode) = backend.desired_permission_config(source_edit_allowed);
+        set_gemini_session_option(connection, session_id, "modeId", desired_mode).await?;
+        if !model.trim().is_empty() {
+            set_gemini_session_option(connection, session_id, "modelId", model.trim()).await?;
+        }
+        return Ok(());
+    }
     let (permission_key, desired_permission) =
         backend.desired_permission_config(source_edit_allowed);
     if let Some(permission_opt) = setup.config_option(permission_key) {
@@ -764,6 +800,7 @@ async fn apply_session_config(
             }
         }
     }
+    Ok(())
 }
 
 pub async fn run_acp_turn<F>(
@@ -782,6 +819,13 @@ where
     let binary = backend
         .resolve_binary()
         .ok_or_else(|| LlmError::ProviderError(backend.missing_binary_error().to_string()))?;
+    if backend == super::AcpBackend::GeminiCli
+        && !(cfg!(test) && std::env::var_os("GOSPEL_GEMINI_PATH").is_none())
+    {
+        super::gemini::check_gemini_version(&binary)
+            .await
+            .map_err(LlmError::ProviderError)?;
+    }
 
     let workspace_path = request.workspace.map(|w| w.workspace_path.clone());
     let source_edit_allowed = request
@@ -955,7 +999,7 @@ where
                     &setup,
                     backend,
                 )
-                .await;
+                .await?;
 
                 let full_prompt = compose_acp_prompt(
                     invoked_owned.as_deref(),
