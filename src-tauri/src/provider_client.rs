@@ -137,22 +137,25 @@ pub(crate) fn custom_openai_config(
         .with_route(openai::Route::Chat)
 }
 
-/// Routes custom OpenAI-compatible models that Rig's OpenAI catalog forbids from
-/// calling tools on Chat Completions to the Responses API; other models stay on
-/// Chat Completions.
+/// Routes custom OpenAI-compatible models that cannot call tools on Chat
+/// Completions under Gospel's default request (custom providers do not toggle
+/// reasoning off) to the Responses API; other models stay on Chat Completions.
 pub(crate) fn custom_openai_route(model: &str) -> openai::Route {
     let id = model.to_ascii_lowercase();
-    let chat_tools_refused = rig::catalog::Catalog::builtin()
+    let needs_responses = rig::catalog::Catalog::builtin()
         .resolve(&format!("openai/{id}"))
         .ok()
         .is_some_and(|resolved| match resolved.spec.compat.chat_tools {
             Some(rig::catalog::ChatTools::Never) => true,
             Some(rig::catalog::ChatTools::ReasoningOff) => {
-                resolved.spec.reasoning.can_disable() == Some(false)
+                let reasoning = &resolved.spec.reasoning;
+                reasoning.supported()
+                    && (reasoning.default_effort().is_some()
+                        || reasoning.can_disable() == Some(false))
             }
             Some(rig::catalog::ChatTools::Any) | Some(_) | None => false,
         });
-    if chat_tools_refused {
+    if needs_responses {
         openai::Route::Responses
     } else {
         openai::Route::Chat
@@ -700,13 +703,15 @@ mod tests {
     );
 
     #[test]
-    fn custom_openai_route_uses_responses_for_responses_only_openai_models() {
+    fn custom_openai_route_uses_responses_for_openai_models_requiring_it_for_tools() {
         for model in [
             "gpt-6.1-terra",
             "GPT-6.1-Terra",
             "gpt-6.1-terra-2026-10-26",
             "gpt-6.1-sol",
             "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
         ] {
@@ -717,15 +722,7 @@ mod tests {
             );
         }
 
-        for model in [
-            "gpt-4o",
-            "gpt-5.2",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "llama-3",
-            "openai/gpt-6.1-terra",
-            "",
-        ] {
+        for model in ["gpt-4o", "gpt-5.2", "llama-3", "openai/gpt-6.1-terra", ""] {
             assert_eq!(custom_openai_route(model), openai::Route::Chat, "{model}");
         }
     }
