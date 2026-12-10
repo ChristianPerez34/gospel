@@ -7,24 +7,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, RequestPermissionOutcome, RequestPermissionRequest,
     SessionId, SessionNotification, SessionUpdate, ToolCallStatus, ToolKind,
 };
+use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Error, ErrorCode, UntypedMessage};
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::client::{AcpSessionHandler, agent_config, connect, initialize_request, with_timeout};
+use super::client::{agent_config, connect, initialize_request, with_timeout, AcpSessionHandler};
 use super::dialect::{
-    DialectConfigOption, DialectSessionSetup, session_scope_params, set_config_option_params,
+    session_scope_params, set_config_option_params, DialectConfigOption, DialectSessionSetup,
 };
 use super::untyped_request;
 use super::workspace::{
-    MAX_FS_READ_BYTES, MAX_FS_WRITE_BYTES, build_approval_request, is_read_only_execute,
-    resolve_workspace_path, slice_lines,
+    build_approval_request, is_read_only_execute, resolve_workspace_path, slice_lines,
+    MAX_FS_READ_BYTES, MAX_FS_WRITE_BYTES,
 };
 use crate::approval_broker::{ApprovalBroker, ApprovalDecision, ApprovalOutcome};
 use crate::harness_profile::ActiveWorkspaceContext;

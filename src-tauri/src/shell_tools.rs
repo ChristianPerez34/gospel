@@ -883,7 +883,11 @@ fn has_path_escape(args: &[String], workspace_root: &Path) -> Option<String> {
     )
 }
 
-pub(crate) fn has_shell_path_escape(program: &str, args: &[String], workspace_root: &Path) -> Option<String> {
+pub(crate) fn has_shell_path_escape(
+    program: &str,
+    args: &[String],
+    workspace_root: &Path,
+) -> Option<String> {
     has_path_escape_for_values(
         args.iter().enumerate().filter_map(|(index, _)| {
             shell_path_argument_value(program, args, index).filter(|value| !value.is_empty())
@@ -983,8 +987,18 @@ fn shell_path_option_value<'a>(program: &str, args: &'a [String], index: usize) 
 fn is_shell_file_operand(program: &str, args: &[String], index: usize) -> bool {
     if !matches!(
         program,
-        "cat" | "head" | "tail" | "ls" | "find" | "grep" | "rg" | "stat" | "file" | "wc"
-            | "mkdir" | "touch"
+        "cat"
+            | "head"
+            | "tail"
+            | "ls"
+            | "find"
+            | "grep"
+            | "rg"
+            | "stat"
+            | "file"
+            | "wc"
+            | "mkdir"
+            | "touch"
     ) {
         return false;
     }
@@ -2073,11 +2087,7 @@ mod tests {
     fn classify_shell_rg_plain_stays_read_only() {
         let policy = CommandPolicy;
         assert_eq!(
-            policy.classify_shell(
-                "rg",
-                &["foo".to_string(), "src/".to_string()],
-                &workspace()
-            ),
+            policy.classify_shell("rg", &["foo".to_string(), "src/".to_string()], &workspace()),
             CommandSafety::ReadOnly
         );
     }
@@ -2337,10 +2347,7 @@ mod tests {
         // `--oneline` and the `--output-indicator-*` diff flags do not write
         // files and must stay read-only.
         assert_eq!(
-            policy.classify_git(
-                &["diff".to_string(), "--oneline".to_string()],
-                &workspace()
-            ),
+            policy.classify_git(&["diff".to_string(), "--oneline".to_string()], &workspace()),
             CommandSafety::ReadOnly
         );
         assert_eq!(
@@ -3149,7 +3156,11 @@ mod tests {
     fn find_file_writing_flags_require_approval() {
         let policy = CommandPolicy;
         for args in [
-            vec![".".to_string(), "-fprint".to_string(), "out.txt".to_string()],
+            vec![
+                ".".to_string(),
+                "-fprint".to_string(),
+                "out.txt".to_string(),
+            ],
             vec![
                 ".".to_string(),
                 "-fprint0".to_string(),

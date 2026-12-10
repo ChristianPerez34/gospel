@@ -12,12 +12,12 @@ use std::time::Duration;
 use agent_client_protocol::{Error, ErrorCode};
 use serde_json::json;
 
-use super::client::{AcpSessionHandler, agent_config, connect, initialize_request, with_timeout};
+use super::client::{agent_config, connect, initialize_request, with_timeout, AcpSessionHandler};
 use super::dialect::{
-    DialectSessionSetup, ExtractedAuthChallenge, extract_auth_challenge_from_text,
-    extract_auth_challenge_from_value,
+    extract_auth_challenge_from_text, extract_auth_challenge_from_value, DialectSessionSetup,
+    ExtractedAuthChallenge,
 };
-use super::{AuthCache, probe_session_setup, resolve_cli_binary, untyped_request};
+use super::{probe_session_setup, resolve_cli_binary, untyped_request, AuthCache};
 use crate::models::ModelInfo;
 use crate::oauth::OauthChallenge;
 

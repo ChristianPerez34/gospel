@@ -4,7 +4,8 @@ use rig::completion::message::{AssistantContent, Message, ToolResultContent, Use
 use serde_json::json;
 
 /// Shown and persisted when a completed chat turn has no assistant text.
-pub(crate) const EMPTY_RESPONSE_FALLBACK: &str = "The agent ended this turn without a text response.";
+pub(crate) const EMPTY_RESPONSE_FALLBACK: &str =
+    "The agent ended this turn without a text response.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SuccessfulTurnPersistence {
@@ -363,7 +364,12 @@ pub(crate) fn failure_turn_persistence(
     existing_model_history: Option<&str>,
     turn: &FailedTurn<'_>,
 ) -> FailureTurnPersistence {
-    failure_turn_persistence_impl(existing_display_transcript, existing_model_history, turn, true)
+    failure_turn_persistence_impl(
+        existing_display_transcript,
+        existing_model_history,
+        turn,
+        true,
+    )
 }
 
 fn failure_turn_persistence_impl(

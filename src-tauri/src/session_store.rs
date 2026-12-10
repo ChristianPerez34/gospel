@@ -61,7 +61,10 @@ impl SessionDetail {
     /// Rows predating `acp_backend` fall back to `self.provider`.
     pub fn acp_session_id_for_backend(&self, provider: &str) -> Option<&str> {
         let id = self.acp_session_id.as_deref()?;
-        let backend = self.acp_backend.as_deref().unwrap_or(self.provider.as_str());
+        let backend = self
+            .acp_backend
+            .as_deref()
+            .unwrap_or(self.provider.as_str());
         (backend == provider).then_some(id)
     }
 }
@@ -2708,7 +2711,11 @@ mod tests {
             .create_session("OpenAI chat", "openai", "gpt-5.2", Some("ws1"))
             .unwrap();
         store
-            .persist_turn(&openai.id, r#"[{"role":"user","content":"hi"}]"#, Some("[1]"))
+            .persist_turn(
+                &openai.id,
+                r#"[{"role":"user","content":"hi"}]"#,
+                Some("[1]"),
+            )
             .unwrap();
         let openai_fork = store
             .fork_session(&openai.id, r#"[{"role":"user","content":"hi"}]"#, "[1]")

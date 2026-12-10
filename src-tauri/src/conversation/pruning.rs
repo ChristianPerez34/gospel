@@ -160,7 +160,10 @@ pub(crate) fn serialized_history_bytes(messages: &[Message]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::completion::message::{AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent};
+    use rig::completion::message::{
+        AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName,
+        ToolResultContent, UserContent,
+    };
 
     /// The cache died with the Conversation deepening; what these tests exercise
     /// is purely the pruning pipeline that ran inside it. This harness is a
@@ -189,7 +192,7 @@ mod tests {
         Message::user(text)
     }
 
-fn make_tool_result_message(id: &str, text: &str) -> Message {
+    fn make_tool_result_message(id: &str, text: &str) -> Message {
         Message::tool_result(
             CallId::from_wire(id),
             ToolName::new("read_file").unwrap(),
@@ -197,7 +200,7 @@ fn make_tool_result_message(id: &str, text: &str) -> Message {
         )
     }
 
-fn make_tool_call_message(id: &str) -> Message {
+    fn make_tool_call_message(id: &str) -> Message {
         Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
             ToolCall {
                 id: CallId::from_wire(id),
@@ -210,11 +213,11 @@ fn make_tool_call_message(id: &str) -> Message {
         )]))
     }
 
-fn make_assistant_message(text: &str) -> Message {
+    fn make_assistant_message(text: &str) -> Message {
         Message::assistant(text)
     }
 
-fn make_tool_calls_message(ids: &[&str]) -> Message {
+    fn make_tool_calls_message(ids: &[&str]) -> Message {
         Message::Assistant(AssistantMessage::new(
             ids.iter()
                 .map(|id| {
@@ -254,7 +257,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert_eq!(history[0], make_user_message("request 0"));
     }
 
-#[test]
+    #[test]
     fn byte_pruning_keeps_tool_calls_paired() {
         let mut store = PruneOnlyStore::new();
         let payload = "x".repeat(MAX_TOOL_RESULT_BYTES - 512);
@@ -275,7 +278,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert!(rig::conversation::pairing::validate(&history).is_ok());
     }
 
-#[test]
+    #[test]
     fn pruning_drops_history_made_only_of_orphaned_results() {
         let mut store = PruneOnlyStore::new();
         store.store_history(
@@ -289,7 +292,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert_eq!(store.get_history_if_present("s1"), Some(Vec::new()));
     }
 
-#[test]
+    #[test]
     fn message_cap_drops_oldest() {
         let mut store = PruneOnlyStore::new();
         let mut msgs = vec![];
@@ -301,7 +304,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert_eq!(retrieved.len(), 50);
     }
 
-#[test]
+    #[test]
     fn large_tool_results_are_truncated_before_storage() {
         let mut store = PruneOnlyStore::new();
         let oversized = "a".repeat(MAX_TOOL_RESULT_BYTES * 2);
@@ -328,7 +331,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert!(text.text.contains("[truncated]"));
     }
 
-#[test]
+    #[test]
     fn byte_cap_drops_oldest_messages() {
         let mut store = PruneOnlyStore::new();
         let large = "x".repeat(20 * 1024);
@@ -350,7 +353,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         );
     }
 
-#[test]
+    #[test]
     fn byte_cap_truncates_single_oversized_user_message() {
         let mut store = PruneOnlyStore::new();
         let large = "x".repeat(MAX_HISTORY_BYTES * 2);
@@ -371,7 +374,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert!(text.text.len() < large.len());
     }
 
-#[test]
+    #[test]
     fn large_json_tool_result_is_demoted_and_truncated_before_storage() {
         use rig::completion::message::ToolResult;
 
@@ -403,7 +406,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert!(text.text.contains("[truncated]"));
     }
 
-#[test]
+    #[test]
     fn pruning_repairs_orphaned_tool_results_and_keeps_user_text() {
         let mut store = PruneOnlyStore::new();
         store.store_history(
@@ -427,7 +430,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert!(rig::conversation::pairing::validate(&history).is_ok());
     }
 
-#[test]
+    #[test]
     fn count_pruning_keeps_tool_calls_paired() {
         let mut store = PruneOnlyStore::new();
         let mut messages = vec![
@@ -447,7 +450,7 @@ fn make_tool_calls_message(ids: &[&str]) -> Message {
         assert!(rig::conversation::pairing::validate(&history).is_ok());
     }
 
-#[test]
+    #[test]
     fn oversized_assistant_reasoning_is_truncated_under_history_cap() {
         use rig::completion::message::Reasoning;
 

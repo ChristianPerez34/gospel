@@ -129,7 +129,10 @@ fn normalize_endpoint(raw: &str) -> String {
             let path = if path.is_empty() { "/" } else { path };
             format!("{host}{path}")
         }
-        Err(_) => trimmed.to_ascii_lowercase().trim_end_matches('/').to_string(),
+        Err(_) => trimmed
+            .to_ascii_lowercase()
+            .trim_end_matches('/')
+            .to_string(),
     }
 }
 
@@ -170,9 +173,8 @@ impl BountySignalTool {
             .join("bounty")
             .join("runs")
             .join(sanitize_run_id(run_id));
-        std::fs::create_dir_all(&run_dir).map_err(|error| {
-            BountySignalError::Storage(error.to_string())
-        })?;
+        std::fs::create_dir_all(&run_dir)
+            .map_err(|error| BountySignalError::Storage(error.to_string()))?;
         Ok(Self {
             signals_path: run_dir.join("signals.jsonl"),
         })
@@ -266,11 +268,7 @@ impl Tool for BountySignalTool {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        let method = args
-            .method
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_uppercase();
+        let method = args.method.unwrap_or_default().trim().to_ascii_uppercase();
         let key = dedup_key(args.kind, &method, &args.endpoint);
 
         for existing in load_signals(&self.signals_path) {
@@ -298,8 +296,7 @@ impl Tool for BountySignalTool {
             confidence: args.confidence,
             status: args.status,
         };
-        self.append(&record)
-            .map_err(BountySignalError::Storage)?;
+        self.append(&record).map_err(BountySignalError::Storage)?;
         Ok(BountySignalOutput {
             signal_id: record.id,
             deduplicated: false,
@@ -318,14 +315,8 @@ mod tests {
             normalize_endpoint("HTTPS://Example.COM/api/users/5/?q=1#frag"),
             "example.com/api/users/5"
         );
-        assert_eq!(
-            normalize_endpoint("https://example.com"),
-            "example.com/"
-        );
-        assert_eq!(
-            normalize_endpoint("/Admin/Panel/"),
-            "/admin/panel"
-        );
+        assert_eq!(normalize_endpoint("https://example.com"), "example.com/");
+        assert_eq!(normalize_endpoint("/Admin/Panel/"), "/admin/panel");
     }
 
     #[test]
@@ -393,7 +384,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tool = BountySignalTool::new(dir.path(), "run-1").unwrap();
         let mut context = ToolContext::default();
-        for kind in [SignalKind::OrderingDependency, SignalKind::ContradictoryState] {
+        for kind in [
+            SignalKind::OrderingDependency,
+            SignalKind::ContradictoryState,
+        ] {
             let args = BountySignalArgs {
                 kind,
                 endpoint: "https://t.example/cart".to_string(),

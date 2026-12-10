@@ -239,7 +239,14 @@ impl AcpBackend {
             ),
             // Gemini has no `session/set_config_option`; `apply_session_config`
             // pins it via `session/set_mode` instead. Kept for docs parity.
-            Self::GeminiCli => ("mode", if source_edit_allowed { "default" } else { "plan" }),
+            Self::GeminiCli => (
+                "mode",
+                if source_edit_allowed {
+                    "default"
+                } else {
+                    "plan"
+                },
+            ),
         }
     }
 

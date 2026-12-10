@@ -274,8 +274,8 @@ where
     AuthFut: Future<Output = Result<(), String>> + Send + 'static,
 {
     use std::sync::{
-        Mutex,
         atomic::{AtomicBool, Ordering},
+        Mutex,
     };
 
     let challenge_shown = Arc::new(AtomicBool::new(false));

@@ -1,6 +1,6 @@
-import { requestFromDraft, rowId, validationErrors } from "./mcpSources";
-import type { ServerDraft } from "./mcpSources";
 import type { CreateMcpServerRequest } from "../types";
+import type { ServerDraft } from "./mcpSources";
+import { requestFromDraft, rowId, validationErrors } from "./mcpSources";
 
 /**
  * One-click MCP bridges to the user's real browser. Each preset fills a
@@ -33,9 +33,7 @@ export const BROWSER_PRESETS: BrowserPreset[] = [
       nameTouched: true,
       commandLine: "npx -y @playwright/mcp@latest --extension",
       url: "",
-      env: [
-        { id: rowId(), key: "PLAYWRIGHT_MCP_EXTENSION_TOKEN", value: "", secret: true },
-      ],
+      env: [{ id: rowId(), key: "PLAYWRIGHT_MCP_EXTENSION_TOKEN", value: "", secret: true }],
       headers: [],
       showAdvanced: true,
     }),

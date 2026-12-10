@@ -9,7 +9,10 @@ use super::migration::parse_model_history;
 use super::projection;
 use super::pruning::prune_history_for_storage;
 use super::slicing;
-use super::transcript::{self, merge_display_transcripts, successful_turn_persistence, FailedTurn, EMPTY_RESPONSE_FALLBACK};
+use super::transcript::{
+    self, merge_display_transcripts, successful_turn_persistence, FailedTurn,
+    EMPTY_RESPONSE_FALLBACK,
+};
 use crate::llm::StreamCompletionResult;
 use crate::session_store::{SessionDetail, SessionStore, SessionStoreError};
 use rig::completion::message::Message;
@@ -208,8 +211,8 @@ impl<'store> Conversation<'store> {
         let Some(detail) = self.detail()? else {
             return Ok(());
         };
-        let is_acp = crate::providers::is_acp_provider(&detail.provider)
-            && detail.model_history.is_none();
+        let is_acp =
+            crate::providers::is_acp_provider(&detail.provider) && detail.model_history.is_none();
         let persistence = if is_acp {
             transcript::failure_turn_persistence_without_model_history(
                 &detail.display_transcript,
@@ -234,7 +237,10 @@ impl<'store> Conversation<'store> {
     /// History immediately before the selected prompt, and truncate the
     /// Display Transcript through it — the retried prompt deliberately stays
     /// visible while its replacement runs.
-    pub(crate) fn retry(&self, target: RetryTarget<'_>) -> Result<SessionDetail, ConversationError> {
+    pub(crate) fn retry(
+        &self,
+        target: RetryTarget<'_>,
+    ) -> Result<SessionDetail, ConversationError> {
         let detail = self.detail()?.ok_or(ConversationError::NotFound)?;
         let raw_history = detail.model_history.as_deref();
         if crate::providers::is_acp_provider(&detail.provider) && raw_history.is_none() {
@@ -249,14 +255,17 @@ impl<'store> Conversation<'store> {
             // silently rewrite history. Fork preserves exact state instead.
             // Retrying the latest turn is safe: the transcript seed captures
             // everything before it.
-            let user_turns = serde_json::from_str::<Vec<serde_json::Value>>(&detail.display_transcript)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter(|entry| entry.get("role").and_then(|role| role.as_str()) == Some("user"))
-                        .count()
-                })
-                .unwrap_or(0);
+            let user_turns =
+                serde_json::from_str::<Vec<serde_json::Value>>(&detail.display_transcript)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| {
+                                entry.get("role").and_then(|role| role.as_str()) == Some("user")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
             if target.prompt_index + 1 < user_turns {
                 return Err(ConversationError::MidThreadAcpRetryUnsupported);
             }
@@ -265,12 +274,8 @@ impl<'store> Conversation<'store> {
                 target.prompt_index,
                 target.prompt,
             )?;
-            self.store.persist_turn_with_acp(
-                &self.session_id,
-                &display_transcript,
-                None,
-                None,
-            )?;
+            self.store
+                .persist_turn_with_acp(&self.session_id, &display_transcript, None, None)?;
             return self.detail()?.ok_or(ConversationError::NotFound);
         }
         slicing::validate_turn_count(
@@ -279,18 +284,15 @@ impl<'store> Conversation<'store> {
             target.failed_response.then_some(target.prompt_index),
         )?;
         let history = slicing::history_before_turn(raw_history, target.prompt_index)?;
-        let model_history =
-            serde_json::to_string(&history).map_err(|_| ConversationError::UnwriteableModelHistory)?;
+        let model_history = serde_json::to_string(&history)
+            .map_err(|_| ConversationError::UnwriteableModelHistory)?;
         let display_transcript = slicing::transcript_through_prompt(
             &detail.display_transcript,
             target.prompt_index,
             target.prompt,
         )?;
-        self.store.persist_turn(
-            &self.session_id,
-            &display_transcript,
-            Some(&model_history),
-        )?;
+        self.store
+            .persist_turn(&self.session_id, &display_transcript, Some(&model_history))?;
         self.detail()?.ok_or(ConversationError::NotFound)
     }
 
@@ -326,18 +328,16 @@ impl<'store> Conversation<'store> {
             target.prompt_index,
             target.response_text,
         )?;
-        let model_history =
-            serde_json::to_string(&history).map_err(|_| ConversationError::UnwriteableModelHistory)?;
+        let model_history = serde_json::to_string(&history)
+            .map_err(|_| ConversationError::UnwriteableModelHistory)?;
         let display_transcript = slicing::transcript_through_response(
             &detail.display_transcript,
             target.prompt_index,
             target.response_text,
         )?;
-        Ok(self.store.fork_session(
-            &self.session_id,
-            &display_transcript,
-            &model_history,
-        )?)
+        Ok(self
+            .store
+            .fork_session(&self.session_id, &display_transcript, &model_history)?)
     }
 
     /// Read one window of the Display Transcript. `before` is exclusive and

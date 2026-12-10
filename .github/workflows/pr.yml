@@ -56,8 +56,14 @@ jobs:
       - name: Run Agent Contract Check
         run: bun run agent-contracts
 
+      - name: Run Version Sync Check
+        run: bun run version:check
+
       - name: Run Cargo Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+
+      - name: Run Cargo Fmt
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Run Frontend Tests
         run: bun run test

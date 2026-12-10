@@ -860,7 +860,11 @@ pub fn list_staged_skills(workspace: &Path) -> Result<Vec<StagedSkillSummary>, S
         if staged || has_rejected {
             let report = read_report(workspace, &entry.path());
             let staged_md = staged
-                .then(|| staged_path.as_ref().and_then(|p| fs::read_to_string(p).ok()))
+                .then(|| {
+                    staged_path
+                        .as_ref()
+                        .and_then(|p| fs::read_to_string(p).ok())
+                })
                 .flatten();
             let preview = staged_md.as_deref().map(preview_skill_md);
             let diff = staged_md.as_deref().and_then(|candidate| {

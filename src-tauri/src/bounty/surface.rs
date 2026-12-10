@@ -1,7 +1,7 @@
 use super::http_tool::{BountyHttpArgs, BountyHttpTool};
 use super::scope::BountyScope;
-use rig::tool::{Tool, ToolContext, ToolExecutionError};
 use reqwest::Url;
+use rig::tool::{Tool, ToolContext, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
@@ -100,10 +100,7 @@ fn trim(text: &str) -> Option<String> {
     if text.is_empty() {
         None
     } else {
-        Some(
-            crate::text_utils::truncate_text_bytes(&text, MAX_TEXT_CHARS)
-                .0,
-        )
+        Some(crate::text_utils::truncate_text_bytes(&text, MAX_TEXT_CHARS).0)
     }
 }
 
@@ -262,9 +259,11 @@ impl Tool for BountySurfaceTool {
             content_type: None,
             timeout_ms: args.timeout_ms,
         };
-        let http = self.http.call(context, http_args).await.map_err(|e| {
-            BountySurfaceError::Failed(e.to_string())
-        })?;
+        let http = self
+            .http
+            .call(context, http_args)
+            .await
+            .map_err(|e| BountySurfaceError::Failed(e.to_string()))?;
         if !http.success {
             return Ok(BountySurfaceOutput {
                 success: false,

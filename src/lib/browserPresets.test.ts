@@ -29,13 +29,9 @@ describe("browserPresets", () => {
   });
 
   it("chrome-devtools preset auto-connects with telemetry opted out", () => {
-    const preset = BROWSER_PRESETS.find(
-      (item) => item.id === "chrome-devtools-autoconnect"
-    )!;
+    const preset = BROWSER_PRESETS.find((item) => item.id === "chrome-devtools-autoconnect")!;
     const request = presetRequest(preset);
-    const argv = splitCommandLine(
-      [request.command, ...(request.args ?? [])].join(" ")
-    );
+    const argv = splitCommandLine([request.command, ...(request.args ?? [])].join(" "));
     expect(argv).toContain("--autoConnect");
     expect(argv).toContain("--no-usage-statistics");
     expect(argv).toContain("--no-performance-crux");

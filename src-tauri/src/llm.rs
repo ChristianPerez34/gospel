@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 
+use crate::agents::AgentDefinition;
 #[cfg(test)]
 use crate::harness_profile::guards_for_role;
-use crate::agents::AgentDefinition;
 use crate::harness_profile::{
     resolve_custom_agent_profile, resolve_harness_profile, ActiveWorkspaceContext, AgentRole,
     CustomAgentProfileRequest, HarnessProfile, HarnessProfileRequest, LoopDetector, LoopStatus,

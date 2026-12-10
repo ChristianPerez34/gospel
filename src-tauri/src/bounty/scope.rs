@@ -348,11 +348,10 @@ impl BountyScope {
             path: path.clone(),
             source,
         })?;
-        let file: ScopeFile =
-            serde_yaml::from_str(&raw).map_err(|source| ScopeError::Parse {
-                path: path.clone(),
-                source,
-            })?;
+        let file: ScopeFile = serde_yaml::from_str(&raw).map_err(|source| ScopeError::Parse {
+            path: path.clone(),
+            source,
+        })?;
         Self::from_file(file)
     }
 
@@ -386,11 +385,11 @@ impl BountyScope {
                 max_concurrent: Some(1),
             }),
             auth_profiles: file.auth_profiles,
-            max_response_bytes: file.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+            max_response_bytes: file
+                .max_response_bytes
+                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
             follow_redirects: file.follow_redirects,
-            timeout: Duration::from_secs(
-                file.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS),
-            ),
+            timeout: Duration::from_secs(file.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS)),
             in_scope,
             out_of_scope,
         })
@@ -432,8 +431,7 @@ impl BountyScope {
             self.follow_redirects
         ));
         if !self.auth_profiles.is_empty() {
-            let mut profiles: Vec<&str> =
-                self.auth_profiles.keys().map(String::as_str).collect();
+            let mut profiles: Vec<&str> = self.auth_profiles.keys().map(String::as_str).collect();
             profiles.sort_unstable();
             text.push_str(&format!("\nauth_profiles: {}", profiles.join(", ")));
         }
@@ -552,27 +550,32 @@ out_of_scope:
     #[test]
     fn allows_exact_host_and_path() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://example.com/api/users")).is_ok());
+        assert!(scope
+            .decide("GET", &url("https://example.com/api/users"))
+            .is_ok());
     }
 
     #[test]
     fn allows_wildcard_subdomain() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://app.example.com/dashboard")).is_ok());
+        assert!(scope
+            .decide("GET", &url("https://app.example.com/dashboard"))
+            .is_ok());
     }
 
     #[test]
     fn wildcard_does_not_match_apex() {
-        let scope = parse_scope(
-            "program: acme\nauthorized: true\nin_scope:\n  - host: '*.example.com'",
-        );
+        let scope =
+            parse_scope("program: acme\nauthorized: true\nin_scope:\n  - host: '*.example.com'");
         assert!(scope.decide("GET", &url("https://example.com/")).is_err());
     }
 
     #[test]
     fn denies_out_of_scope_path() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://example.com/api/admin/users")).is_err());
+        assert!(scope
+            .decide("GET", &url("https://example.com/api/admin/users"))
+            .is_err());
     }
 
     #[test]
@@ -584,7 +587,9 @@ out_of_scope:
     #[test]
     fn denies_mutations_by_default() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("POST", &url("https://example.com/api/users")).is_err());
+        assert!(scope
+            .decide("POST", &url("https://example.com/api/users"))
+            .is_err());
     }
 
     #[test]
@@ -592,7 +597,9 @@ out_of_scope:
         let scope = parse_scope(
             "program: acme\nauthorized: true\nallow_mutations: true\nin_scope:\n  - host: example.com",
         );
-        assert!(scope.decide("POST", &url("https://example.com/api/users")).is_ok());
+        assert!(scope
+            .decide("POST", &url("https://example.com/api/users"))
+            .is_ok());
     }
 
     #[test]
@@ -611,7 +618,9 @@ out_of_scope:
     #[test]
     fn denies_http_unless_enabled() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("http://example.com/api/users")).is_err());
+        assert!(scope
+            .decide("GET", &url("http://example.com/api/users"))
+            .is_err());
         let scope = parse_scope(
             "program: acme\nauthorized: true\nallow_http: true\nin_scope:\n  - host: example.com",
         );
@@ -635,7 +644,9 @@ out_of_scope:
     #[test]
     fn denies_unlisted_port() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://example.com:8443/api/users")).is_err());
+        assert!(scope
+            .decide("GET", &url("https://example.com:8443/api/users"))
+            .is_err());
     }
 
     #[test]
@@ -688,7 +699,10 @@ out_of_scope:
         let profile = scope.auth_profiles.get("user_a").unwrap();
         assert_eq!(
             profile.header_pair("user_a").unwrap(),
-            ("Authorization".to_string(), "Bearer secret-token".to_string())
+            (
+                "Authorization".to_string(),
+                "Bearer secret-token".to_string()
+            )
         );
     }
 

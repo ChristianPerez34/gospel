@@ -623,7 +623,10 @@ tools: [read_file, search_code]",
 
         let agents = discover_agents(Some(workspace.path()), None);
         assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].orchestration, Some(AgentOrchestration::CodeReview));
+        assert_eq!(
+            agents[0].orchestration,
+            Some(AgentOrchestration::CodeReview)
+        );
         let summary = AgentSummary::from(&agents[0]);
         let serialized = serde_json::to_value(&summary).unwrap();
         assert_eq!(serialized["orchestration"], "code_review");

@@ -199,10 +199,12 @@ pub(crate) async fn discover_custom_models(
     .await
     .map_err(|_| "Custom provider model listing timed out".to_string())?
     .map_err(|error| format!("Failed to list custom provider models: {error}"))?;
-    Ok(normalize_model_ids(listed.data.into_iter().map(|model| model.id))
-        .into_iter()
-        .map(|id| ModelRegistry::model_info(&custom.id, &id))
-        .collect())
+    Ok(
+        normalize_model_ids(listed.data.into_iter().map(|model| model.id))
+            .into_iter()
+            .map(|id| ModelRegistry::model_info(&custom.id, &id))
+            .collect(),
+    )
 }
 
 pub(crate) async fn copilot_config() -> Result<openai::OpenAIConfig, String> {
@@ -356,9 +358,7 @@ pub(crate) async fn grok_access_token(api_key: &str) -> Result<String, String> {
         Err(e) => {
             tracing::warn!("Grok token refresh failed ({e}); using stored access token");
             crate::grok_oauth::access_token(&auth_path).map_err(|stored_err| {
-                format!(
-                    "Grok OAuth session expired or invalid; sign in again ({e}; {stored_err})"
-                )
+                format!("Grok OAuth session expired or invalid; sign in again ({e}; {stored_err})")
             })
         }
     }
@@ -533,7 +533,11 @@ mod tests {
     #[tokio::test]
     async fn custom_gateway_streams_tool_calls_and_replays_results() {
         let http = sse_replies(&[TOOL_TURN, FINAL_TURN]);
-        let request = lookup_run(custom_chat_model(&http, "custom_test"), "Look it up", vec![]);
+        let request = lookup_run(
+            custom_chat_model(&http, "custom_test"),
+            "Look it up",
+            vec![],
+        );
         let result = crate::agent_runtime::run(request, |_| {}).await.unwrap();
         assert_eq!(result.full_response, "Done");
         let requests = http.requests();
@@ -549,7 +553,11 @@ mod tests {
     async fn custom_provider_tool_calls_replay_from_persisted_model_history() {
         let first_http = sse_replies(&[TOOL_TURN, FINAL_TURN]);
         let first = crate::agent_runtime::run(
-            lookup_run(custom_chat_model(&first_http, "custom_test"), "Look it up", vec![]),
+            lookup_run(
+                custom_chat_model(&first_http, "custom_test"),
+                "Look it up",
+                vec![],
+            ),
             |_| {},
         )
         .await
@@ -561,7 +569,11 @@ mod tests {
 
         let second_http = sse_replies(&[FINAL_TURN]);
         crate::agent_runtime::run(
-            lookup_run(custom_chat_model(&second_http, "custom_test"), "And again", restored),
+            lookup_run(
+                custom_chat_model(&second_http, "custom_test"),
+                "And again",
+                restored,
+            ),
             |_| {},
         )
         .await
@@ -995,7 +1007,10 @@ mod tests {
         assert_eq!(request.uri, "https://cli-chat-proxy.grok.com/v1/responses");
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_ne!(body.get("stream"), Some(&serde_json::json!(true)));
-        assert_ne!(header_value(&request.headers, "accept"), "text/event-stream");
+        assert_ne!(
+            header_value(&request.headers, "accept"),
+            "text/event-stream"
+        );
     }
 
     #[test]
