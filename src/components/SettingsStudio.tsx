@@ -153,7 +153,7 @@ function PolicyControls({
               <button
                 key={option.value}
                 type="button"
-                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
                   selected
                     ? "bg-surface-elevated text-accent-structure shadow-sm font-semibold"
                     : "text-text-muted hover:text-text-secondary"
@@ -178,7 +178,7 @@ function PolicyControls({
               <button
                 key={option.value}
                 type="button"
-                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
                   selected
                     ? "bg-surface-elevated text-accent-structure shadow-sm font-semibold"
                     : "text-text-muted hover:text-text-secondary"
@@ -593,7 +593,7 @@ ${
               <button
                 type="button"
                 onClick={() => setPersonaFilter("all")}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium tabular-nums transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium tabular-nums transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
                   personaFilter === "all"
                     ? "bg-surface-elevated text-text-primary shadow-sm"
                     : "text-text-muted hover:text-text-secondary"
@@ -605,7 +605,7 @@ ${
               <button
                 type="button"
                 onClick={() => setPersonaFilter("developer")}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
                   personaFilter === "developer"
                     ? "bg-surface-elevated text-accent-structure shadow-sm"
                     : "text-text-muted hover:text-text-secondary"
@@ -617,7 +617,7 @@ ${
               <button
                 type="button"
                 onClick={() => setPersonaFilter("agent")}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
                   personaFilter === "agent"
                     ? "bg-surface-elevated text-accent-action shadow-sm"
                     : "text-text-muted hover:text-text-secondary"
@@ -730,7 +730,7 @@ ${
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
-                      className="w-full pl-8 pr-7 py-1.5 text-xs bg-surface-sunken/80 rounded-lg text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent-action transition-[box-shadow,background-color] duration-150 ease-out-quart"
+                      className="w-full pl-8 pr-7 py-1.5 text-xs bg-surface-sunken/80 rounded-lg text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent-action transition-[background-color] duration-150 ease-out-quart"
                     />
                   </div>
                 </div>
@@ -823,7 +823,7 @@ ${
                 <span
                   className={`inline-flex items-center gap-1.5 text-status-success font-mono text-[10px] ${!isCompactViewport && isNavCollapsed ? "mx-auto" : "ml-auto"}`}
                 >
-                  <span className="w-1.5 h-1.5 rounded-full bg-status-success inline-block animate-pulse motion-reduce:animate-none" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-status-success inline-block" />
                   {(isCompactViewport || !isNavCollapsed) && "Harness Live"}
                 </span>
               </div>
@@ -854,7 +854,7 @@ ${
                   <button
                     type="button"
                     onClick={() => void autonomy.setMode("ask")}
-                    className={`p-4 rounded-xl text-left transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.98] ${
+                    className={`p-4 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
                       autonomy.mode === "ask"
                         ? "bg-surface-elevated text-text-primary shadow-md ring-1 ring-accent-action/50"
                         : "bg-surface-sunken/40 text-text-muted hover:bg-surface-sunken/70 hover:text-text-secondary"
@@ -880,7 +880,7 @@ ${
                   <button
                     type="button"
                     onClick={() => void autonomy.setMode("auto")}
-                    className={`p-4 rounded-xl text-left transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.98] ${
+                    className={`p-4 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
                       autonomy.mode === "auto"
                         ? "bg-surface-elevated text-text-primary shadow-md ring-1 ring-accent-signal/50"
                         : "bg-surface-sunken/40 text-text-muted hover:bg-surface-sunken/70 hover:text-text-secondary"
@@ -983,7 +983,7 @@ ${
                           setNewDenyRule("");
                         }
                       }}
-                      className="min-w-0 flex-1 px-3 py-1.5 text-xs bg-surface-sunken/80 rounded-lg text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent-action font-mono transition-[box-shadow,background-color] duration-150 ease-out-quart"
+                      className="min-w-0 flex-1 px-3 py-1.5 text-xs bg-surface-sunken/80 rounded-lg text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent-action font-mono transition-[background-color] duration-150 ease-out-quart"
                     />
                     <button
                       type="button"
@@ -1095,7 +1095,7 @@ ${
                         key={mode}
                         type="button"
                         onClick={() => onThemePreferenceChange(mode)}
-                        className={`p-3.5 rounded-xl text-left transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.98] ${
+                        className={`p-3.5 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
                           themePreference === mode
                             ? "bg-surface-overlay text-text-primary ring-1 ring-accent-action/50 shadow-sm"
                             : "bg-surface-sunken/60 text-text-muted hover:text-text-secondary hover:bg-surface-sunken/90"
@@ -1360,7 +1360,7 @@ ${
                     <button
                       type="button"
                       onClick={() => setSidecarTab("tester")}
-                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.95] ${
+                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] ${
                         sidecarTab === "tester"
                           ? "bg-surface-elevated text-text-primary font-medium shadow-sm"
                           : "text-text-muted hover:text-text-secondary"
@@ -1371,7 +1371,7 @@ ${
                     <button
                       type="button"
                       onClick={() => setSidecarTab("preamble")}
-                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,box-shadow,transform] duration-150 ease-out-quart active:scale-[0.95] ${
+                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] ${
                         sidecarTab === "preamble"
                           ? "bg-surface-elevated text-text-primary font-medium shadow-sm"
                           : "text-text-muted hover:text-text-secondary"
@@ -1409,7 +1409,7 @@ ${
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
-                      className="w-full px-2.5 py-1 text-[11px] bg-surface-sunken/80 rounded-md font-mono text-text-primary focus:outline-none focus:ring-1 focus:ring-accent-action transition-[box-shadow,background-color] duration-150 ease-out-quart"
+                      className="w-full px-2.5 py-1 text-[11px] bg-surface-sunken/80 rounded-md font-mono text-text-primary focus:outline-none focus:ring-1 focus:ring-accent-action transition-[background-color] duration-150 ease-out-quart"
                     />
 
                     {/* Preset Command Chips for 1-Click Testing */}
@@ -1457,7 +1457,7 @@ ${
                       onChange={(e) => setTestPrompt(e.target.value)}
                       placeholder="Type sample prompt..."
                       enterKeyHint="done"
-                      className="w-full px-2.5 py-1 text-[11px] bg-surface-sunken/80 rounded-md text-text-primary focus:outline-none focus:ring-1 focus:ring-accent-action transition-[box-shadow,background-color] duration-150 ease-out-quart"
+                      className="w-full px-2.5 py-1 text-[11px] bg-surface-sunken/80 rounded-md text-text-primary focus:outline-none focus:ring-1 focus:ring-accent-action transition-[background-color] duration-150 ease-out-quart"
                     />
 
                     {/* Preset Prompt Chips for 1-Click Testing */}

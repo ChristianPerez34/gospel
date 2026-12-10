@@ -1028,32 +1028,41 @@ function CustomServerEditor({
         {draft.transport === "http" ? "Headers" : "Environment"}
       </button>
 
-      {draft.showAdvanced && (
-        <div className="grid gap-2">
-          <p className="m-0 text-caption text-text-muted">
-            {draft.transport === "http"
-              ? "Locked headers are stored in the credential store and sent with every request. OAuth servers sign in through the browser after you add them."
-              : "Locked values are stored in the credential store and passed to the process only."}
-          </p>
-          {draft.transport === "http" ? (
-            <PairRows
-              pairs={draft.headers}
-              valuePlaceholder="value"
-              addLabel="Header"
-              removeLabel="Remove header"
-              onChange={(headers) => onChange({ ...draft, headers })}
-            />
-          ) : (
-            <PairRows
-              pairs={draft.env}
-              valuePlaceholder="value"
-              addLabel="Variable"
-              removeLabel="Remove variable"
-              onChange={(env) => onChange({ ...draft, env })}
-            />
-          )}
+      <div
+        ref={(element) => {
+          if (element) element.inert = !draft.showAdvanced;
+        }}
+        className="mcp-advanced-disclosure"
+        data-open={draft.showAdvanced ? "true" : "false"}
+        aria-hidden={!draft.showAdvanced}
+      >
+        <div className="mcp-advanced-disclosure-clip">
+          <div className="mcp-advanced-content grid gap-2">
+            <p className="m-0 text-caption text-text-muted">
+              {draft.transport === "http"
+                ? "Locked headers are stored in the credential store and sent with every request. OAuth servers sign in through the browser after you add them."
+                : "Locked values are stored in the credential store and passed to the process only."}
+            </p>
+            {draft.transport === "http" ? (
+              <PairRows
+                pairs={draft.headers}
+                valuePlaceholder="value"
+                addLabel="Header"
+                removeLabel="Remove header"
+                onChange={(headers) => onChange({ ...draft, headers })}
+              />
+            ) : (
+              <PairRows
+                pairs={draft.env}
+                valuePlaceholder="value"
+                addLabel="Variable"
+                removeLabel="Remove variable"
+                onChange={(env) => onChange({ ...draft, env })}
+              />
+            )}
+          </div>
         </div>
-      )}
+      </div>
 
       {errors.length > 0 && (
         <div className="grid gap-1 rounded-sm border border-status-error bg-surface-base px-2 py-1.5">

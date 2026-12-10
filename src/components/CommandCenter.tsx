@@ -360,7 +360,7 @@ export function CommandCenter({
             <ul className="command-task-list" aria-hidden="true">
               {["sk-1", "sk-2", "sk-3", "sk-4"].map((id) => (
                 <li key={id}>
-                  <div className="command-task-row is-idle animate-pulse motion-reduce:animate-none">
+                  <div className="command-task-row is-idle">
                     <span className="command-task-content">
                       <span className="command-task-icon">
                         <CircleDot size={16} />

@@ -1,5 +1,5 @@
 import { Check, ChevronDown, ChevronUp, Copy } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { ApprovalDecision, ApprovalRisk, TurnBlock } from "../types";
 
@@ -52,6 +52,8 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
   const [busy, setBusy] = useState<ApprovalDecision | null>(null);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [expandedHeight, setExpandedHeight] = useState(192);
+  const commandRef = useRef<HTMLDivElement>(null);
   const [now, setNow] = useState(Date.now);
   const isPending = block.status === "pending";
   const expiresAtMs = block.expiresAtMs;
@@ -110,6 +112,13 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
     }
   };
 
+  const toggleExpanded = () => {
+    if (!expanded && commandRef.current) {
+      setExpandedHeight(Math.max(commandRef.current.scrollHeight, 192));
+    }
+    setExpanded((value) => !value);
+  };
+
   const copySummary = useCallback(async () => {
     try {
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -124,7 +133,7 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
 
   return (
     <li
-      className="approval-card grid min-w-0 gap-2.5 rounded-lg border border-surface-overlay bg-surface-elevated p-3 transition-[opacity,transform,border-color] duration-200 ease-out"
+      className="approval-card grid min-w-0 gap-2.5 rounded-lg border border-surface-overlay bg-surface-elevated p-3"
       data-approval-id={block.id}
       data-approval-status={block.status}
       aria-label={`${block.title}: ${block.summary}`}
@@ -152,11 +161,11 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
 
       <div className="group/cmd relative min-w-0 rounded-md border border-surface-overlay/80 bg-surface-base p-2.5 font-mono text-body-sm text-text-primary">
         <div
-          className={`${
-            expanded ? "max-h-none" : "max-h-48"
-          } overflow-y-auto overflow-x-hidden overscroll-contain break-words [overflow-wrap:anywhere] whitespace-pre-wrap select-text ${
+          ref={commandRef}
+          className={`overflow-y-auto overflow-x-hidden overscroll-contain break-words [overflow-wrap:anywhere] whitespace-pre-wrap select-text transition-[height] duration-[180ms] ease-out-quart ${
             isLongSummary ? "pr-14" : "pr-7"
           } font-mono text-mono`}
+          style={isLongSummary ? { height: expanded ? expandedHeight : 192 } : undefined}
           title={block.summary}
         >
           {block.summary}
@@ -165,8 +174,8 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
           {isLongSummary && (
             <button
               type="button"
-              onClick={() => setExpanded((v) => !v)}
-              className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-80 transition-[color,background-color,opacity,transform] duration-150 ease-out hover:bg-surface-overlay hover:text-text-primary hover:opacity-100 focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
+              onClick={toggleExpanded}
+              className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-80 transition-[color,background-color,opacity,transform] duration-150 ease-out-quart hover:bg-surface-overlay hover:text-text-primary hover:opacity-100 focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
               title={expanded ? "Collapse command" : "Expand full command"}
               aria-label={expanded ? "Collapse command" : "Expand full command"}
               aria-expanded={expanded}
@@ -181,7 +190,7 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
           <button
             type="button"
             onClick={copySummary}
-            className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-0 [@media(hover:none)]:opacity-80 transition-[color,background-color,opacity,transform] duration-150 ease-out hover:bg-surface-overlay hover:text-text-primary focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
+            className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-0 [@media(hover:none)]:opacity-80 transition-[color,background-color,opacity,transform] duration-150 ease-out-quart hover:bg-surface-overlay hover:text-text-primary focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
             title={copied ? "Copied" : "Copy command"}
             aria-label={copied ? "Copied" : "Copy command"}
           >
@@ -206,7 +215,6 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
             disabled={!canResolve}
             aria-busy={busy === "approve"}
             data-testid={`approval-allow-${block.id}`}
-            className="transition-transform duration-150 ease-out active:scale-[0.97]"
           >
             Allow
           </Button>
@@ -218,7 +226,6 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
               disabled={!canResolve}
               aria-busy={busy === "always_allow"}
               data-testid={`approval-always-allow-${block.id}`}
-              className="transition-transform duration-150 ease-out active:scale-[0.97]"
               title="Automatically execute this command in the future without asking"
             >
               Always Allow
@@ -231,7 +238,6 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
             disabled={!canResolve}
             aria-busy={busy === "deny"}
             data-testid={`approval-deny-${block.id}`}
-            className="transition-transform duration-150 ease-out active:scale-[0.97]"
           >
             Deny
           </Button>

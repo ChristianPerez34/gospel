@@ -79,7 +79,7 @@ function ExternalLinkDialogContent({
   };
 
   return createPortal(
-    <div className="fixed inset-0 z-[var(--z-dialog)] flex items-center justify-center bg-scrim">
+    <div className="external-link-scrim fixed inset-0 z-[var(--z-dialog)] flex items-center justify-center bg-scrim">
       <button
         type="button"
         aria-label="Close link dialog"
@@ -93,7 +93,7 @@ function ExternalLinkDialogContent({
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="relative mx-4 flex w-full max-w-md flex-col gap-4 rounded-xl border border-[var(--surface-line)] bg-surface-elevated p-6 text-text-primary shadow-[var(--shadow-dialog)]"
+        className="external-link-dialog relative mx-4 flex w-full max-w-md flex-col gap-4 rounded-xl border border-[var(--surface-line)] bg-surface-elevated p-6 text-text-primary shadow-[var(--shadow-dialog)]"
       >
         <Button
           variant="ghost"
