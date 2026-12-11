@@ -21,6 +21,14 @@ import { ApprovalCard } from "./ApprovalCard";
 import { linkSafety } from "./ExternalLinkDialog";
 import { type MessageActionCallbacks, MessageActions } from "./MessageActions";
 import { MessageBlock } from "./MessageBlock";
+import {
+  ThinkingIndicatorPrototype,
+  ThinkingPrototypeSwitcher,
+  type ThinkingPrototypeVariant,
+  thinkingPreviewPinned,
+  thinkingPrototypeArmed,
+  useThinkingPrototypeVariant,
+} from "./ThinkingIndicatorPrototype";
 
 interface ChatViewProps extends MessageActionCallbacks {
   messages: Message[];
@@ -40,6 +48,7 @@ interface AgentTurnBlockProps extends MessageActionCallbacks {
   message?: Message;
   currentTurn?: CurrentTurn;
   isThinking: boolean;
+  thinkingVariant?: ThinkingPrototypeVariant;
   onResolveApproval?: (id: string, decision: ApprovalDecision) => Promise<void>;
 }
 
@@ -301,12 +310,20 @@ function AgentTextBlock({ block, live }: { block: TextTurnBlock; live: boolean }
   );
 }
 
-function ReasoningBlock({ block }: { block: ReasoningTurnBlock }) {
+function ReasoningBlock({
+  block,
+  variant,
+}: {
+  block: ReasoningTurnBlock;
+  variant: ThinkingPrototypeVariant;
+}) {
   if (!block.text) return null;
   return (
     <div
       className="agent-reasoning-block ml-16 w-[calc(100%-3.25rem)] min-w-0 max-w-[680px] rounded-md border border-dashed border-surface-overlay bg-surface-base/40 px-3 py-2 text-caption text-text-muted font-mono whitespace-pre-wrap [overflow-wrap:anywhere]"
       data-testid={`agent-reasoning-${block.id}`}
+      data-thinking-variant={variant}
+      data-phase={block.phase}
       aria-live="polite"
     >
       {block.text}
@@ -314,7 +331,7 @@ function ReasoningBlock({ block }: { block: ReasoningTurnBlock }) {
   );
 }
 
-function AgentHeader({ timestamp }: { timestamp: Date }) {
+function AgentHeader({ timestamp, thinking = false }: { timestamp: Date; thinking?: boolean }) {
   const timeStr = timestamp.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
@@ -323,7 +340,9 @@ function AgentHeader({ timestamp }: { timestamp: Date }) {
   return (
     <div className="flex items-center gap-2">
       <div
-        className="agent-avatar w-[22px] h-[22px] rounded-full flex items-center justify-center font-body text-caption font-semibold shrink-0 bg-accent-action text-text-inverse"
+        className={`agent-avatar w-[22px] h-[22px] rounded-full flex items-center justify-center font-body text-caption font-semibold shrink-0 bg-accent-action text-text-inverse ${
+          thinking ? "agent-avatar--thinking" : ""
+        }`}
         aria-hidden="true"
       >
         G
@@ -338,6 +357,7 @@ function AgentTurnBlock({
   message,
   currentTurn,
   isThinking,
+  thinkingVariant = "loom",
   onResolveApproval,
   onRetry,
   onFork,
@@ -360,33 +380,39 @@ function AgentTurnBlock({
   // pending: drop resolved approvals before segment coalescing and strip any
   // leftover reasoning or approval blocks from finalized messages.
   const blocks = liveBlocks.filter((block) => isRenderedTurnBlock(block, isLive));
-  const visibleBlocks =
-    blocks.length > 0 || !isThinking
-      ? blocks
-      : [{ kind: "text" as const, id: `${turnId}-thinking`, text: "Thinking..." }];
+  const showThinkingIndicator = blocks.length === 0 && isThinking;
+  const visibleBlocks = blocks;
   const toolBlocks = visibleBlocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
   const showActions = Boolean(message && !currentTurn);
   const segments = useMemo(() => coalesceBlocks(visibleBlocks), [visibleBlocks]);
 
   return (
     <div className="agent-turn group flex flex-col gap-2" data-testid={`agent-turn-${turnId}`}>
-      <AgentHeader timestamp={timestamp} />
+      <AgentHeader timestamp={timestamp} thinking={showThinkingIndicator} />
       {isLive && toolBlocks.some((block) => block.status === "calling") && (
         <div className="running-pill-wrap ml-16 flex w-[calc(100%-3.25rem)] max-w-[960px] flex-col">
           <RunningPill toolBlocks={toolBlocks} />
         </div>
       )}
-      {segments.map((segment) =>
-        segment.kind === "text" ? (
-          <AgentTextBlock block={segment.block} live={isLive} key={segment.block.id} />
-        ) : segment.kind === "reasoning" ? (
-          <ReasoningBlock block={segment.block} key={segment.block.id} />
-        ) : (
-          <ToolTimeline
-            blocks={segment.blocks}
-            key={`tools-${segment.blocks[0].id}`}
-            onResolveApproval={onResolveApproval}
-          />
+      {showThinkingIndicator ? (
+        <ThinkingIndicatorPrototype variant={thinkingVariant} />
+      ) : (
+        segments.map((segment) =>
+          segment.kind === "text" ? (
+            <AgentTextBlock block={segment.block} live={isLive} key={segment.block.id} />
+          ) : segment.kind === "reasoning" ? (
+            <ReasoningBlock
+              block={segment.block}
+              key={segment.block.id}
+              variant={thinkingVariant}
+            />
+          ) : (
+            <ToolTimeline
+              blocks={segment.blocks}
+              key={`tools-${segment.blocks[0].id}`}
+              onResolveApproval={onResolveApproval}
+            />
+          )
         )
       )}
       {message && !currentTurn && <VerificationRow message={message} />}
@@ -420,7 +446,11 @@ export function ChatView({
 }: ChatViewProps) {
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const shouldFollowRef = useRef(true);
-  const isEmpty = messages.length === 0 && !currentTurn && !isThinking && !historyLoading;
+  const [thinkingVariant, selectThinkingVariant] = useThinkingPrototypeVariant();
+  const prototypePinned = thinkingPreviewPinned();
+  const prototypeArmed = thinkingPrototypeArmed();
+  const effectiveIsThinking = isThinking || prototypePinned;
+  const isEmpty = messages.length === 0 && !currentTurn && !effectiveIsThinking && !historyLoading;
   const visibleTurns = useMemo(() => {
     const turns: Array<
       | { type: "message"; message: Message }
@@ -429,14 +459,14 @@ export function ChatView({
     > = messages.map((message) => ({ type: "message", message }));
     if (currentTurn) {
       turns.push({ type: "currentTurn", currentTurn });
-    } else if (isThinking) {
+    } else if (effectiveIsThinking) {
       const lastMessage = messages[messages.length - 1];
-      if (lastMessage?.role !== "agent") {
+      if (prototypePinned || lastMessage?.role !== "agent") {
         turns.push({ type: "thinking" });
       }
     }
     return turns;
-  }, [messages, currentTurn, isThinking]);
+  }, [messages, currentTurn, effectiveIsThinking, prototypePinned]);
   const firstMessageIdRef = useRef<string | null>(null);
   const lastScrollHeightRef = useRef(0);
   const updateShouldFollow = useCallback(() => {
@@ -527,7 +557,8 @@ export function ChatView({
               <AgentTurnBlock
                 key={turn.currentTurn.id}
                 currentTurn={turn.currentTurn}
-                isThinking={isThinking}
+                isThinking={effectiveIsThinking}
+                thinkingVariant={thinkingVariant}
                 onResolveApproval={onResolveApproval}
               />
             );
@@ -543,7 +574,8 @@ export function ChatView({
                   content: "",
                   timestamp: new Date(0),
                 }}
-                isThinking={isThinking}
+                isThinking={effectiveIsThinking}
+                thinkingVariant={thinkingVariant}
                 onResolveApproval={onResolveApproval}
               />
             );
@@ -554,7 +586,8 @@ export function ChatView({
             <AgentTurnBlock
               key={msg.id}
               message={msg}
-              isThinking={isThinking}
+              isThinking={effectiveIsThinking}
+              thinkingVariant={thinkingVariant}
               onResolveApproval={onResolveApproval}
               onRetry={onRetry}
               onFork={onFork}
@@ -567,6 +600,9 @@ export function ChatView({
           );
         })}
       </div>
+      {prototypeArmed && (
+        <ThinkingPrototypeSwitcher current={thinkingVariant} onChange={selectThinkingVariant} />
+      )}
     </main>
   );
 }

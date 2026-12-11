@@ -2,6 +2,7 @@
 @import "streamdown/styles.css";
 @import "./tokens.css";
 @import "./components.css";
+@import "./thinking-prototype.css";
 @import "shadcn/tailwind.css";
 
 @custom-variant dark (&:is(:root:not([data-theme="light"]) *));

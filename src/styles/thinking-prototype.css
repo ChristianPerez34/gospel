@@ -1,0 +1,849 @@
+/* PROTOTYPE — throwaway thinking-state exploration. Remove with
+ * ThinkingIndicatorPrototype.tsx after the winning direction is chosen. */
+
+.agent-avatar {
+  position: relative;
+}
+
+.agent-avatar--thinking {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-structure) 42%, transparent);
+}
+
+.agent-avatar--thinking::before {
+  position: absolute;
+  inset: -5px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 218deg,
+    color-mix(in srgb, var(--agent-cyan) 82%, transparent) 260deg,
+    var(--accent-structure) 294deg,
+    transparent 336deg
+  );
+  content: "";
+  animation: thinking-avatar-orbit 1.9s linear infinite;
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px));
+  pointer-events: none;
+}
+
+.thinking-prototype {
+  position: relative;
+  width: calc(100% - 3.25rem);
+  max-width: 680px;
+  min-width: 0;
+  margin-left: 4rem;
+  color: var(--text-secondary);
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 180ms var(--ease-out-quart),
+    transform 180ms var(--ease-out-quart);
+}
+
+@starting-style {
+  .thinking-prototype {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+
+.thinking-prototype-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.thinking-prototype-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 2px;
+}
+
+.thinking-prototype-ellipsis i {
+  width: 2px;
+  height: 2px;
+  border-radius: var(--radius-full);
+  background: currentcolor;
+  animation: thinking-ellipsis 1.35s ease-in-out infinite;
+}
+
+.thinking-prototype-ellipsis i:nth-child(2) {
+  animation-delay: 140ms;
+}
+
+.thinking-prototype-ellipsis i:nth-child(3) {
+  animation-delay: 280ms;
+}
+
+/* The same motion language carries into live reasoning without hiding it. */
+.agent-reasoning-block {
+  --reasoning-accent: var(--agent-cyan);
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.agent-reasoning-block[data-thinking-variant="aurora"] {
+  --reasoning-accent: var(--accent-action);
+  border-style: solid;
+  background:
+    radial-gradient(
+      circle at 8% 0%,
+      color-mix(in srgb, var(--accent-action) 9%, transparent),
+      transparent 44%
+    ),
+    color-mix(in srgb, var(--surface-base) 88%, transparent);
+}
+
+.agent-reasoning-block[data-thinking-variant="orbit"] {
+  --reasoning-accent: var(--accent-signal);
+  border-style: dotted;
+}
+
+.agent-reasoning-block::before {
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 0;
+  width: 2px;
+  border-radius: var(--radius-full);
+  background: linear-gradient(
+    180deg,
+    transparent,
+    color-mix(in srgb, var(--reasoning-accent) 72%, var(--text-inverse) 8%),
+    transparent
+  );
+  content: "";
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--reasoning-accent) 42%, transparent));
+  opacity: 0.72;
+  animation: thinking-reasoning-edge 1.8s ease-in-out infinite;
+}
+
+.agent-reasoning-block::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  width: 88px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--reasoning-accent) 8%, transparent),
+    transparent
+  );
+  content: "";
+  pointer-events: none;
+  transform: translateX(-110%);
+  animation: thinking-reasoning-sweep 2.9s cubic-bezier(0.77, 0, 0.175, 1) infinite;
+}
+
+.agent-reasoning-block[data-phase="complete"]::after {
+  animation-duration: 4.8s;
+  opacity: 0.52;
+}
+
+/* Variant A — Signal loom: language as a compact terminal waveform. */
+.thinking-loom {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  min-height: 46px;
+  padding: 8px 0 10px;
+  overflow: hidden;
+  column-gap: 18px;
+}
+
+.thinking-loom::before,
+.thinking-loom::after {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--surface-line) 72%, var(--accent-structure) 28%) 14%,
+    color-mix(in srgb, var(--surface-line) 72%, var(--accent-structure) 28%) 86%,
+    transparent
+  );
+  content: "";
+}
+
+.thinking-loom::before {
+  top: 0;
+}
+
+.thinking-loom::after {
+  bottom: 0;
+  opacity: 0.64;
+}
+
+.thinking-loom-copy {
+  display: flex;
+  align-items: center;
+  min-width: 86px;
+}
+
+.thinking-loom-wave {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  min-width: 0;
+  gap: 4px;
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, #000 5%, #000 95%, transparent);
+}
+
+.thinking-loom-wave i {
+  width: 2px;
+  max-width: 3px;
+  height: 24px;
+  flex: 1 0 1px;
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--accent-structure) 72%, var(--agent-cyan) 28%);
+  opacity: 0.24;
+  transform: scaleY(0.24);
+  transform-origin: center;
+  animation: thinking-loom-wave 1.75s ease-in-out infinite;
+  animation-delay: calc(var(--i) * -72ms);
+}
+
+.thinking-loom-wave i:nth-child(4n + 2) {
+  background: var(--accent-action);
+}
+
+.thinking-loom-wave i:nth-child(4n + 3) {
+  background: color-mix(in srgb, var(--agent-cyan) 74%, var(--accent-structure) 26%);
+}
+
+.thinking-loom-scanline {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 30%;
+  height: 1px;
+  overflow: visible;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--agent-cyan) 78%, var(--text-inverse) 22%),
+    transparent
+  );
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--agent-cyan) 54%, transparent));
+  transform: translateX(-120%);
+  animation: thinking-scanline 2.7s linear infinite;
+}
+
+/* Variant B — Aurora draft: the answer shell condenses out of light. */
+.thinking-aurora-frame {
+  position: relative;
+  padding: 1px;
+  overflow: hidden;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface-overlay) 76%, transparent);
+  box-shadow: 0 14px 42px rgb(0 0 0 / 18%);
+  isolation: isolate;
+}
+
+.thinking-aurora-frame::before {
+  position: absolute;
+  inset: -130%;
+  z-index: -1;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 206deg,
+    color-mix(in srgb, var(--agent-cyan) 68%, transparent) 248deg,
+    color-mix(in srgb, var(--accent-structure) 92%, var(--text-inverse) 8%) 285deg,
+    color-mix(in srgb, var(--agent-violet) 68%, transparent) 315deg,
+    transparent 352deg
+  );
+  content: "";
+  animation: thinking-rotate 3.8s linear infinite;
+}
+
+.thinking-aurora-frame::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 3%);
+  content: "";
+  pointer-events: none;
+}
+
+.thinking-aurora-inner {
+  position: relative;
+  min-height: 78px;
+  padding: 13px 15px 15px;
+  overflow: hidden;
+  border-radius: 13px;
+  background:
+    radial-gradient(
+      circle at 18% 0%,
+      color-mix(in srgb, var(--accent-action) 15%, transparent),
+      transparent 42%
+    ),
+    radial-gradient(
+      circle at 86% 100%,
+      color-mix(in srgb, var(--agent-cyan) 9%, transparent),
+      transparent 38%
+    ),
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--surface-elevated) 91%, var(--accent-action) 9%),
+      var(--surface-base) 58%
+    );
+}
+
+.thinking-aurora-beam {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 34%;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--agent-cyan) 72%, var(--text-inverse) 28%),
+    transparent
+  );
+  filter: drop-shadow(0 0 7px color-mix(in srgb, var(--accent-structure) 55%, transparent));
+  transform: translateX(-115%);
+  animation: thinking-scanline 3.2s cubic-bezier(0.77, 0, 0.175, 1) infinite;
+}
+
+.thinking-aurora-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.thinking-aurora-seed {
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--accent-structure);
+  box-shadow:
+    0 0 8px color-mix(in srgb, var(--accent-structure) 62%, transparent),
+    0 0 18px color-mix(in srgb, var(--agent-cyan) 30%, transparent);
+  transform: rotate(45deg) scale(0.86);
+  animation: thinking-aurora-seed 1.9s ease-in-out infinite;
+}
+
+.thinking-aurora-compose-row {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  margin-top: 11px;
+  gap: 10px;
+}
+
+.thinking-aurora-token-stream {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  flex: 1;
+  gap: 5px;
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, #000 3% 97%, transparent);
+}
+
+.thinking-aurora-token-stream i {
+  display: block;
+  width: var(--token-width);
+  height: calc(var(--token-height) + 3px);
+  flex: 0 0 auto;
+  border-radius: var(--radius-full);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent-structure) 72%, var(--text-inverse) 8%),
+    color-mix(in srgb, var(--accent-action) 62%, var(--surface-overlay) 38%)
+  );
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent-action) 24%, transparent);
+  opacity: 0.18;
+  transform: scaleY(0.32);
+  transform-origin: center;
+  animation: thinking-token-materialize 1.95s ease-in-out infinite;
+  animation-delay: calc(var(--i) * -92ms);
+}
+
+.thinking-aurora-token-stream i:nth-child(3n) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--agent-cyan) 72%, var(--text-inverse) 8%),
+    color-mix(in srgb, var(--agent-cyan) 42%, var(--surface-overlay) 58%)
+  );
+}
+
+.thinking-aurora-token-stream i:nth-child(4n) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent-signal) 62%, var(--text-inverse) 6%),
+    color-mix(in srgb, var(--accent-signal) 34%, var(--surface-overlay) 66%)
+  );
+}
+
+.thinking-aurora-caret {
+  width: 2px;
+  height: 20px;
+  flex: 0 0 auto;
+  border-radius: var(--radius-full);
+  background: var(--accent-structure);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent-structure) 66%, transparent);
+  animation: thinking-caret-blink 1.05s steps(2, jump-none) infinite;
+}
+
+/* Variant C — Orbital cognition: a tiny instrument cluster, not a card. */
+.thinking-orbit {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  align-items: center;
+  min-height: 68px;
+  padding: 4px 0;
+  column-gap: 12px;
+}
+
+.thinking-orbit::after {
+  position: absolute;
+  right: 0;
+  bottom: 2px;
+  left: 70px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--surface-line) 70%, var(--accent-structure) 30%),
+    transparent
+  );
+  content: "";
+}
+
+.thinking-orbit-system {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: var(--radius-full);
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--accent-action) 17%, transparent) 0 26%,
+    transparent 62%
+  );
+}
+
+.thinking-orbit-core {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-full);
+  background: var(--accent-structure);
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--accent-structure) 58%, transparent),
+    0 0 24px color-mix(in srgb, var(--accent-action) 35%, transparent);
+  transform: translate(-50%, -50%);
+  animation: thinking-core-breathe 2.1s ease-in-out infinite;
+}
+
+.thinking-orbit-ring {
+  position: absolute;
+  border: 1px dashed color-mix(in srgb, var(--text-muted) 46%, transparent);
+  border-radius: var(--radius-full);
+  animation: thinking-rotate 4.8s linear infinite;
+}
+
+.thinking-orbit-ring::before {
+  position: absolute;
+  top: -3px;
+  left: calc(50% - 2.5px);
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--agent-cyan);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--agent-cyan) 62%, transparent);
+  content: "";
+}
+
+.thinking-orbit-ring-one {
+  inset: 2px;
+}
+
+.thinking-orbit-ring-two {
+  inset: 8px;
+  opacity: 0.8;
+  animation-duration: 3.6s;
+  animation-direction: reverse;
+}
+
+.thinking-orbit-ring-two::before {
+  width: 4px;
+  height: 4px;
+  background: var(--accent-signal);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--accent-signal) 58%, transparent);
+}
+
+.thinking-orbit-ring-three {
+  inset: 15px;
+  border-style: dotted;
+  opacity: 0.52;
+  animation-duration: 5.7s;
+}
+
+.thinking-orbit-ring-three::before {
+  width: 3px;
+  height: 3px;
+  background: var(--accent-structure);
+}
+
+.thinking-orbit-readout {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.thinking-orbit-readout::before {
+  position: absolute;
+  top: 27px;
+  left: -12px;
+  width: 12px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--agent-cyan) 68%, transparent),
+    transparent
+  );
+  content: "";
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--agent-cyan) 38%, transparent));
+}
+
+.thinking-orbit-sparkline {
+  display: block;
+  width: 100%;
+  height: 34px;
+  overflow: visible;
+}
+
+.thinking-orbit-path-base,
+.thinking-orbit-path-pulse {
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 1.5;
+}
+
+.thinking-orbit-path-base {
+  stroke: color-mix(in srgb, var(--text-muted) 34%, transparent);
+  stroke-dasharray: 0.018 0.038;
+}
+
+.thinking-orbit-path-pulse {
+  stroke: color-mix(in srgb, var(--agent-cyan) 72%, var(--accent-structure) 28%);
+  stroke-dasharray: 0.16 0.84;
+  stroke-dashoffset: 1;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--agent-cyan) 52%, transparent));
+  animation: thinking-path-run 2.15s linear infinite;
+}
+
+.thinking-orbit-node {
+  fill: var(--accent-structure);
+  opacity: 0.28;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: thinking-node-ping 2.4s ease-in-out infinite;
+}
+
+.thinking-orbit-node-b {
+  animation-delay: 320ms;
+}
+
+.thinking-orbit-node-c {
+  animation-delay: 640ms;
+}
+
+.thinking-orbit-node-d {
+  animation-delay: 960ms;
+}
+
+/* Dev-only prototype switcher. Deliberately outside the product visual language. */
+.prototype-variant-switcher {
+  position: fixed;
+  bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  left: 50%;
+  z-index: var(--z-toast);
+  display: inline-flex;
+  align-items: center;
+  max-width: calc(100vw - 24px);
+  padding: 4px;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 68%);
+  border-radius: var(--radius-full);
+  background: rgb(244 244 245 / 96%);
+  color: #17171a;
+  box-shadow: 0 14px 38px rgb(0 0 0 / 40%);
+  font-family: var(--font-body);
+  font-size: 11px;
+  line-height: 1;
+  transform: translateX(-50%);
+}
+
+.prototype-variant-switcher button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 15px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .prototype-variant-switcher button:hover {
+    background: rgb(0 0 0 / 8%);
+  }
+}
+
+.prototype-variant-switcher-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.prototype-variant-switcher-label span {
+  color: rgb(0 0 0 / 48%);
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+}
+
+.prototype-variant-switcher-label strong {
+  font-weight: 600;
+}
+
+@keyframes thinking-avatar-orbit {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes thinking-rotate {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes thinking-ellipsis {
+  0%,
+  100% {
+    opacity: 0.24;
+    transform: translateY(0);
+  }
+
+  42% {
+    opacity: 1;
+    transform: translateY(-1px);
+  }
+}
+
+@keyframes thinking-loom-wave {
+  0%,
+  100% {
+    opacity: 0.22;
+    transform: scaleY(0.24);
+  }
+
+  42% {
+    opacity: 0.95;
+    transform: scaleY(1);
+  }
+
+  68% {
+    opacity: 0.48;
+    transform: scaleY(0.52);
+  }
+}
+
+@keyframes thinking-scanline {
+  to {
+    transform: translateX(430%);
+  }
+}
+
+@keyframes thinking-reasoning-edge {
+  0%,
+  100% {
+    opacity: 0.34;
+    transform: scaleY(0.58);
+  }
+
+  46% {
+    opacity: 0.92;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes thinking-reasoning-sweep {
+  54%,
+  100% {
+    transform: translateX(calc(100vw + 110%));
+  }
+}
+
+@keyframes thinking-aurora-seed {
+  0%,
+  100% {
+    opacity: 0.58;
+    transform: rotate(45deg) scale(0.82);
+  }
+
+  50% {
+    opacity: 1;
+    transform: rotate(45deg) scale(1.08);
+  }
+}
+
+@keyframes thinking-token-materialize {
+  0%,
+  100% {
+    opacity: 0.16;
+    transform: translateY(1px) scaleY(0.32);
+  }
+
+  38% {
+    opacity: 0.96;
+    transform: translateY(0) scaleY(1);
+  }
+
+  66% {
+    opacity: 0.48;
+    transform: translateY(0) scaleY(0.68);
+  }
+}
+
+@keyframes thinking-caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+
+  50%,
+  100% {
+    opacity: 0.16;
+  }
+}
+
+@keyframes thinking-core-breathe {
+  0%,
+  100% {
+    opacity: 0.68;
+    transform: translate(-50%, -50%) scale(0.88);
+  }
+
+  50% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.12);
+  }
+}
+
+@keyframes thinking-path-run {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes thinking-node-ping {
+  0%,
+  100% {
+    opacity: 0.24;
+    transform: scale(0.78);
+  }
+
+  34% {
+    opacity: 1;
+    transform: scale(1.55);
+  }
+
+  56% {
+    opacity: 0.42;
+    transform: scale(1);
+  }
+}
+
+@media (max-width: 560px) {
+  .thinking-prototype {
+    width: calc(100% - 3.25rem);
+  }
+
+  .thinking-loom {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 9px;
+  }
+
+  .thinking-orbit {
+    grid-template-columns: 48px minmax(0, 1fr);
+  }
+
+  .thinking-orbit-system {
+    width: 46px;
+    height: 46px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-avatar--thinking::before,
+  .agent-reasoning-block::before,
+  .agent-reasoning-block::after,
+  .thinking-prototype *,
+  .thinking-prototype::before,
+  .thinking-prototype::after {
+    animation: none;
+    transition: none;
+  }
+
+  .thinking-loom-wave i {
+    opacity: 0.42;
+    transform: scaleY(0.54);
+  }
+
+  .thinking-loom-scanline,
+  .thinking-aurora-beam {
+    left: 34%;
+    width: 32%;
+    transform: none;
+  }
+
+  .thinking-aurora-frame::before {
+    opacity: 0.34;
+  }
+
+  .thinking-aurora-token-stream i {
+    opacity: 0.46;
+    transform: scaleY(0.72);
+  }
+
+  .thinking-aurora-caret {
+    opacity: 0.52;
+  }
+
+  .thinking-orbit-path-pulse {
+    stroke-dasharray: none;
+    stroke-dashoffset: 0;
+    opacity: 0.42;
+  }
+}

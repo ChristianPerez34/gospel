@@ -20,6 +20,11 @@ export function BreakUiDevRoot() {
     installBreakUiMockIPC(initial);
     return initial;
   });
+  // PROTOTYPE: keep the throwaway thinking-variant switcher from colliding
+  // with this harness switcher while evaluating ?thinkingPreview=1.
+  const thinkingPrototypeArmed =
+    new URLSearchParams(window.location.search).has("thinking") ||
+    new URLSearchParams(window.location.search).has("thinkingPreview");
 
   const selectMode = (next: BreakUiMode) => {
     if (next === mode) return;
@@ -45,7 +50,7 @@ export function BreakUiDevRoot() {
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 9999,
-          display: "inline-flex",
+          display: thinkingPrototypeArmed ? "none" : "inline-flex",
           alignItems: "center",
           gap: 2,
           padding: 3,
