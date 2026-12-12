@@ -1,0 +1,279 @@
+/* Orbital thinking indicator: ambient motion for the pre-stream latency gap.
+ * Loops only — nothing here fills or completes, so it never implies progress. */
+
+.agent-avatar {
+  position: relative;
+}
+
+.agent-avatar--thinking {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-structure) 40%, transparent);
+}
+
+.agent-avatar--thinking::before {
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 220deg,
+    color-mix(in srgb, var(--agent-cyan) 78%, transparent) 262deg,
+    var(--accent-structure) 294deg,
+    transparent 336deg
+  );
+  content: "";
+  animation: thinking-rotate 2.2s linear infinite;
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px));
+  pointer-events: none;
+}
+
+.thinking-indicator {
+  position: relative;
+  min-width: 0;
+  color: var(--text-secondary);
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 180ms var(--ease-out-quart),
+    transform 180ms var(--ease-out-quart);
+}
+
+@starting-style {
+  .thinking-indicator {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+
+.thinking-indicator-label {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-secondary);
+  font-family: var(--font-body);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+/* Orbital cognition: a tiny instrument cluster, not a card. */
+.thinking-orbit {
+  --orbit-col: 58px;
+  --orbit-gap: 12px;
+  display: grid;
+  grid-template-columns: var(--orbit-col) minmax(0, 1fr);
+  align-items: center;
+  min-height: 68px;
+  padding: 4px 0;
+  column-gap: var(--orbit-gap);
+}
+
+.thinking-orbit::after {
+  position: absolute;
+  right: 0;
+  bottom: 2px;
+  left: calc(var(--orbit-col) + var(--orbit-gap));
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--surface-line) 70%, var(--accent-structure) 30%),
+    transparent
+  );
+  content: "";
+}
+
+.thinking-orbit-system {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: var(--radius-full);
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--accent-action) 14%, transparent) 0 26%,
+    transparent 62%
+  );
+}
+
+.thinking-orbit-core {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--accent-structure);
+  transform: translate(-50%, -50%);
+  animation: thinking-core-breathe 2.4s ease-in-out infinite;
+}
+
+.thinking-orbit-ring {
+  position: absolute;
+  border: 1px dashed color-mix(in srgb, var(--text-muted) 42%, transparent);
+  border-radius: var(--radius-full);
+  animation: thinking-rotate 5.2s linear infinite;
+}
+
+.thinking-orbit-ring::before {
+  position: absolute;
+  top: -2.5px;
+  left: calc(50% - 2.5px);
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--agent-cyan);
+  content: "";
+}
+
+.thinking-orbit-ring-one {
+  inset: 2px;
+}
+
+.thinking-orbit-ring-two {
+  inset: 8px;
+  opacity: 0.78;
+  animation-duration: 3.9s;
+  animation-direction: reverse;
+}
+
+.thinking-orbit-ring-two::before {
+  top: -2px;
+  left: calc(50% - 2px);
+  width: 4px;
+  height: 4px;
+  background: color-mix(in srgb, var(--accent-action) 78%, var(--accent-structure) 22%);
+}
+
+.thinking-orbit-ring-three {
+  inset: 15px;
+  border-style: dotted;
+  opacity: 0.5;
+  animation-duration: 6.1s;
+}
+
+.thinking-orbit-ring-three::before {
+  top: -1.5px;
+  left: calc(50% - 1.5px);
+  width: 3px;
+  height: 3px;
+  background: var(--accent-structure);
+}
+
+.thinking-orbit-readout {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.thinking-orbit-readout::before {
+  position: absolute;
+  top: 27px;
+  left: calc(var(--orbit-gap) * -1);
+  width: var(--orbit-gap);
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--agent-cyan) 64%, transparent),
+    transparent
+  );
+  content: "";
+}
+
+.thinking-orbit-sparkline {
+  display: block;
+  width: 100%;
+  height: 34px;
+  overflow: visible;
+  color: color-mix(in srgb, var(--agent-cyan) 72%, var(--accent-structure) 28%);
+}
+
+.thinking-orbit-path-base,
+.thinking-orbit-path-mask {
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 1.5;
+}
+
+.thinking-orbit-path-base {
+  stroke: color-mix(in srgb, var(--text-muted) 36%, transparent);
+  stroke-dasharray: 0.018 0.038;
+}
+
+.thinking-orbit-path-mask {
+  stroke: #ffffff;
+  stroke-width: 2;
+}
+
+.thinking-orbit-pulse-beam {
+  transform: translateX(-120px);
+  animation: thinking-pulse-travel 2.4s linear infinite;
+}
+
+.thinking-orbit-node {
+  fill: var(--accent-structure);
+  opacity: 0.42;
+}
+
+@keyframes thinking-rotate {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes thinking-core-breathe {
+  0%,
+  100% {
+    opacity: 0.68;
+    transform: translate(-50%, -50%) scale(0.88);
+  }
+
+  50% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.1);
+  }
+}
+
+@keyframes thinking-pulse-travel {
+  from {
+    transform: translateX(-120px);
+  }
+
+  to {
+    transform: translateX(560px);
+  }
+}
+
+@media (max-width: 560px) {
+  .thinking-orbit {
+    --orbit-col: 48px;
+  }
+
+  .thinking-orbit-system {
+    width: 46px;
+    height: 46px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-avatar--thinking::before,
+  .thinking-indicator,
+  .thinking-indicator *,
+  .thinking-indicator::before,
+  .thinking-indicator::after {
+    animation: none;
+    transition: none;
+  }
+
+  .thinking-orbit-pulse-beam {
+    transform: none;
+    opacity: 0;
+  }
+
+  .thinking-orbit-path-base {
+    stroke: color-mix(in srgb, var(--agent-cyan) 44%, var(--accent-structure) 56%);
+    stroke-dasharray: none;
+    opacity: 0.56;
+  }
+}

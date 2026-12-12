@@ -21,6 +21,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { linkSafety } from "./ExternalLinkDialog";
 import { type MessageActionCallbacks, MessageActions } from "./MessageActions";
 import { MessageBlock } from "./MessageBlock";
+import { ThinkingIndicator } from "./ThinkingIndicator";
 
 interface ChatViewProps extends MessageActionCallbacks {
   messages: Message[];
@@ -307,6 +308,7 @@ function ReasoningBlock({ block }: { block: ReasoningTurnBlock }) {
     <div
       className="agent-reasoning-block ml-16 w-[calc(100%-3.25rem)] min-w-0 max-w-[680px] rounded-md border border-dashed border-surface-overlay bg-surface-base/40 px-3 py-2 text-caption text-text-muted font-mono whitespace-pre-wrap [overflow-wrap:anywhere]"
       data-testid={`agent-reasoning-${block.id}`}
+      data-phase={block.phase}
       aria-live="polite"
     >
       {block.text}
@@ -314,7 +316,7 @@ function ReasoningBlock({ block }: { block: ReasoningTurnBlock }) {
   );
 }
 
-function AgentHeader({ timestamp }: { timestamp: Date }) {
+function AgentHeader({ timestamp, thinking = false }: { timestamp: Date; thinking?: boolean }) {
   const timeStr = timestamp.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
@@ -323,7 +325,9 @@ function AgentHeader({ timestamp }: { timestamp: Date }) {
   return (
     <div className="flex items-center gap-2">
       <div
-        className="agent-avatar w-[22px] h-[22px] rounded-full flex items-center justify-center font-body text-caption font-semibold shrink-0 bg-accent-action text-text-inverse"
+        className={`agent-avatar w-[22px] h-[22px] rounded-full flex items-center justify-center font-body text-caption font-semibold shrink-0 bg-accent-action text-text-inverse ${
+          thinking ? "agent-avatar--thinking" : ""
+        }`}
         aria-hidden="true"
       >
         G
@@ -360,33 +364,34 @@ function AgentTurnBlock({
   // pending: drop resolved approvals before segment coalescing and strip any
   // leftover reasoning or approval blocks from finalized messages.
   const blocks = liveBlocks.filter((block) => isRenderedTurnBlock(block, isLive));
-  const visibleBlocks =
-    blocks.length > 0 || !isThinking
-      ? blocks
-      : [{ kind: "text" as const, id: `${turnId}-thinking`, text: "Thinking..." }];
-  const toolBlocks = visibleBlocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
+  const showThinkingIndicator = blocks.length === 0 && isThinking;
+  const toolBlocks = blocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
   const showActions = Boolean(message && !currentTurn);
-  const segments = useMemo(() => coalesceBlocks(visibleBlocks), [visibleBlocks]);
+  const segments = useMemo(() => coalesceBlocks(blocks), [blocks]);
 
   return (
     <div className="agent-turn group flex flex-col gap-2" data-testid={`agent-turn-${turnId}`}>
-      <AgentHeader timestamp={timestamp} />
+      <AgentHeader timestamp={timestamp} thinking={showThinkingIndicator} />
       {isLive && toolBlocks.some((block) => block.status === "calling") && (
         <div className="running-pill-wrap ml-16 flex w-[calc(100%-3.25rem)] max-w-[960px] flex-col">
           <RunningPill toolBlocks={toolBlocks} />
         </div>
       )}
-      {segments.map((segment) =>
-        segment.kind === "text" ? (
-          <AgentTextBlock block={segment.block} live={isLive} key={segment.block.id} />
-        ) : segment.kind === "reasoning" ? (
-          <ReasoningBlock block={segment.block} key={segment.block.id} />
-        ) : (
-          <ToolTimeline
-            blocks={segment.blocks}
-            key={`tools-${segment.blocks[0].id}`}
-            onResolveApproval={onResolveApproval}
-          />
+      {showThinkingIndicator ? (
+        <ThinkingIndicator />
+      ) : (
+        segments.map((segment) =>
+          segment.kind === "text" ? (
+            <AgentTextBlock block={segment.block} live={isLive} key={segment.block.id} />
+          ) : segment.kind === "reasoning" ? (
+            <ReasoningBlock block={segment.block} key={segment.block.id} />
+          ) : (
+            <ToolTimeline
+              blocks={segment.blocks}
+              key={`tools-${segment.blocks[0].id}`}
+              onResolveApproval={onResolveApproval}
+            />
+          )
         )
       )}
       {message && !currentTurn && <VerificationRow message={message} />}

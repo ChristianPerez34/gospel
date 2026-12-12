@@ -2,6 +2,7 @@
 @import "streamdown/styles.css";
 @import "./tokens.css";
 @import "./components.css";
+@import "./thinking-indicator.css";
 @import "shadcn/tailwind.css";
 
 @custom-variant dark (&:is(:root:not([data-theme="light"]) *));
@@ -1096,10 +1097,80 @@ summary,
 .agent-error-card,
 .message-actions,
 .agent-reasoning-block,
-.running-pill-wrap {
+.running-pill-wrap,
+.thinking-indicator {
   margin-left: 30px;
   width: calc(100% - 30px);
   max-width: 100%;
+}
+
+/* Live reasoning inherits the orbital scan/edge language only while streaming. */
+.agent-reasoning-block {
+  --reasoning-accent: var(--agent-cyan);
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.agent-reasoning-block::before {
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 0;
+  width: 2px;
+  border-radius: var(--radius-full);
+  background: linear-gradient(
+    180deg,
+    transparent,
+    color-mix(in srgb, var(--reasoning-accent) 72%, var(--text-inverse) 8%),
+    transparent
+  );
+  content: "";
+  opacity: 0.42;
+}
+
+.agent-reasoning-block[data-phase="delta"]::before {
+  opacity: 0.72;
+  animation: reasoning-edge-pulse 2s ease-in-out infinite;
+}
+
+.agent-reasoning-block[data-phase="delta"]::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  width: 88px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--reasoning-accent) 8%, transparent),
+    transparent
+  );
+  content: "";
+  pointer-events: none;
+  transform: translateX(-110%);
+  animation: reasoning-scan-sweep 2.9s var(--ease-in-out) infinite;
+}
+
+@keyframes reasoning-edge-pulse {
+  0%,
+  100% {
+    opacity: 0.34;
+    transform: scaleY(0.58);
+  }
+
+  46% {
+    opacity: 0.9;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes reasoning-scan-sweep {
+  54%,
+  100% {
+    transform: translateX(calc(100vw + 110%));
+  }
 }
 
 .agent-text-block,
@@ -1342,7 +1413,8 @@ summary,
   .tool-timeline,
   .agent-error-card,
   .message-actions,
-  .running-pill-wrap {
+  .running-pill-wrap,
+  .thinking-indicator {
     margin-inline-start: var(--space-3);
     width: calc(100% - var(--space-3));
     max-width: 100%;
