@@ -1,0 +1,129 @@
+// The bounty scope gate's decision order (bounty/scope.rs::BountyScope::decide).
+//
+// Every request must clear the method, mutation, scheme, private-host, port
+// and out-of-scope checks before an in-scope rule may allow it. An
+// out-of-scope match wins over an in-scope rule that would allow the method.
+// Exhaustive over every combination of the abstract gate inputs.
+
+type Decision =
+    | Allow
+    | Deny
+
+struct Gate {
+    known_method: Bool,
+    mutating: Bool,
+    allow_mutations: Bool,
+    https: Bool,
+    http: Bool,
+    allow_http: Bool,
+    private_host: Bool,
+    allow_private_hosts: Bool,
+    port_allowed: Bool,
+    out_of_scope: Bool,
+    in_scope_host: Bool,
+    in_scope_method: Bool,
+}
+
+fn scheme_allowed(g: Gate) -> Bool {
+    g.https || (g.http && g.allow_http)
+}
+
+fn decide(g: Gate) -> Decision {
+    if !g.known_method {
+        Deny
+    } else if g.mutating && !g.allow_mutations {
+        Deny
+    } else if !scheme_allowed(g) {
+        Deny
+    } else if g.private_host && !g.allow_private_hosts {
+        Deny
+    } else if !g.port_allowed {
+        Deny
+    } else if g.out_of_scope {
+        Deny
+    } else if g.in_scope_host && g.in_scope_method {
+        Allow
+    } else {
+        Deny
+    }
+}
+
+struct State {
+    g: Gate,
+}
+
+impl State {
+    action init() -> State {
+        let known_method = one_of({true, false});
+        let mutating = one_of({true, false});
+        let allow_mutations = one_of({true, false});
+        let https = one_of({true, false});
+        let http = one_of({true, false});
+        let allow_http = one_of({true, false});
+        let private_host = one_of({true, false});
+        let allow_private_hosts = one_of({true, false});
+        let port_allowed = one_of({true, false});
+        let out_of_scope = one_of({true, false});
+        let in_scope_host = one_of({true, false});
+        let in_scope_method = one_of({true, false});
+        State {
+            g:
+                Gate {
+                    known_method,
+                    mutating,
+                    allow_mutations,
+                    https,
+                    http,
+                    allow_http,
+                    private_host,
+                    allow_private_hosts,
+                    port_allowed,
+                    out_of_scope,
+                    in_scope_host,
+                    in_scope_method,
+                },
+        }
+    }
+
+    action next(self) -> State {
+        self
+    }
+
+    // Allow implies every gate passed and an in-scope rule allowed the method.
+    fn allow_is_fully_gated(self) -> Bool {
+        decide(self.g) == Allow
+        ==> self.g.known_method
+        && (!self.g.mutating || self.g.allow_mutations)
+        && scheme_allowed(self.g)
+        && (!self.g.private_host || self.g.allow_private_hosts)
+        && self.g.port_allowed
+        && !self.g.out_of_scope
+        && self.g.in_scope_host
+        && self.g.in_scope_method
+    }
+
+    // Out-of-scope denies even when an in-scope rule would allow the method.
+    fn out_of_scope_wins(self) -> Bool {
+        (
+            self.g.out_of_scope
+            && self.g.in_scope_host
+            && self.g.in_scope_method
+            && self.g.known_method
+            && (!self.g.mutating || self.g.allow_mutations)
+            && scheme_allowed(self.g)
+            && (!self.g.private_host || self.g.allow_private_hosts)
+            && self.g.port_allowed
+        )
+        ==> decide(self.g) == Deny
+    }
+}
+
+model gates {
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::allow_is_fully_gated,
+        State::out_of_scope_wins,
+    ];
+    deadlock = false;
+}

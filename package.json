@@ -52,9 +52,11 @@
     "@vitejs/plugin-react": "^4.3.4",
     "happy-dom": "^15.11.7",
     "postcss": "^8.5.15",
+    "spock-cli": "^0.17.0",
     "tailwindcss": "^4.3.2",
     "typescript": "~5.6.2",
     "vite": "^6.0.3",
-    "vitest": "^2.1.9"
+    "vitest": "^2.1.9",
+    "vitest-spock": "^0.17.0"
   }
 }

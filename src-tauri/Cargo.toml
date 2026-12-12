@@ -58,3 +58,4 @@ tokio-tungstenite = "0.28"
 
 [dev-dependencies]
 rig = { version = "0.47", default-features = false, features = ["test-utils"] }
+spock_trace = { version = "0.17.0", features = ["tracing"] }

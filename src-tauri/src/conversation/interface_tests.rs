@@ -113,6 +113,63 @@ fn retry_rejects_a_stale_turn_count() {
 }
 
 #[test]
+fn retry_and_completion_keep_the_two_histories_in_step() {
+    let (store, id) = store_and_conversation();
+    conv(&store, &id)
+        .record_success(&completion("a1", exchange("p1", "a1")))
+        .unwrap();
+    conv(&store, &id)
+        .record_failure(FailedTurn {
+            display_prompt: "p2",
+            model_prompt: "p2",
+            error: &llm_error(),
+        })
+        .unwrap();
+
+    let retried = conv(&store, &id)
+        .retry(RetryTarget {
+            prompt_index: 1,
+            expected_user_turns: 2,
+            failed_response: true,
+            prompt: "p2",
+        })
+        .unwrap();
+
+    // The retried prompt stays visible while Model History is truncated
+    // before it: one pending turn apart.
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(&retried.display_transcript).unwrap();
+    assert_eq!(entries.iter().filter(|e| e["role"] == "user").count(), 2);
+    assert_eq!(model_user_turns(&store, &id), 1);
+
+    // Completing the retried turn brings the histories back in step.
+    conv(&store, &id)
+        .record_success(&completion(
+            "a2",
+            vec![
+                Message::user("p1"),
+                Message::assistant("a1"),
+                Message::user("p2"),
+                Message::assistant("a2"),
+            ],
+        ))
+        .unwrap();
+    let entries = transcript_entries(&store, &id);
+    assert_eq!(entries.iter().filter(|e| e["role"] == "user").count(), 2);
+    assert_eq!(model_user_turns(&store, &id), 2);
+}
+
+fn model_user_turns(store: &SessionStore, id: &str) -> usize {
+    history(store, id)
+        .iter()
+        .filter(|message| {
+            matches!(message, Message::User { content }
+                if content.iter().any(|item| matches!(item, UserContent::Text(_))))
+        })
+        .count()
+}
+
+#[test]
 fn fork_copies_through_the_selected_response_and_leaves_the_source_untouched() {
     let (store, id) = store_and_conversation();
     seed_two_turns(&store, &id);

@@ -4100,10 +4100,40 @@ mod streaming_run_handles_tests {
     fn insert_then_cancel_aborts_and_clears() {
         let handles = StreamingRunHandles::new();
         let (abort_handle, _reg) = futures::future::AbortHandle::new_pair();
+        let probe = abort_handle.clone();
         handles.insert("session-1", "run-1", abort_handle);
         assert!(handles.inner.lock().unwrap().contains_key("session-1"));
         handles.cancel("session-1");
         assert!(!handles.inner.lock().unwrap().contains_key("session-1"));
+        assert!(probe.is_aborted());
+    }
+
+    #[test]
+    fn completing_run_removes_its_handle_without_aborting_it() {
+        let handles = StreamingRunHandles::new();
+        let (abort_handle, _reg) = futures::future::AbortHandle::new_pair();
+        let probe = abort_handle.clone();
+        handles.insert("session-1", "run-1", abort_handle);
+
+        // The completing run removes its own registration; it is not aborted.
+        handles.remove_if_run_matches("session-1", "run-1");
+        assert!(handles.inner.lock().unwrap().is_empty());
+        assert!(!probe.is_aborted());
+
+        // A stale completion neither removes nor aborts the newer run.
+        let (old_handle, _old_reg) = futures::future::AbortHandle::new_pair();
+        let old_probe = old_handle.clone();
+        handles.insert("session-1", "run-1", old_handle);
+        let (new_handle, _new_reg) = futures::future::AbortHandle::new_pair();
+        let new_probe = new_handle.clone();
+        handles.insert("session-1", "run-2", new_handle);
+        handles.remove_if_run_matches("session-1", "run-1");
+        assert_eq!(
+            handles.inner.lock().unwrap().get("session-1").unwrap().0,
+            "run-2"
+        );
+        assert!(old_probe.is_aborted());
+        assert!(!new_probe.is_aborted());
     }
 
     #[test]

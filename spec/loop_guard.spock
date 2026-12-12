@@ -1,0 +1,153 @@
+// The agent loop guard (harness_profile.rs::LoopDetector).
+//
+// Repeated identical tool calls, and repeated deterministic tool failures,
+// escalate Ok -> Warning -> Stop at role-specific thresholds. The drive loop
+// records every call in a response before executing any, and returns as soon
+// as the guard stops, so nothing is recorded after Stop.
+
+type CallId;
+
+type Reason;
+
+const WARN: Nat;
+const STOP: Nat;
+const DETERMINISTIC: Set<Reason>;
+
+type Status =
+    | Ok
+    | Warn(Nat)
+    | Stop
+
+fn status(count: Nat) -> Status {
+    if count >= STOP { Stop } else if count >= WARN { Warn(count) } else { Ok }
+}
+
+struct State {
+    last_call: Option<CallId>,
+    count: Nat,
+    last_failure: Option<Reason>,
+    streak: Nat,
+}
+
+impl State {
+    action init() -> State {
+        State { last_call: None, count: 0, last_failure: None, streak: 0 }
+    }
+
+    // One recorded tool call: same call extends the streak, a different one
+    // starts a new streak at one.
+    action call(self, c: CallId) -> State {
+        require status(self.count) != Stop;
+        if self.last_call == Some(c) {
+            Self {
+                ..self,
+                count: self.count + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                last_call: Some(c),
+                count: 1,
+            }
+        }
+    }
+
+    // One deterministic tool failure: same reason extends the streak, a
+    // different one starts a new streak at one.
+    action fail(self, r: Reason) -> State {
+        require r in DETERMINISTIC;
+        require status(self.streak) != Stop;
+        if self.last_failure == Some(r) {
+            Self {
+                ..self,
+                streak: self.streak + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                last_failure: Some(r),
+                streak: 1,
+            }
+        }
+    }
+
+    // A successful tool result, an unparseable one, or a non-deterministic
+    // failure reason all reset the failure streak.
+    action reset(self) -> State {
+        Self {
+            ..self,
+            last_failure: None,
+            streak: 0,
+        }
+    }
+
+    action call_one(self) -> State {
+        any c: CallId {
+            self.call(c)
+        }
+    }
+
+    action fail_one(self) -> State {
+        any r: Reason {
+            self.fail(r)
+        }
+    }
+
+    action next(self) -> State {
+        any { self.call_one(), self.fail_one(), self.reset() }
+    }
+
+    // A zero count is exactly the absence of a last call (same for failures).
+    fn counters_coherent(self) -> Bool {
+        (self.last_call == None) == (self.count == 0)
+        && (self.last_failure == None) == (self.streak == 0)
+    }
+
+    // The driver stops at Stop, so a live run never records past it.
+    fn within_guard(self) -> Bool {
+        self.count <= STOP && self.streak <= STOP
+    }
+}
+
+// The main agent: warn at three, stop at five.
+model main {
+    type CallId = {a, b};
+    type Reason = {blocked, no_match, timeout};
+    const WARN = 3;
+    const STOP = 5;
+    const DETERMINISTIC = {blocked, no_match};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::counters_coherent,
+        State::within_guard,
+    ];
+    deadlock = false;
+}
+
+// The verification role: warn at two, stop at three.
+model verification {
+    type CallId = {a};
+    type Reason = {blocked};
+    const WARN = 2;
+    const STOP = 3;
+    const DETERMINISTIC = {blocked};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::counters_coherent,
+        State::within_guard,
+    ];
+    deadlock = false;
+}
+
+// Unbounded: any thresholds, any atoms, any deterministic-reason set.
+model any_policy {
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::counters_coherent,
+        State::within_guard,
+    ];
+    deadlock = false;
+}
