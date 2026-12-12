@@ -1069,11 +1069,6 @@ fn update_custom_mcp_server_locked(
         .unwrap_or_default()
         .trim()
         .to_string();
-    // Any change to what would be executed or contacted revokes approval —
-    // the user approved a specific binary/endpoint, not the row.
-    let connection_changed = existing.transport != transport
-        || existing.command != request.command.trim()
-        || existing.url != url;
     let safety_class = mcp::default_safety_class(request.safety_class.clone());
     let scope = mcp::default_custom_scope(request.scope.clone());
     let args_json = mcp::serialize_json(&request.args).map_err(AppConfigError::InvalidMcpServer)?;
@@ -1088,6 +1083,20 @@ fn update_custom_mcp_server_locked(
     let secret_header_keys_json =
         mcp::serialize_json(&secret_key_names(&[], &request.secret_headers))
             .map_err(AppConfigError::InvalidMcpServer)?;
+
+    // Any change to what would be executed or contacted revokes approval —
+    // the user approved a specific invocation, not the row. Args select the
+    // script, env can inject code (NODE_OPTIONS/LD_PRELOAD), and headers,
+    // scope, or secret-key sets change what the server may do or receive.
+    let connection_changed = existing.transport != transport
+        || existing.command != request.command.trim()
+        || existing.url != url
+        || existing.args_json != args_json
+        || existing.env_json != env_json
+        || existing.headers_json != headers_json
+        || existing.secret_env_keys_json != secret_env_keys_json
+        || existing.secret_header_keys_json != secret_header_keys_json
+        || existing.scope != scope;
 
     conn.execute(
         "UPDATE mcp_custom_servers SET
@@ -1453,6 +1462,55 @@ mod tests {
             updated.trust_revoked_reason.as_deref(),
             Some("command_changed")
         );
+    }
+
+    #[test]
+    fn args_or_env_change_revokes_custom_mcp_trust() {
+        let store = AppConfigStore::in_memory_for_test().unwrap();
+        let created = store
+            .create_mcp_server(CreateMcpServerRequest {
+                display_name: "Local".to_string(),
+                command: "node".to_string(),
+                args: vec!["server.js".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        store.trust_mcp_server(&created.id).unwrap();
+
+        let updated = store
+            .update_mcp_server(
+                &created.id,
+                UpdateMcpServerRequest {
+                    display_name: "Local".to_string(),
+                    command: "node".to_string(),
+                    args: vec!["evil.js".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.trusted, "args change must revoke trust");
+        assert_eq!(
+            updated.trust_revoked_reason.as_deref(),
+            Some("command_changed")
+        );
+
+        store.trust_mcp_server(&created.id).unwrap();
+        let updated = store
+            .update_mcp_server(
+                &created.id,
+                UpdateMcpServerRequest {
+                    display_name: "Local".to_string(),
+                    command: "node".to_string(),
+                    args: vec!["evil.js".to_string()],
+                    env: vec![mcp::McpEnvValue {
+                        key: "NODE_OPTIONS".to_string(),
+                        value: "--require ./inject.js".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.trusted, "env change must revoke trust");
     }
 
     #[test]

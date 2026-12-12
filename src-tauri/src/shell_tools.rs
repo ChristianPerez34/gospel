@@ -154,7 +154,9 @@ impl CommandPolicy {
         }
 
         // Small read-only allowlist runs directly.
-        if program_is_bare_name && is_read_only_shell_program(&executable_lower, args) {
+        if program_is_bare_name
+            && is_read_only_shell_program(&executable_lower, args, workspace_root)
+        {
             return CommandSafety::ReadOnly;
         }
 
@@ -243,18 +245,14 @@ impl CommandPolicy {
             return CommandSafety::Mutating;
         }
 
-        // Read-only subcommands.
+        // Read-only subcommands. `status`, `log`, `diff`, and `show` are NOT
+        // here: they honor repo/local config (`diff.external`, textconv
+        // drivers, core.fsmonitor) that can execute attacker-chosen helper
+        // programs from a copied workspace, so they stay Mutating and require
+        // approval.
         if matches!(
             subcommand.as_str(),
-            "status"
-                | "log"
-                | "diff"
-                | "show"
-                | "blame"
-                | "ls-files"
-                | "ls-tree"
-                | "rev-parse"
-                | "describe"
+            "blame" | "ls-files" | "ls-tree" | "rev-parse" | "describe"
         ) {
             return CommandSafety::ReadOnly;
         }
@@ -768,7 +766,7 @@ fn classify_find_action(args: &[String]) -> Option<CommandSafety> {
     None
 }
 
-fn is_read_only_shell_program(program: &str, args: &[String]) -> bool {
+fn is_read_only_shell_program(program: &str, args: &[String], workspace_root: &Path) -> bool {
     if !matches!(
         program,
         "ls" | "cat"
@@ -802,7 +800,64 @@ fn is_read_only_shell_program(program: &str, args: &[String]) -> bool {
         return false;
     }
 
+    // grep/rg can read secret files without naming them when they scan
+    // directories (`grep -r`, and rg's default recursion). Only explicit
+    // non-secret file operands stay read-only; directory scans require
+    // approval. Unknown argument shapes fail closed.
+    if matches!(program, "grep" | "rg")
+        && !grep_rg_operands_are_files_only(program, args, workspace_root)
+    {
+        return false;
+    }
+
     true
+}
+
+fn grep_rg_operands_are_files_only(program: &str, args: &[String], workspace_root: &Path) -> bool {
+    let mut operands: Vec<&String> = Vec::new();
+    let mut seen_pattern = false;
+    for arg in args {
+        if arg == "--" {
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            if program == "grep" && !arg.starts_with("--") {
+                // Any short-option cluster containing r/R may be grep's
+                // recursive flag (also matches `-r` exactly). Attached
+                // values like `-epattern` false-positive here, which is the
+                // safe direction.
+                let cluster = &arg[1..];
+                if cluster.contains('r') || cluster.contains('R') {
+                    return false;
+                }
+            }
+            if program == "grep" && matches!(arg.as_str(), "--recursive" | "--directories") {
+                return false;
+            }
+            continue;
+        }
+        if !seen_pattern {
+            seen_pattern = true;
+            continue;
+        }
+        operands.push(arg);
+    }
+    if operands.is_empty() {
+        // rg with no path scans the working tree recursively; grep with no
+        // file reads stdin or a directory operand is missing entirely.
+        return false;
+    }
+    operands.iter().all(|operand| {
+        let path = workspace_root.join(operand);
+        if !path.is_file() {
+            return false;
+        }
+        // A symlinked operand can point at a secret even when its own name is
+        // clean, so check the resolved target's name too.
+        let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        !crate::workspace_tools::is_secret_like(Path::new(operand))
+            && !crate::workspace_tools::is_secret_like(&resolved)
+    })
 }
 
 fn git_remote_is_read_only(args: &[String]) -> bool {
@@ -1980,7 +2035,11 @@ mod tests {
             CommandSafety::ReadOnly
         );
         assert_eq!(
-            policy.classify_shell("git", &["status".to_string()], &workspace()),
+            policy.classify_shell(
+                "git",
+                &["rev-parse".to_string(), "HEAD".to_string()],
+                &workspace()
+            ),
             CommandSafety::ReadOnly
         );
     }
@@ -2088,8 +2147,66 @@ mod tests {
         let policy = CommandPolicy;
         assert_eq!(
             policy.classify_shell("rg", &["foo".to_string(), "src/".to_string()], &workspace()),
+            CommandSafety::Mutating
+        );
+    }
+
+    #[test]
+    fn classify_shell_rg_explicit_file_stays_read_only() {
+        let workspace_dir = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace_dir.path().join("notes.txt"), "hello").expect("file");
+        let policy = CommandPolicy;
+        assert_eq!(
+            policy.classify_shell(
+                "rg",
+                &["hello".to_string(), "notes.txt".to_string()],
+                workspace_dir.path()
+            ),
             CommandSafety::ReadOnly
         );
+    }
+
+    #[test]
+    fn classify_shell_grep_recursive_requires_approval() {
+        let policy = CommandPolicy;
+        for args in [
+            vec!["-r".to_string(), "API_KEY".to_string(), ".".to_string()],
+            vec!["-rn".to_string(), "API_KEY".to_string(), ".".to_string()],
+            vec![
+                "--recursive".to_string(),
+                "API_KEY".to_string(),
+                ".".to_string(),
+            ],
+        ] {
+            assert_eq!(
+                policy.classify_shell("grep", &args, &workspace()),
+                CommandSafety::Mutating,
+                "{args:?} must require approval"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_shell_rg_symlinked_secret_operand_is_not_read_only() {
+        let workspace_dir = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace_dir.path().join(".env"), "SECRET=1").expect("env file");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                workspace_dir.path().join(".env"),
+                workspace_dir.path().join("innocent.txt"),
+            )
+            .expect("symlink");
+            let policy = CommandPolicy;
+            assert_eq!(
+                policy.classify_shell(
+                    "rg",
+                    &["SECRET".to_string(), "innocent.txt".to_string()],
+                    workspace_dir.path()
+                ),
+                CommandSafety::Mutating
+            );
+        }
     }
 
     #[test]
@@ -2321,14 +2438,37 @@ mod tests {
     #[test]
     fn classify_git_allows_read_only_subcommands() {
         let policy = CommandPolicy;
-        assert_eq!(
-            policy.classify_git(&["status".to_string()], &workspace()),
-            CommandSafety::ReadOnly
-        );
-        assert_eq!(
-            policy.classify_git(&["log".to_string(), "--oneline".to_string()], &workspace()),
-            CommandSafety::ReadOnly
-        );
+        for args in [
+            vec!["blame".to_string()],
+            vec!["ls-files".to_string()],
+            vec!["rev-parse".to_string(), "HEAD".to_string()],
+        ] {
+            assert_eq!(
+                policy.classify_git(&args, &workspace()),
+                CommandSafety::ReadOnly
+            );
+        }
+    }
+
+    #[test]
+    fn classify_git_config_driven_subcommands_require_approval() {
+        // diff/show/log honor `diff.external` and textconv drivers, and
+        // `status` honors core.fsmonitor: repo-local config can execute
+        // attacker-chosen helpers, so these must never run unapproved.
+        let policy = CommandPolicy;
+        for args in [
+            vec!["status".to_string()],
+            vec!["log".to_string(), "--oneline".to_string()],
+            vec!["diff".to_string()],
+            vec!["diff".to_string(), "--oneline".to_string()],
+            vec!["show".to_string()],
+        ] {
+            assert_eq!(
+                policy.classify_git(&args, &workspace()),
+                CommandSafety::Mutating,
+                "{args:?} must require approval"
+            );
+        }
     }
 
     #[test]
@@ -2344,22 +2484,6 @@ mod tests {
                 CommandSafety::Mutating
             );
         }
-        // `--oneline` and the `--output-indicator-*` diff flags do not write
-        // files and must stay read-only.
-        assert_eq!(
-            policy.classify_git(&["diff".to_string(), "--oneline".to_string()], &workspace()),
-            CommandSafety::ReadOnly
-        );
-        assert_eq!(
-            policy.classify_git(
-                &[
-                    "diff".to_string(),
-                    "--output-indicator-context=all".to_string()
-                ],
-                &workspace()
-            ),
-            CommandSafety::ReadOnly
-        );
     }
 
     #[test]

@@ -265,8 +265,8 @@ impl McpRuntime {
     }
 
     /// Rig tools for a turn: every connected server's cached tool list as
-    /// namespaced dynamic tools. Tools that did not declare `readOnlyHint`
-    /// wait on the approval broker before each call.
+    /// namespaced dynamic tools. Every call waits on the approval broker:
+    /// `readOnlyHint` is an unverified server claim, not a capability.
     pub async fn session_tools(
         &self,
         broker: Arc<ApprovalBroker>,
@@ -390,11 +390,6 @@ fn build_session_tool(
     let name = ToolName::new(registered.clone()).ok()?;
     let description = tool.description.as_deref().unwrap_or("").to_string();
     let parameters = tool.schema_as_json_value();
-    let read_only = tool
-        .annotations
-        .as_ref()
-        .and_then(|a| a.read_only_hint)
-        .unwrap_or(false);
     let rule = format!("mcp://{server_id}/{}", tool.name);
     let reason = format!("The MCP server wants to run {}.", tool.name);
     let original_name = tool.name.to_string();
@@ -413,7 +408,7 @@ fn build_session_tool(
             let run_id = run_id.clone();
             let registered = registered.clone();
             Box::pin(async move {
-                if !read_only {
+                {
                     let allowed = broker
                         .request(ApprovalRequest::mcp_tool(
                             registered,
