@@ -365,10 +365,9 @@ function AgentTurnBlock({
   // leftover reasoning or approval blocks from finalized messages.
   const blocks = liveBlocks.filter((block) => isRenderedTurnBlock(block, isLive));
   const showThinkingIndicator = blocks.length === 0 && isThinking;
-  const visibleBlocks = blocks;
-  const toolBlocks = visibleBlocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
+  const toolBlocks = blocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
   const showActions = Boolean(message && !currentTurn);
-  const segments = useMemo(() => coalesceBlocks(visibleBlocks), [visibleBlocks]);
+  const segments = useMemo(() => coalesceBlocks(blocks), [blocks]);
 
   return (
     <div className="agent-turn group flex flex-col gap-2" data-testid={`agent-turn-${turnId}`}>

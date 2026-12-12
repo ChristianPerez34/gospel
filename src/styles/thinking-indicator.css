@@ -6,23 +6,23 @@
 }
 
 .agent-avatar--thinking {
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-structure) 42%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-structure) 40%, transparent);
 }
 
 .agent-avatar--thinking::before {
   position: absolute;
-  inset: -5px;
+  inset: -4px;
   border-radius: inherit;
   background: conic-gradient(
     from 0deg,
     transparent 0deg,
-    transparent 218deg,
-    color-mix(in srgb, var(--agent-cyan) 82%, transparent) 260deg,
+    transparent 220deg,
+    color-mix(in srgb, var(--agent-cyan) 78%, transparent) 262deg,
     var(--accent-structure) 294deg,
     transparent 336deg
   );
   content: "";
-  animation: thinking-avatar-orbit 1.9s linear infinite;
+  animation: thinking-rotate 2.2s linear infinite;
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px));
   mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px));
   pointer-events: none;
@@ -30,10 +30,7 @@
 
 .thinking-indicator {
   position: relative;
-  width: calc(100% - 3.25rem);
-  max-width: 680px;
   min-width: 0;
-  margin-left: 4rem;
   color: var(--text-secondary);
   opacity: 1;
   transform: translateY(0);
@@ -52,105 +49,32 @@
 .thinking-indicator-label {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
   color: var(--text-secondary);
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: var(--font-size-caption);
   font-weight: 500;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   line-height: 1;
   text-transform: uppercase;
 }
 
-.thinking-indicator-ellipsis {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding-left: 2px;
-}
-
-.thinking-indicator-ellipsis i {
-  width: 2px;
-  height: 2px;
-  border-radius: var(--radius-full);
-  background: currentcolor;
-  animation: thinking-ellipsis 1.35s ease-in-out infinite;
-}
-
-.thinking-indicator-ellipsis i:nth-child(2) {
-  animation-delay: 140ms;
-}
-
-.thinking-indicator-ellipsis i:nth-child(3) {
-  animation-delay: 280ms;
-}
-
-/* The same motion language carries into live reasoning without hiding it. */
-.agent-reasoning-block {
-  --reasoning-accent: var(--agent-cyan);
-  position: relative;
-  overflow: hidden;
-  isolation: isolate;
-}
-
-.agent-reasoning-block::before {
-  position: absolute;
-  top: 5px;
-  bottom: 5px;
-  left: 0;
-  width: 2px;
-  border-radius: var(--radius-full);
-  background: linear-gradient(
-    180deg,
-    transparent,
-    color-mix(in srgb, var(--reasoning-accent) 72%, var(--text-inverse) 8%),
-    transparent
-  );
-  content: "";
-  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--reasoning-accent) 42%, transparent));
-  opacity: 0.72;
-  animation: thinking-reasoning-edge 1.8s ease-in-out infinite;
-}
-
-.agent-reasoning-block::after {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 1;
-  width: 88px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--reasoning-accent) 8%, transparent),
-    transparent
-  );
-  content: "";
-  pointer-events: none;
-  transform: translateX(-110%);
-  animation: thinking-reasoning-sweep 2.9s cubic-bezier(0.77, 0, 0.175, 1) infinite;
-}
-
-.agent-reasoning-block[data-phase="complete"]::after {
-  animation-duration: 4.8s;
-  opacity: 0.52;
-}
-
 /* Orbital cognition: a tiny instrument cluster, not a card. */
 .thinking-orbit {
+  --orbit-col: 58px;
+  --orbit-gap: 12px;
   display: grid;
-  grid-template-columns: 58px minmax(0, 1fr);
+  grid-template-columns: var(--orbit-col) minmax(0, 1fr);
   align-items: center;
   min-height: 68px;
   padding: 4px 0;
-  column-gap: 12px;
+  column-gap: var(--orbit-gap);
 }
 
 .thinking-orbit::after {
   position: absolute;
   right: 0;
   bottom: 2px;
-  left: 70px;
+  left: calc(var(--orbit-col) + var(--orbit-gap));
   height: 1px;
   background: linear-gradient(
     90deg,
@@ -167,7 +91,7 @@
   border-radius: var(--radius-full);
   background: radial-gradient(
     circle,
-    color-mix(in srgb, var(--accent-action) 17%, transparent) 0 26%,
+    color-mix(in srgb, var(--accent-action) 14%, transparent) 0 26%,
     transparent 62%
   );
 }
@@ -176,33 +100,29 @@
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: var(--radius-full);
   background: var(--accent-structure);
-  box-shadow:
-    0 0 10px color-mix(in srgb, var(--accent-structure) 58%, transparent),
-    0 0 24px color-mix(in srgb, var(--accent-action) 35%, transparent);
   transform: translate(-50%, -50%);
-  animation: thinking-core-breathe 2.1s ease-in-out infinite;
+  animation: thinking-core-breathe 2.4s ease-in-out infinite;
 }
 
 .thinking-orbit-ring {
   position: absolute;
-  border: 1px dashed color-mix(in srgb, var(--text-muted) 46%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--text-muted) 42%, transparent);
   border-radius: var(--radius-full);
-  animation: thinking-rotate 4.8s linear infinite;
+  animation: thinking-rotate 5.2s linear infinite;
 }
 
 .thinking-orbit-ring::before {
   position: absolute;
-  top: -3px;
+  top: -2.5px;
   left: calc(50% - 2.5px);
   width: 5px;
   height: 5px;
   border-radius: var(--radius-full);
   background: var(--agent-cyan);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--agent-cyan) 62%, transparent);
   content: "";
 }
 
@@ -212,26 +132,29 @@
 
 .thinking-orbit-ring-two {
   inset: 8px;
-  opacity: 0.8;
-  animation-duration: 3.6s;
+  opacity: 0.78;
+  animation-duration: 3.9s;
   animation-direction: reverse;
 }
 
 .thinking-orbit-ring-two::before {
+  top: -2px;
+  left: calc(50% - 2px);
   width: 4px;
   height: 4px;
-  background: var(--accent-signal);
-  box-shadow: 0 0 7px color-mix(in srgb, var(--accent-signal) 58%, transparent);
+  background: color-mix(in srgb, var(--accent-action) 78%, var(--accent-structure) 22%);
 }
 
 .thinking-orbit-ring-three {
   inset: 15px;
   border-style: dotted;
-  opacity: 0.52;
-  animation-duration: 5.7s;
+  opacity: 0.5;
+  animation-duration: 6.1s;
 }
 
 .thinking-orbit-ring-three::before {
+  top: -1.5px;
+  left: calc(50% - 1.5px);
   width: 3px;
   height: 3px;
   background: var(--accent-structure);
@@ -247,16 +170,15 @@
 .thinking-orbit-readout::before {
   position: absolute;
   top: 27px;
-  left: -12px;
-  width: 12px;
+  left: calc(var(--orbit-gap) * -1);
+  width: var(--orbit-gap);
   height: 1px;
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--agent-cyan) 68%, transparent),
+    color-mix(in srgb, var(--agent-cyan) 64%, transparent),
     transparent
   );
   content: "";
-  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--agent-cyan) 38%, transparent));
 }
 
 .thinking-orbit-sparkline {
@@ -264,90 +186,39 @@
   width: 100%;
   height: 34px;
   overflow: visible;
+  color: color-mix(in srgb, var(--agent-cyan) 72%, var(--accent-structure) 28%);
 }
 
 .thinking-orbit-path-base,
-.thinking-orbit-path-pulse {
+.thinking-orbit-path-mask {
   fill: none;
   stroke-linecap: round;
   stroke-width: 1.5;
 }
 
 .thinking-orbit-path-base {
-  stroke: color-mix(in srgb, var(--text-muted) 34%, transparent);
+  stroke: color-mix(in srgb, var(--text-muted) 36%, transparent);
   stroke-dasharray: 0.018 0.038;
 }
 
-.thinking-orbit-path-pulse {
-  stroke: color-mix(in srgb, var(--agent-cyan) 72%, var(--accent-structure) 28%);
-  stroke-dasharray: 0.16 0.84;
-  stroke-dashoffset: 1;
-  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--agent-cyan) 52%, transparent));
-  animation: thinking-path-run 2.15s linear infinite;
+.thinking-orbit-path-mask {
+  stroke: #ffffff;
+  stroke-width: 2;
+}
+
+.thinking-orbit-pulse-beam {
+  transform: translateX(-120px);
+  animation: thinking-pulse-travel 2.4s linear infinite;
 }
 
 .thinking-orbit-node {
   fill: var(--accent-structure);
-  opacity: 0.28;
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: thinking-node-ping 2.4s ease-in-out infinite;
-}
-
-.thinking-orbit-node-b {
-  animation-delay: 320ms;
-}
-
-.thinking-orbit-node-c {
-  animation-delay: 640ms;
-}
-
-.thinking-orbit-node-d {
-  animation-delay: 960ms;
-}
-
-@keyframes thinking-avatar-orbit {
-  to {
-    transform: rotate(1turn);
-  }
+  opacity: 0.42;
 }
 
 @keyframes thinking-rotate {
   to {
     transform: rotate(1turn);
-  }
-}
-
-@keyframes thinking-ellipsis {
-  0%,
-  100% {
-    opacity: 0.24;
-    transform: translateY(0);
-  }
-
-  42% {
-    opacity: 1;
-    transform: translateY(-1px);
-  }
-}
-
-@keyframes thinking-reasoning-edge {
-  0%,
-  100% {
-    opacity: 0.34;
-    transform: scaleY(0.58);
-  }
-
-  46% {
-    opacity: 0.92;
-    transform: scaleY(1);
-  }
-}
-
-@keyframes thinking-reasoning-sweep {
-  54%,
-  100% {
-    transform: translateX(calc(100vw + 110%));
   }
 }
 
@@ -360,37 +231,23 @@
 
   50% {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1.12);
+    transform: translate(-50%, -50%) scale(1.1);
   }
 }
 
-@keyframes thinking-path-run {
+@keyframes thinking-pulse-travel {
+  from {
+    transform: translateX(-120px);
+  }
+
   to {
-    stroke-dashoffset: 0;
-  }
-}
-
-@keyframes thinking-node-ping {
-  0%,
-  100% {
-    opacity: 0.24;
-    transform: scale(0.78);
-  }
-
-  34% {
-    opacity: 1;
-    transform: scale(1.55);
-  }
-
-  56% {
-    opacity: 0.42;
-    transform: scale(1);
+    transform: translateX(560px);
   }
 }
 
 @media (max-width: 560px) {
   .thinking-orbit {
-    grid-template-columns: 48px minmax(0, 1fr);
+    --orbit-col: 48px;
   }
 
   .thinking-orbit-system {
@@ -401,8 +258,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .agent-avatar--thinking::before,
-  .agent-reasoning-block::before,
-  .agent-reasoning-block::after,
+  .thinking-indicator,
   .thinking-indicator *,
   .thinking-indicator::before,
   .thinking-indicator::after {
@@ -410,9 +266,14 @@
     transition: none;
   }
 
-  .thinking-orbit-path-pulse {
+  .thinking-orbit-pulse-beam {
+    transform: none;
+    opacity: 0;
+  }
+
+  .thinking-orbit-path-base {
+    stroke: color-mix(in srgb, var(--agent-cyan) 44%, var(--accent-structure) 56%);
     stroke-dasharray: none;
-    stroke-dashoffset: 0;
-    opacity: 0.42;
+    opacity: 0.56;
   }
 }
