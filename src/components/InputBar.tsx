@@ -1,4 +1,15 @@
-import { ChevronDown, Cpu, Eye, EyeOff, GitBranch, Search, Send, Square, Star } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  Cpu,
+  Eye,
+  EyeOff,
+  GitBranch,
+  Search,
+  Send,
+  Square,
+  Star,
+} from "lucide-react";
 import {
   type CSSProperties,
   useCallback,
@@ -190,6 +201,15 @@ export function InputBar({
   const variantDisabled = disabled || currentModel?.configured === false;
   const currentModelConfigured = currentModel?.configured !== false;
 
+  const sortedVisibleModels = useMemo(() => {
+    const visible = models.filter((option) => !modelPreferences.hidden.has(option.id));
+    visible.sort(
+      (a, b) =>
+        Number(modelPreferences.favorites.has(b.id)) - Number(modelPreferences.favorites.has(a.id))
+    );
+    return visible;
+  }, [models, modelPreferences]);
+
   const { visibleModels, hiddenModels } = useMemo(() => {
     const tokens = modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const matches = (option: ModelOption) => {
@@ -198,18 +218,13 @@ export function InputBar({
         `${option.name} ${option.provider} ${option.providerLabel ?? ""} ${option.model}`.toLowerCase();
       return tokens.every((token) => haystack.includes(token));
     };
-    const visible: ModelOption[] = [];
-    const hiddenList: ModelOption[] = [];
-    for (const option of models) {
-      if (!matches(option)) continue;
-      (modelPreferences.hidden.has(option.id) ? hiddenList : visible).push(option);
-    }
-    visible.sort(
-      (a, b) =>
-        Number(modelPreferences.favorites.has(b.id)) - Number(modelPreferences.favorites.has(a.id))
-    );
-    return { visibleModels: visible, hiddenModels: hiddenList };
-  }, [models, modelQuery, modelPreferences]);
+    return {
+      visibleModels: sortedVisibleModels.filter(matches),
+      hiddenModels: models.filter(
+        (option) => modelPreferences.hidden.has(option.id) && matches(option)
+      ),
+    };
+  }, [models, modelQuery, modelPreferences, sortedVisibleModels]);
 
   const activeOptionIndexClamped = Math.min(
     activeOptionIndex,
@@ -326,9 +341,6 @@ export function InputBar({
 
   useEffect(() => {
     if (!modelOpen) return;
-    setModelQuery("");
-    setShowHiddenModels(false);
-    setActiveOptionIndex(0);
     modelSearchRef.current?.focus();
   }, [modelOpen]);
 
@@ -607,6 +619,14 @@ export function InputBar({
                   size="default"
                   className="composer-control-button h-10 w-full min-w-0 justify-start gap-2 rounded-md px-2.5"
                   onClick={() => {
+                    if (!modelOpen) {
+                      const selectedIndex = sortedVisibleModels.findIndex(
+                        (option) => option.id === selectedModel
+                      );
+                      setModelQuery("");
+                      setShowHiddenModels(false);
+                      setActiveOptionIndex(Math.max(selectedIndex, 0));
+                    }
                     setModelOpen((open) => !open);
                     setVariantOpen(false);
                   }}
@@ -726,6 +746,12 @@ export function InputBar({
                                         <span className="shrink-0 text-caption uppercase tracking-[0.03em] text-status-error">
                                           Not configured
                                         </span>
+                                      )}
+                                      {isActive && (
+                                        <Check
+                                          className="size-3.5 shrink-0 text-accent-action"
+                                          aria-hidden="true"
+                                        />
                                       )}
                                     </span>
                                   </button>
