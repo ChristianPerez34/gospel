@@ -173,6 +173,42 @@ describe("InputBar", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it("reopens the picker with the current model pre-selected", () => {
+    renderInputBar({ selectedModel: modelOptionId("anthropic", "claude-sonnet-4") });
+    const trigger = screen.getByRole("button", { name: "Select model" });
+
+    fireEvent.click(trigger);
+    const search = screen.getByLabelText("Search models");
+    expect(search.getAttribute("aria-activedescendant")).toBe("model-option-1");
+
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(search.getAttribute("aria-activedescendant")).toBe("model-option-0");
+    fireEvent.keyDown(search, { key: "Escape" });
+
+    fireEvent.click(trigger);
+    expect(screen.getByLabelText("Search models").getAttribute("aria-activedescendant")).toBe(
+      "model-option-1"
+    );
+  });
+
+  it("scrolls the pre-selected model into view when opening the picker", () => {
+    const scrolledRows: string[] = [];
+    const scrollSpy = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function scrollIntoView(this: HTMLElement) {
+        scrolledRows.push(this.textContent ?? "");
+      });
+
+    try {
+      renderInputBar({ selectedModel: modelOptionId("anthropic", "claude-sonnet-4") });
+      fireEvent.click(screen.getByRole("button", { name: "Select model" }));
+
+      expect(scrolledRows.some((text) => text.includes("claude-sonnet-4"))).toBe(true);
+    } finally {
+      scrollSpy.mockRestore();
+    }
+  });
+
   it("navigates from the displayed highlight after earlier rows are hidden", () => {
     const manyModels = Array.from({ length: 5 }, (_, index) => ({
       id: modelOptionId("openai", `model-${index}`),
