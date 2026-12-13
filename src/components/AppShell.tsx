@@ -67,6 +67,13 @@ function sortSessionsByTimestamp(items: Session[]): Session[] {
   return [...items].sort((left, right) => right.timestamp.getTime() - left.timestamp.getTime());
 }
 
+const SQLITE_UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
+function parseBackendTimestamp(value: string): Date {
+  // SQLite datetime('now') is UTC but carries no zone suffix.
+  return new Date(SQLITE_UTC_TIMESTAMP.test(value) ? `${value.replace(" ", "T")}Z` : value);
+}
+
 function mergeLoadedSessions(loadedSessions: Session[], existingSessions: Session[]): Session[] {
   const byId = new Map(loadedSessions.map((item) => [item.id, item]));
 
@@ -415,7 +422,7 @@ function AppShellContent() {
       provider: session.provider,
       model: session.model,
       variant: session.variant ?? null,
-      timestamp: new Date(session.updated_at),
+      timestamp: parseBackendTimestamp(session.updated_at),
       messages: [],
       status: (session.status === "active" ? "idle" : "error") as Session["status"],
       backendCreated: true,
@@ -432,12 +439,12 @@ function AppShellContent() {
         provider: session.provider,
         model: session.model,
         variant: session.variant ?? null,
-        timestamp: new Date(session.archived_at),
+        timestamp: parseBackendTimestamp(session.archived_at),
         messages: [],
         status: "archived" as const,
         backendCreated: true,
         workspaceId: session.workspace_id ?? undefined,
-        archivedAt: new Date(session.archived_at),
+        archivedAt: parseBackendTimestamp(session.archived_at),
       }));
     },
     []

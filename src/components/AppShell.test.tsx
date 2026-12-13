@@ -224,6 +224,48 @@ describe("AppShell task flow", () => {
     expect((await screen.findAllByText(record.title)).length).toBeGreaterThan(0);
   });
 
+  it("orders a live task ahead of older backend sessions using their UTC timestamps", async () => {
+    vi.stubEnv("TZ", "America/Puerto_Rico");
+    try {
+      const record = {
+        id: "older-backend-session",
+        title: "Older backend task",
+        provider: "openai",
+        model: "gpt-4o",
+        status: "active",
+        workspace_id: sampleWorkspace.id,
+        updated_at: new Date(Date.now() - 3 * 60 * 60 * 1000)
+          .toISOString()
+          .slice(0, 19)
+          .replace("T", " "),
+      };
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "list_sessions") return [record];
+        if (cmd === "create_session") return { id: "fresh-task" };
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      await screen.findByRole("textbox", { name: "Message input" });
+
+      const rows = within(screen.getByRole("list", { name: "Recent" })).getAllByRole("button");
+      expect(rows.map((row) => row.getAttribute("title"))).toEqual([
+        "New chat — Test Workspace",
+        "Older backend task — Test Workspace",
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("keeps variant commands for the active model after hiding it", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "get_model_availability")
