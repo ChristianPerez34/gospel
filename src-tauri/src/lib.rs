@@ -563,6 +563,25 @@ fn set_provider_visibility(
     }
 }
 
+#[tauri::command]
+fn get_model_preferences(
+    app_config: tauri::State<'_, AppConfigState>,
+) -> Result<Option<String>, String> {
+    app_config_store(app_config.inner())?
+        .get_config_value("model_preferences")
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_model_preferences(
+    app_config: tauri::State<'_, AppConfigState>,
+    value: String,
+) -> Result<(), String> {
+    app_config_store(app_config.inner())?
+        .set_config_value("model_preferences", &value)
+        .map_err(|e| e.to_string())
+}
+
 fn app_config_store(app_config: &AppConfigState) -> Result<&AppConfigStore, String> {
     app_config.store.as_ref().ok_or_else(|| {
         app_config
@@ -3789,6 +3808,8 @@ pub fn run() {
             delete_api_key,
             get_model_availability,
             set_provider_visibility,
+            get_model_preferences,
+            set_model_preferences,
             list_mcp_servers,
             create_mcp_server,
             update_mcp_server,

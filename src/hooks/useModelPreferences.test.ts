@@ -1,8 +1,22 @@
-import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useModelPreferences } from "./useModelPreferences";
 
-const STORAGE_KEY = "gospel.modelPreferences";
+const LEGACY_STORAGE_KEY = "gospel.modelPreferences";
+const invokeMock = vi.mocked(invoke);
+
+function mockPreferences(value: string | null) {
+  invokeMock.mockImplementation(async (command: string) =>
+    command === "get_model_preferences" ? value : undefined
+  );
+}
+
+function savedPreferences(): unknown {
+  const calls = invokeMock.mock.calls.filter(([command]) => command === "set_model_preferences");
+  const last = calls.at(-1);
+  return last ? JSON.parse((last[1] as { value: string }).value) : undefined;
+}
 
 // happy-dom does not ship localStorage; stub a minimal in-memory version.
 function stubLocalStorage() {
@@ -58,34 +72,61 @@ describe("useModelPreferences", () => {
     expect(result.current.hidden.has("openai::gpt-5.5")).toBe(false);
   });
 
-  it("persists preferences to localStorage", () => {
+  it("persists preferences to the app config store", () => {
     const { result } = renderHook(() => useModelPreferences());
 
     act(() => result.current.onToggleFavorite("anthropic::claude-sonnet-4"));
     act(() => result.current.onToggleHidden("openai::gpt-5.5"));
 
-    const stored = JSON.parse(store.get(STORAGE_KEY) ?? "{}");
-    expect(stored.favorites).toEqual(["anthropic::claude-sonnet-4"]);
-    expect(stored.hidden).toEqual(["openai::gpt-5.5"]);
+    expect(savedPreferences()).toEqual({
+      favorites: ["anthropic::claude-sonnet-4"],
+      hidden: ["openai::gpt-5.5"],
+    });
   });
 
-  it("rehydrates preferences from localStorage", () => {
+  it("rehydrates preferences from the app config store", async () => {
+    mockPreferences(JSON.stringify({ favorites: ["openai::gpt-5.5"], hidden: ["openai::gpt-4"] }));
+
+    const { result } = renderHook(() => useModelPreferences());
+
+    await waitFor(() => expect(result.current.favorites.has("openai::gpt-5.5")).toBe(true));
+    expect(result.current.hidden.has("openai::gpt-4")).toBe(true);
+  });
+
+  it("migrates legacy localStorage preferences into the app config store", async () => {
     store.set(
-      STORAGE_KEY,
+      LEGACY_STORAGE_KEY,
       JSON.stringify({ favorites: ["openai::gpt-5.5"], hidden: ["openai::gpt-4"] })
     );
 
     const { result } = renderHook(() => useModelPreferences());
 
-    expect(result.current.favorites.has("openai::gpt-5.5")).toBe(true);
+    await waitFor(() => expect(result.current.favorites.has("openai::gpt-5.5")).toBe(true));
     expect(result.current.hidden.has("openai::gpt-4")).toBe(true);
+    expect(savedPreferences()).toEqual({
+      favorites: ["openai::gpt-5.5"],
+      hidden: ["openai::gpt-4"],
+    });
   });
 
-  it("ignores corrupt stored values", () => {
-    store.set(STORAGE_KEY, "not-json");
+  it("does not resurrect legacy preferences once the store has a value", async () => {
+    mockPreferences(JSON.stringify({ favorites: [], hidden: [] }));
+    store.set(LEGACY_STORAGE_KEY, JSON.stringify({ favorites: ["openai::gpt-5.5"], hidden: [] }));
 
     const { result } = renderHook(() => useModelPreferences());
 
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_model_preferences"));
+    expect(result.current.favorites.size).toBe(0);
+    expect(savedPreferences()).toBeUndefined();
+  });
+
+  it("ignores corrupt stored values", async () => {
+    mockPreferences("not-json");
+    store.set(LEGACY_STORAGE_KEY, "not-json");
+
+    const { result } = renderHook(() => useModelPreferences());
+
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_model_preferences"));
     expect(result.current.favorites.size).toBe(0);
     expect(result.current.hidden.size).toBe(0);
   });

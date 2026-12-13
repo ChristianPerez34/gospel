@@ -434,7 +434,6 @@ impl AppConfigStore {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn get_config_value(&self, key: &str) -> Result<Option<String>, AppConfigError> {
         let conn = self.lock_conn();
         let value = conn
@@ -447,7 +446,6 @@ impl AppConfigStore {
         Ok(value)
     }
 
-    #[allow(dead_code)]
     pub fn set_config_value(&self, key: &str, value: &str) -> Result<(), AppConfigError> {
         let conn = self.lock_conn();
         conn.execute(
