@@ -299,10 +299,18 @@ mod tests {
             classify_acp_command("ls -la", Some(dir.path())),
             AcpCommandVerdict::ReadOnly
         );
+        std::fs::write(dir.path().join("foo.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "y").unwrap();
         assert_eq!(
-            classify_acp_command("cat foo.txt && rg pattern src/", Some(dir.path())),
+            classify_acp_command("cat foo.txt && rg pattern notes.txt", Some(dir.path())),
             AcpCommandVerdict::ReadOnly
         );
+        // Recursive/directory scans are no longer read-only: they can read
+        // secret files without naming them.
+        assert!(matches!(
+            classify_acp_command("rg pattern src/", Some(dir.path())),
+            AcpCommandVerdict::RequiresApproval { .. }
+        ));
     }
 
     #[test]

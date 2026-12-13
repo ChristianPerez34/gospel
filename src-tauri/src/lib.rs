@@ -1618,6 +1618,22 @@ impl session_turn::SessionTurnVerification for TauriSessionTurnAdapters<'_> {
     }
 }
 
+/// Persist a user-cancelled turn as a Controlled Stop. The abort handle drops
+/// `run_streaming_turn` before its own success/failure persistence can run, so
+/// without this the prompt and the fact the turn happened vanish from the
+/// saved conversation on the next reload.
+fn persist_cancelled_turn(store: &session_store::SessionStore, session_id: &str, prompt: &str) {
+    if let Err(error) = crate::conversation::Conversation::for_session(store, session_id)
+        .record_failure(conversation::transcript::FailedTurn {
+            display_prompt: prompt,
+            model_prompt: prompt,
+            error: &llm::LlmError::ControlledStop("cancelled by user".to_string()),
+        })
+    {
+        tracing::warn!("Failed to persist cancelled session turn: {}", error);
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn complete_streaming(
@@ -1661,6 +1677,7 @@ async fn complete_streaming(
     // independently (errors surface via `llm-error` events regardless).
     let session_key = session_id.clone();
     let cancelled_run_id = run_id.clone();
+    let cancel_prompt = prompt.clone();
     let memory = session_turn::NoOpMemory;
     let turn_future = session_turn::run_streaming_turn(
         session_turn::StreamingTurnDependencies {
@@ -1705,10 +1722,49 @@ async fn complete_streaming(
 
     match result {
         Ok(turn_result) => turn_result,
-        // Cancellation is already finalized by the frontend. Resolve the
-        // original invoke successfully so its caller cannot overwrite the
-        // restored connected state with a generic command error.
-        Err(_) => Ok(cancelled_run_id),
+        // Cancellation is already finalized in the UI by the frontend, but the
+        // database still needs the controlled-stop row: the aborted future
+        // dropped its own persistence. Resolve the original invoke successfully
+        // so its caller cannot overwrite the restored connected state with a
+        // generic command error.
+        Err(_) => {
+            if let (Some(sid), Some(store)) = (&session_key, session_store_state.store.as_ref()) {
+                persist_cancelled_turn(store, sid, &cancel_prompt);
+            }
+            Ok(cancelled_run_id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancelled_turn_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_turn_is_persisted_as_controlled_stop() {
+        let store = session_store::SessionStore::in_memory_for_test().unwrap();
+        let session = store
+            .create_session("Cancel test", "openai", "gpt-4", None)
+            .unwrap();
+
+        persist_cancelled_turn(&store, &session.id, "long running prompt");
+
+        let detail = store.get_session(&session.id).unwrap().unwrap();
+        let transcript: Vec<serde_json::Value> =
+            serde_json::from_str(&detail.display_transcript).unwrap();
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.get("content").and_then(|c| c.as_str())
+                    == Some("long running prompt")),
+            "cancelled prompt must survive in the display transcript: {transcript:?}"
+        );
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.get("controlled_stop").and_then(|v| v.as_bool()) == Some(true)),
+            "transcript must carry a controlled-stop row: {transcript:?}"
+        );
     }
 }
 

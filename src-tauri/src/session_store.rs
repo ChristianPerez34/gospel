@@ -146,7 +146,8 @@ pub struct ArchivedSessionExportItem {
     pub status: String,
     pub workspace_id: Option<String>,
     pub display_transcript: String,
-    #[serde(skip_serializing)]
+    /// Serialized on purpose: portable archives must carry the provider-native
+    /// continuation or an export/import round-trip silently loses it.
     pub model_history: Option<String>,
     #[serde(default)]
     pub acp_session_id: Option<String>,
@@ -2400,6 +2401,10 @@ mod tests {
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].workspace_id.as_deref(), Some("ws2"));
         assert_eq!(imported[0].variant.as_deref(), Some("reasoning-high"));
+        assert!(
+            export.contains("model_history"),
+            "export must carry model_history so continuation survives import"
+        );
         let restored = store.restore_archived_session(&s.id).unwrap();
         assert_eq!(restored.workspace_id.as_deref(), Some("ws2"));
         assert_eq!(restored.variant.as_deref(), Some("reasoning-high"));
