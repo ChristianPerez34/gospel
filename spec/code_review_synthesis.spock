@@ -1,0 +1,164 @@
+// The Code Review Orchestrator's synthesis contract (review/orchestrator.rs).
+//
+// Specialists run bounded read-only reviews. When every specialist failed the
+// run errors out before synthesis and writes no report. A clean run (no raw
+// findings, no failures) takes deterministic synthesis, which approves. Any
+// other run takes lead synthesis, whose verdict is capped: a failed
+// specialist can never leave an approve verdict in place.
+
+type Specialist;
+
+type Verdict =
+    | Approve
+    | Comment
+    | RequestChanges
+
+type Status =
+    | Pending
+    | Succeeded
+    | Failed
+
+type Outcome =
+    | Undecided
+    | AllFailed
+    | Synthesized(Verdict)
+
+const SPECIALISTS: Set<Specialist>;
+const FINDINGS_BOUND: Nat;
+
+struct State {
+    specialists: Map<Specialist, Status>,
+    findings: Nat,
+    outcome: Outcome,
+    report: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            specialists: {s -> Pending for s in SPECIALISTS},
+            findings: 0,
+            outcome: Undecided,
+            report: false,
+        }
+    }
+
+    action succeed(self, s: Specialist) -> State {
+        require s in self.specialists.keys() && self.specialists[s] == Pending;
+        Self {
+            ..self,
+            specialists: self.specialists.update(s, Succeeded),
+        }
+    }
+
+    action fail(self, s: Specialist) -> State {
+        require s in self.specialists.keys() && self.specialists[s] == Pending;
+        Self {
+            ..self,
+            specialists: self.specialists.update(s, Failed),
+        }
+    }
+
+    action finding(self) -> State {
+        require self.findings < FINDINGS_BOUND;
+        Self {
+            ..self,
+            findings: self.findings + 1,
+        }
+    }
+
+    action synthesize(self) -> State {
+        require self.outcome == Undecided;
+        require self.settled();
+        if self.specialists.len() > 0 && self.failed() == self.specialists.len() {
+            Self {
+                ..self,
+                outcome: AllFailed,
+            }
+        } else if self.findings == 0 && self.failed() == 0 {
+            Self {
+                ..self,
+                outcome: Synthesized(Approve),
+                report: true,
+            }
+        } else {
+            let lead = one_of({Approve, Comment, RequestChanges});
+            let capped = if lead == Approve && self.failed() > 0 { Comment } else { lead };
+            Self {
+                ..self,
+                outcome: Synthesized(capped),
+                report: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Specialist {
+                self.succeed(s)
+            },
+            any s: Specialist {
+                self.fail(s)
+            },
+            self.finding(),
+            self.synthesize(),
+        }
+    }
+
+    fn failed(self) -> Nat {
+        {s for s in self.specialists.keys() if self.specialists[s] == Failed}.len()
+    }
+
+    fn settled(self) -> Bool {
+        all s in self.specialists.keys() {
+            self.specialists[s] != Pending
+        }
+    }
+
+    fn verdict(self) -> Option<Verdict> {
+        match self.outcome {
+            Undecided => None,
+            AllFailed => None,
+            Synthesized(v) => Some(v),
+        }
+    }
+
+    // A review with unchecked angles is never a clean approval.
+    fn approve_implies_no_failures(self) -> Bool {
+        self.verdict() == Some(Approve) ==> self.failed() == 0
+    }
+
+    // A run where every specialist failed produces no verdict and no report.
+    fn all_failed_reports_nothing(self) -> Bool {
+        self.outcome == AllFailed ==> self.verdict() == None && !self.report
+    }
+
+    // A clean run always approves.
+    fn clean_run_approves(self) -> Bool {
+        self.settled()
+        && self.failed() == 0
+        && self.findings == 0
+        && self.outcome != Undecided
+        ==> self.verdict() == Some(Approve)
+    }
+
+    // Synthesis only happens once every specialist is settled.
+    fn synthesis_requires_settled(self) -> Bool {
+        self.outcome != Undecided ==> self.settled()
+    }
+}
+
+model small {
+    type Specialist = {correctness, security};
+    const SPECIALISTS = {correctness, security};
+    const FINDINGS_BOUND = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::approve_implies_no_failures,
+        State::all_failed_reports_nothing,
+        State::clean_run_approves,
+        State::synthesis_requires_settled,
+    ];
+    deadlock = false;
+}

@@ -1,0 +1,163 @@
+// The in-flight streaming turn registry (lib.rs::StreamingRunHandles).
+//
+// At most one abort handle per session. Inserting a new run replaces and
+// aborts the old one; cancelling removes and aborts; a completing run removes
+// only its own handle and never aborts. Mutations that must not race a turn
+// hold the registry lock: either the turn registers first (the mutation is
+// refused) or the mutation finishes first (the turn starts afterwards).
+//
+// The registry is a map session -> run in the code; here it is the equivalent
+// set of (session, run) pairs with functional invariants.
+
+type Session;
+
+type Run;
+
+struct State {
+    handles: Set<(Session, Run)>,
+    aborted: Set<Run>,
+    // Sessions whose mutation currently holds the lock.
+    mutating: Set<Session>,
+}
+
+impl State {
+    action init() -> State {
+        State { handles: {}, aborted: {}, mutating: {} }
+    }
+
+    // Run ids are never reused: a fresh run is neither aborted nor registered.
+    action insert(self, s: Session, r: Run) -> State {
+        require self.mutating == {};
+        require !(r in self.aborted);
+        require all (t, u) in self.handles {
+            u != r
+        };
+        Self {
+            handles: {(t, u) for (t, u) in self.handles if t != s} | {(s, r)},
+            aborted: self.aborted | {u for (t, u) in self.handles if t == s},
+            mutating: self.mutating,
+        }
+    }
+
+    action cancel(self, s: Session) -> State {
+        require self.mutating == {};
+        Self {
+            handles: {(t, u) for (t, u) in self.handles if t != s},
+            aborted: self.aborted | {u for (t, u) in self.handles if t == s},
+            mutating: self.mutating,
+        }
+    }
+
+    // A completing run removes its own handle; a stale completion is a no-op
+    // and must never remove or abort the newer run.
+    action complete(self, s: Session, r: Run) -> State {
+        require self.mutating == {};
+        if (s, r) in self.handles {
+            Self {
+                ..self,
+                handles: self.handles - {(s, r)},
+            }
+        } else {
+            self
+        }
+    }
+
+    // The idle guard: the mutation starts only when its session is idle, and
+    // holds the lock until end_mutate.
+    action begin_mutate(self, s: Session) -> State {
+        require self.mutating == {};
+        require all (t, u) in self.handles {
+            t != s
+        };
+        Self {
+            ..self,
+            mutating: {s},
+        }
+    }
+
+    action end_mutate(self) -> State {
+        require self.mutating != {};
+        Self {
+            ..self,
+            mutating: {},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Session {
+                any r: Run {
+                    self.insert(s, r)
+                }
+            },
+            any s: Session {
+                self.cancel(s)
+            },
+            any s: Session {
+                any r: Run {
+                    self.complete(s, r)
+                }
+            },
+            any s: Session {
+                self.begin_mutate(s)
+            },
+            self.end_mutate(),
+        }
+    }
+
+    // A run that was replaced or cancelled is never the registered handle.
+    fn live_handles(self) -> Bool {
+        all (s, r) in self.handles {
+            !(r in self.aborted)
+        }
+    }
+
+    // One session has at most one run, and one run at most one session.
+    fn one_run_per_session(self) -> Bool {
+        all (s, r) in self.handles {
+            all (t, u) in self.handles {
+                s == t ==> r == u
+            }
+        }
+    }
+
+    fn one_session_per_run(self) -> Bool {
+        all (s, r) in self.handles {
+            all (t, u) in self.handles {
+                r == u ==> s == t
+            }
+        }
+    }
+
+    // While a mutation holds the lock, its target cannot register a turn.
+    fn mutation_excludes_flight(self) -> Bool {
+        all s in self.mutating {
+            all (t, u) in self.handles {
+                t != s
+            }
+        }
+    }
+
+    fn aborts_monotone(self, next: State) -> Bool {
+        self.aborted <= next.aborted
+    }
+}
+
+model small {
+    type Session = {s1, s2};
+    type Run = {r1, r2, r3};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::live_handles,
+        State::one_run_per_session,
+        State::one_session_per_run,
+        State::mutation_excludes_flight,
+    ];
+    step_properties = [State::aborts_monotone];
+    deadlock = false;
+}
+
+// An unbounded proof was attempted and is NOT checked: the prover returned
+// unknown for insert/cancel obligations over abstract sorts (no finite
+// cross-check bound), so only the bounded model above is evidence.

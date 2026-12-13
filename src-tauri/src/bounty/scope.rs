@@ -579,6 +579,46 @@ out_of_scope:
     }
 
     #[test]
+    fn decision_order_matches_the_gate_lattice() {
+        let scope = parse_scope(
+            r#"
+program: acme
+authorized: true
+allow_mutations: true
+allow_http: true
+allow_private_hosts: true
+in_scope:
+  - host: example.com
+    paths: ["/api/*"]
+    methods: [GET, POST]
+out_of_scope:
+  - host: example.com
+    paths: ["/api/admin/*"]
+"#,
+        );
+        for (method, target, allowed) in [
+            ("GET", "https://example.com/api/users", true),
+            ("POST", "https://example.com/api/users", true),
+            // An out-of-scope match wins over an in-scope rule allowing the method.
+            ("GET", "https://example.com/api/admin/users", false),
+            // The host is in scope but the rule does not allow this method.
+            ("DELETE", "https://example.com/api/users", false),
+            // Unsupported method.
+            ("TRACE", "https://example.com/api/users", false),
+            ("GET", "http://example.com/api/users", true),
+            ("GET", "https://example.com/other", false),
+            ("GET", "https://example.com:8443/api/users", false),
+            ("GET", "https://localhost/api/users", false),
+        ] {
+            assert_eq!(
+                scope.decide(method, &url(target)).is_ok(),
+                allowed,
+                "{method} {target}"
+            );
+        }
+    }
+
+    #[test]
     fn denies_host_outside_scope() {
         let scope = parse_scope(BASE);
         assert!(scope.decide("GET", &url("https://other.com/")).is_err());

@@ -14,6 +14,16 @@ This executes `vitest run` (defined in `package.json`'s `test` script), which ho
 
 Do **not** use `bun test` to run the frontend suite. `bun test` invokes Bun's native test runner, which does not understand Vitest APIs like `vi.mock`/`vi.mocked` and will fail the Vitest-based tests. (`bun test` is only appropriate for Bun-native test files if any are added in the future.)
 
+## Verification specs (spock)
+
+Stateful protocols and harness state machines are modeled in `spec/*.spock` and checked with [spock](https://spock.leostera.dev):
+
+```bash
+spock spec/
+```
+
+This runs concrete models through the model checker and abstract models through the prover (install `z3` for proofs beyond the built-in prover: `brew install z3`). Run it whenever a modeled protocol, state machine, or implementation changes. If a run diverges from the spec, fix the code or update and re-prove the spec first — never weaken an invariant to hide a bug. When a modeled action or field changes, update its spec and replay test in the same change.
+
 ## Agent skills
 
 ### Issue tracker

@@ -1078,6 +1078,83 @@ mod tests {
         assert_eq!(result.full_response, "ok");
     }
 
+    // Replays of spec/loop_guard.spock against the real LoopDetector: the
+    // spec's State::call/State::fail/State::reset transitions and its
+    // Ok -> Warning -> Stop thresholds must match these observations.
+
+    fn detector(warning_threshold: usize, stop_threshold: usize) -> LoopDetector {
+        LoopDetector::new(LoopGuardPolicy {
+            warning_threshold,
+            stop_threshold,
+        })
+    }
+
+    #[test]
+    fn loop_detector_escalates_identical_calls_and_resets_on_change() {
+        let mut detector = detector(3, 5);
+        let call = serde_json::json!({ "path": "a" });
+        let other = serde_json::json!({ "path": "b" });
+
+        let statuses: Vec<_> = (0..5)
+            .map(|_| detector.record_call("read_file", &call))
+            .collect();
+
+        assert_eq!(detector.consecutive_count(), 5);
+        assert_eq!(
+            statuses,
+            vec![
+                LoopStatus::Ok,
+                LoopStatus::Ok,
+                LoopStatus::Warning(3),
+                LoopStatus::Warning(4),
+                LoopStatus::Stop,
+            ]
+        );
+        assert_eq!(detector.record_call("read_file", &other), LoopStatus::Ok);
+        assert_eq!(detector.consecutive_count(), 1);
+    }
+
+    #[test]
+    fn loop_detector_compares_canonicalized_arguments() {
+        let mut detector = detector(3, 5);
+
+        // Object key order is canonicalized away: still the same call.
+        detector.record_call("read_file", &serde_json::json!({ "b": 2, "a": 1 }));
+        detector.record_call("read_file", &serde_json::json!({ "a": 1, "b": 2 }));
+        assert_eq!(detector.consecutive_count(), 2);
+
+        // Array order is significant: a different call.
+        detector.record_call("read_file", &serde_json::json!({ "a": [1, 2] }));
+        detector.record_call("read_file", &serde_json::json!({ "a": [2, 1] }));
+        assert_eq!(detector.consecutive_count(), 1);
+    }
+
+    #[test]
+    fn loop_detector_counts_only_consecutive_deterministic_failures() {
+        let mut detector = detector(2, 3);
+
+        assert_eq!(detector.record_failure("blocked"), Some(LoopStatus::Ok));
+        assert_eq!(
+            detector.record_failure("blocked"),
+            Some(LoopStatus::Warning(2))
+        );
+        assert_eq!(detector.record_failure("blocked"), Some(LoopStatus::Stop));
+
+        // A non-deterministic reason returns None and clears the streak.
+        assert_eq!(detector.record_failure("timeout"), None);
+        assert_eq!(detector.failure_streak(), 0);
+
+        // A different deterministic reason starts a new streak at one.
+        assert_eq!(detector.record_failure("blocked"), Some(LoopStatus::Ok));
+        assert_eq!(detector.record_failure("no_match"), Some(LoopStatus::Ok));
+        assert_eq!(detector.failure_streak(), 1);
+
+        // The call streak is independent of the failure streak.
+        detector.record_call("read_file", &serde_json::json!({}));
+        assert_eq!(detector.failure_streak(), 1);
+        assert_eq!(detector.consecutive_count(), 1);
+    }
+
     #[test]
     fn memory_section_is_a_main_preamble_sibling_and_ignored_for_other_roles() {
         let mut main_request = request(AgentRole::Main, false, true);
