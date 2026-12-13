@@ -189,9 +189,9 @@ pub struct SessionStoreState {
 }
 
 /// Archive policy used when neither a workspace nor a global policy is saved.
-/// Auto-archive is off so idle conversations stay in Recent.
+/// Auto-archives idle sessions after 7 days without activity.
 const DEFAULT_RETENTION_DAYS: i64 = 90;
-const DEFAULT_AUTO_ARCHIVE_HOURS: i64 = 0;
+const DEFAULT_AUTO_ARCHIVE_HOURS: i64 = 168;
 
 const SESSION_STORE_SCHEMA: &str = "PRAGMA foreign_keys = ON;
 
@@ -237,7 +237,7 @@ CREATE INDEX IF NOT EXISTS idx_archived_sessions_archived_at ON archived_session
 CREATE TABLE IF NOT EXISTS session_archive_policies (
     workspace_id TEXT PRIMARY KEY NOT NULL,
     retention_days INTEGER NOT NULL DEFAULT 90,
-    auto_archive_hours INTEGER NOT NULL DEFAULT 0,
+    auto_archive_hours INTEGER NOT NULL DEFAULT 168,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -921,13 +921,14 @@ impl SessionStore {
                 return Err(SessionStoreError::NotFound(id.to_string()));
             }
 
+            // Refresh updated_at on restore so auto-archive does not immediately re-archive it.
             tx.execute(
                 "INSERT INTO sessions (
                     id, title, provider, model, variant, status, workspace_id,
                     display_transcript, model_history, acp_session_id, acp_backend, created_at, updated_at
                  )
                  SELECT id, title, provider, model, variant, status, workspace_id,
-                        display_transcript, model_history, acp_session_id, acp_backend, created_at, updated_at
+                        display_transcript, model_history, acp_session_id, acp_backend, created_at, datetime('now')
                  FROM archived_sessions
                  WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
@@ -1067,6 +1068,29 @@ impl SessionStore {
             archived_count,
             deleted_count,
         })
+    }
+
+    pub fn auto_archive_stale_sessions_for_workspaces(
+        &self,
+        workspace_ids: &[Option<&str>],
+        in_flight: &HashSet<String>,
+    ) -> Result<usize, SessionStoreError> {
+        let mut seen = HashSet::new();
+        let mut archived_count = 0;
+        for &workspace_id in workspace_ids {
+            if !seen.insert(workspace_id) {
+                continue;
+            }
+            let policy = self.get_archive_policy(workspace_id)?;
+            archived_count += self
+                .archive_sessions_older_than_hours(
+                    workspace_id,
+                    policy.auto_archive_hours,
+                    in_flight,
+                )?
+                .len();
+        }
+        Ok(archived_count)
     }
 
     pub fn archive_stats(
@@ -2162,7 +2186,7 @@ mod tests {
 
         let default_policy = store.get_archive_policy(Some("ws1")).unwrap();
         assert_eq!(default_policy.retention_days, 90);
-        assert_eq!(default_policy.auto_archive_hours, 0);
+        assert_eq!(default_policy.auto_archive_hours, 168);
         assert!(!default_policy.uses_workspace_override);
 
         store.set_archive_policy(None, 30, 24).unwrap();
@@ -2183,19 +2207,26 @@ mod tests {
     }
 
     #[test]
-    fn idle_sessions_remain_visible_after_restart_with_default_policy() {
+    fn default_policy_keeps_recent_sessions_and_auto_archives_after_seven_days() {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("sessions.sqlite3");
         let store = SessionStore::from_connection(Connection::open(&db_path).unwrap()).unwrap();
-        let session = store
-            .create_session("Previous chat", "openai", "gpt-4", Some("ws1"))
+        let recent = store
+            .create_session("Recent chat", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let stale = store
+            .create_session("Stale chat", "openai", "gpt-4", Some("ws1"))
             .unwrap();
         let transcript = r#"[{"role":"user","content":"Keep this conversation"}]"#;
         let history = r#"[{"role":"user","content":"Prior context"}]"#;
         store
-            .persist_turn(&session.id, transcript, Some(history))
+            .persist_turn(&recent.id, transcript, Some(history))
             .unwrap();
-        set_session_updated_at(&store, &session.id, "-7 days");
+        store
+            .persist_turn(&stale.id, transcript, Some(history))
+            .unwrap();
+        set_session_updated_at(&store, &recent.id, "-6 days");
+        set_session_updated_at(&store, &stale.id, "-8 days");
         drop(store);
 
         let reopened = SessionStore::from_connection(Connection::open(&db_path).unwrap()).unwrap();
@@ -2204,13 +2235,110 @@ mod tests {
             .run_archive_maintenance(Some("ws1"), &HashSet::new())
             .unwrap();
 
-        assert_eq!(maintenance.archived_count, 0);
+        assert_eq!(maintenance.archived_count, 1);
         let listed = reopened.list_sessions_for_workspace(Some("ws1")).unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, session.id);
-        let detail = reopened.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(listed[0].id, recent.id);
+        let detail = reopened.get_session(&recent.id).unwrap().unwrap();
         assert_eq!(detail.display_transcript, transcript);
         assert_eq!(detail.model_history.as_deref(), Some(history));
+
+        let archived = reopened.get_archived_session(&stale.id).unwrap().unwrap();
+        assert_eq!(archived.display_transcript, transcript);
+        assert_eq!(archived.model_history.as_deref(), Some(history));
+    }
+
+    #[test]
+    fn restore_archived_session_refreshes_updated_at_and_survives_maintenance() {
+        let store = test_store();
+        let stale = store
+            .create_session("Old chat", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        store.persist_turn(&stale.id, "[]", None).unwrap();
+        set_session_updated_at(&store, &stale.id, "-8 days");
+
+        let archived = store
+            .run_archive_maintenance(Some("ws1"), &HashSet::new())
+            .unwrap();
+        assert_eq!(archived.archived_count, 1);
+        assert!(store.get_archived_session(&stale.id).unwrap().is_some());
+
+        let restored = store.restore_archived_session(&stale.id).unwrap();
+        assert_eq!(restored.id, stale.id);
+
+        let after_restore = store
+            .run_archive_maintenance(Some("ws1"), &HashSet::new())
+            .unwrap();
+        assert_eq!(after_restore.archived_count, 0);
+        assert!(store.get_session(&stale.id).unwrap().is_some());
+        assert!(store.get_archived_session(&stale.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_archive_stale_sessions_for_workspaces_respects_policies_and_in_flight() {
+        let store = test_store();
+        store.set_archive_policy(Some("ws2"), 90, 0).unwrap();
+
+        let ws1_stale = store
+            .create_session("ws1 stale", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws1_recent = store
+            .create_session("ws1 recent", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws1_in_flight = store
+            .create_session("ws1 streaming", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws2_disabled = store
+            .create_session("ws2 disabled", "openai", "gpt-4", Some("ws2"))
+            .unwrap();
+        let unscoped_stale = store
+            .create_unscoped_session_for_test("unscoped stale", "openai", "gpt-4")
+            .unwrap();
+        let ws3_expired_archive = store
+            .create_session("ws3 archived", "openai", "gpt-4", Some("ws3"))
+            .unwrap();
+
+        for id in [
+            &ws1_stale.id,
+            &ws1_recent.id,
+            &ws1_in_flight.id,
+            &ws2_disabled.id,
+            &unscoped_stale.id,
+            &ws3_expired_archive.id,
+        ] {
+            store.persist_turn(id, "[]", None).unwrap();
+        }
+        set_session_updated_at(&store, &ws1_stale.id, "-8 days");
+        set_session_updated_at(&store, &ws1_recent.id, "-6 days");
+        set_session_updated_at(&store, &ws1_in_flight.id, "-8 days");
+        set_session_updated_at(&store, &ws2_disabled.id, "-10 days");
+        set_session_updated_at(&store, &unscoped_stale.id, "-8 days");
+
+        store.archive_session(&ws3_expired_archive.id).unwrap();
+        set_archived_at(&store, &ws3_expired_archive.id, "-120 days");
+
+        let in_flight = HashSet::from([ws1_in_flight.id.clone()]);
+        let archived_count = store
+            .auto_archive_stale_sessions_for_workspaces(
+                &[None, Some("ws1"), Some("ws1"), Some("ws2"), Some("ws3")],
+                &in_flight,
+            )
+            .unwrap();
+
+        assert_eq!(archived_count, 2);
+        assert!(store.get_archived_session(&ws1_stale.id).unwrap().is_some());
+        assert!(store
+            .get_archived_session(&unscoped_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store.get_session(&ws1_recent.id).unwrap().is_some());
+        assert!(store.get_session(&ws1_in_flight.id).unwrap().is_some());
+        assert!(store.get_session(&ws2_disabled.id).unwrap().is_some());
+        // Non-destructive sweep must not delete expired archived rows.
+        assert!(store
+            .get_archived_session(&ws3_expired_archive.id)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

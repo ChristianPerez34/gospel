@@ -182,6 +182,74 @@ describe("AppShell task flow", () => {
     expect(await drawer.findByText(record.title)).toBeDefined();
   });
 
+  it("refreshes history and closes an open session when sessions-auto-archived fires", async () => {
+    let archived = false;
+    const staleRecord = {
+      id: "stale-session",
+      title: "Stale conversation",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    const archivedRecord = {
+      ...staleRecord,
+      archived_at: "2026-11-10 15:18:26",
+    };
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+      if (cmd === "list_sessions") {
+        return workspaceId === sampleWorkspace.id && !archived ? [staleRecord] : [];
+      }
+      if (cmd === "list_archived_sessions") {
+        return workspaceId === sampleWorkspace.id && archived ? [archivedRecord] : [];
+      }
+      if (cmd === "get_session") {
+        return {
+          id: staleRecord.id,
+          title: staleRecord.title,
+          provider: staleRecord.provider,
+          model: staleRecord.model,
+          status: staleRecord.status,
+          workspace_id: staleRecord.workspace_id,
+          display_transcript: JSON.stringify([{ role: "user", content: "Old question" }]),
+          transcript_start: 0,
+          transcript_total: 1,
+          created_at: staleRecord.updated_at,
+          updated_at: staleRecord.updated_at,
+        };
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+
+    const rail = screen.getByTestId("task-rail");
+    fireEvent.click(await within(rail).findByText(staleRecord.title));
+    expect(await screen.findByText("Old question")).toBeDefined();
+
+    archived = true;
+    await act(async () => {
+      for (const listener of capturedListeners["sessions-auto-archived"] ?? []) {
+        listener({ payload: 1 });
+      }
+    });
+
+    await waitFor(() => expect(within(rail).queryByText(staleRecord.title)).toBeNull());
+    expect(screen.queryByText("Old question")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "History & archive" }));
+    const drawer = within(screen.getByRole("dialog", { name: "Session history" }));
+    fireEvent.click(drawer.getByRole("button", { name: "Archived" }));
+    expect(await drawer.findByText(staleRecord.title)).toBeDefined();
+  });
+
   it("reports history load failures instead of silently leaving an empty drawer", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "list_archived_sessions") throw new Error("session database unavailable");

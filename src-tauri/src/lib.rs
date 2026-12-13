@@ -3609,6 +3609,9 @@ fn validate_registered_workspace_id(
     }
 }
 
+const SESSIONS_AUTO_ARCHIVED_EVENT: &str = "sessions-auto-archived";
+const AUTO_ARCHIVE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Archive maintenance archives and permanently deletes sessions, so listing
 /// only runs it for the active workspace (or the unscoped list). Other
 /// registered workspaces are listed without being modified.
@@ -3624,6 +3627,41 @@ fn run_list_archive_maintenance(
         return None;
     }
     store.run_archive_maintenance(workspace_id, in_flight).ok()
+}
+
+/// Auto-archives stale live sessions across every registered workspace and
+/// unscoped history using each scope's effective archive policy.
+fn run_app_wide_auto_archive(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    in_flight: &HashSet<String>,
+) -> usize {
+    let workspace_ids: Vec<String> = app_config
+        .store
+        .as_ref()
+        .and_then(|config| config.list_workspaces().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ws| ws.id)
+        .collect();
+    let mut scopes: Vec<Option<&str>> = Vec::with_capacity(workspace_ids.len() + 1);
+    scopes.push(None);
+    scopes.extend(workspace_ids.iter().map(|id| Some(id.as_str())));
+    match store.auto_archive_stale_sessions_for_workspaces(&scopes, in_flight) {
+        Ok(count) => {
+            if count > 0 {
+                tracing::info!(
+                    archived_count = count,
+                    "auto-archived stale sessions across workspaces"
+                );
+            }
+            count
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to auto-archive stale sessions");
+            0
+        }
+    }
 }
 
 fn validate_workspace_id_access(
@@ -3758,10 +3796,13 @@ pub fn run() {
     };
 
     let session_store_state = match session_store::SessionStore::new() {
-        Ok(store) => SessionStoreState {
-            store: Some(store),
-            init_warning: None,
-        },
+        Ok(store) => {
+            run_app_wide_auto_archive(&store, &app_config_state, &HashSet::new());
+            SessionStoreState {
+                store: Some(store),
+                init_warning: None,
+            }
+        }
         Err(e) => SessionStoreState {
             store: None,
             init_warning: Some(format!("Session store unavailable: {e}")),
@@ -3908,6 +3949,29 @@ pub fn run() {
                         continue;
                     }
                     let _ = runtime.connect_and_report(store, &server.id).await;
+                }
+            });
+
+            let sweep_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(AUTO_ARCHIVE_SWEEP_INTERVAL);
+                // Startup already ran an initial pass; wait a full interval first.
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let session_store = sweep_handle.state::<SessionStoreState>();
+                    let Some(store) = session_store.store.as_ref() else {
+                        continue;
+                    };
+                    let app_config = sweep_handle.state::<AppConfigState>();
+                    let streaming_handles = sweep_handle.state::<StreamingRunHandles>();
+                    let archived_count =
+                        streaming_handles.mutate_excluding_in_flight(|in_flight| {
+                            run_app_wide_auto_archive(store, app_config.inner(), in_flight)
+                        });
+                    if archived_count > 0 {
+                        let _ = sweep_handle.emit(SESSIONS_AUTO_ARCHIVED_EVENT, archived_count);
+                    }
                 }
             });
             Ok(())
@@ -4652,6 +4716,61 @@ mod session_access {
             .list_sessions_for_workspace(Some(&first_id))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn app_wide_auto_archive_archives_stale_sessions_across_registered_workspaces_and_unscoped() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+
+        let first_stale = store
+            .create_session("First stale", "openai", "gpt-4", Some(&first_id))
+            .unwrap();
+        let second_stale = store
+            .create_session("Second stale", "openai", "gpt-4", Some(&second_id))
+            .unwrap();
+        let second_recent = store
+            .create_session("Second recent", "openai", "gpt-4", Some(&second_id))
+            .unwrap();
+        let second_in_flight = store
+            .create_session("Second streaming", "openai", "gpt-4", Some(&second_id))
+            .unwrap();
+        let unscoped_stale = store
+            .create_session("Unscoped stale", "openai", "gpt-4", None)
+            .unwrap();
+
+        for id in [
+            &first_stale.id,
+            &second_stale.id,
+            &second_recent.id,
+            &second_in_flight.id,
+            &unscoped_stale.id,
+        ] {
+            store.persist_turn(id, "[]", None).unwrap();
+        }
+        store.set_updated_at_for_test(&first_stale.id, "-8 days");
+        store.set_updated_at_for_test(&second_stale.id, "-8 days");
+        store.set_updated_at_for_test(&second_recent.id, "-6 days");
+        store.set_updated_at_for_test(&second_in_flight.id, "-8 days");
+        store.set_updated_at_for_test(&unscoped_stale.id, "-8 days");
+
+        let in_flight = HashSet::from([second_in_flight.id.clone()]);
+        let archived_count = run_app_wide_auto_archive(&store, &app_state, &in_flight);
+
+        assert_eq!(archived_count, 3);
+        assert!(store
+            .get_archived_session(&first_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_archived_session(&second_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_archived_session(&unscoped_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store.get_session(&second_recent.id).unwrap().is_some());
+        assert!(store.get_session(&second_in_flight.id).unwrap().is_some());
     }
 
     #[test]

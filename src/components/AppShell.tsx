@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAgents } from "../hooks/useAgents";
 import { AutonomyPolicyProvider, useAutonomyPolicy } from "../hooks/useAutonomyPolicy";
@@ -74,7 +75,11 @@ function parseBackendTimestamp(value: string): Date {
   return new Date(SQLITE_UTC_TIMESTAMP.test(value) ? `${value.replace(" ", "T")}Z` : value);
 }
 
-function mergeLoadedSessions(loadedSessions: Session[], existingSessions: Session[]): Session[] {
+function mergeLoadedSessions(
+  loadedSessions: Session[],
+  existingSessions: Session[],
+  archivedSessionIds: ReadonlySet<string> = new Set()
+): Session[] {
   const byId = new Map(loadedSessions.map((item) => [item.id, item]));
 
   for (const existing of existingSessions) {
@@ -89,7 +94,11 @@ function mergeLoadedSessions(loadedSessions: Session[], existingSessions: Sessio
             ? existing.timestamp
             : loaded.timestamp,
       });
-    } else if (!loaded && (!existing.backendCreated || existing.messages.length > 0)) {
+    } else if (
+      !loaded &&
+      !archivedSessionIds.has(existing.id) &&
+      (!existing.backendCreated || existing.messages.length > 0)
+    ) {
       byId.set(existing.id, existing);
     }
   }
@@ -463,16 +472,25 @@ function AppShellContent() {
     setArchiveStats(stats);
   }, []);
 
+  const clearArchivedActiveSessionRef = useRef<() => void>(() => {});
+  clearArchivedActiveSessionRef.current = () => {
+    session.handleNewSession();
+    setOverviewOpen(true);
+  };
+
   const applySessionHistory = useCallback(
     (history: SessionHistory, canMergeSessions: () => boolean = () => true) => {
       const { failedWorkspaceIds } = history;
       const loaded = mapBackendSessions(history.sessions);
       const loadedArchived = mapBackendArchivedSessions(history.archivedSessions);
+      const loadedArchivedIds = new Set(loadedArchived.map((item) => item.id));
+      const shouldMerge = canMergeSessions();
       setSessions((prev) =>
-        canMergeSessions()
+        shouldMerge
           ? mergeLoadedSessions(
               [...loaded, ...retainFailedWorkspaces(prev, failedWorkspaceIds)],
-              prev
+              prev,
+              loadedArchivedIds
             )
           : prev
       );
@@ -482,6 +500,13 @@ function AppShellContent() {
           ...retainFailedWorkspaces(prev, failedWorkspaceIds),
         ])
       );
+      if (
+        shouldMerge &&
+        activeSessionRef.current &&
+        loadedArchivedIds.has(activeSessionRef.current.id)
+      ) {
+        clearArchivedActiveSessionRef.current();
+      }
       if (failedWorkspaceIds.size > 0) {
         showError(`Failed to load session history: ${history.firstError}`);
       }
@@ -541,6 +566,7 @@ function AppShellContent() {
   ]);
 
   const reloadArchiveData = useCallback(async () => {
+    const generation = sessionLoadGenerationRef.current;
     const ids = workspaces.map((item) => item.id);
     if (ids.length === 0) {
       setArchivedSessions([]);
@@ -548,9 +574,35 @@ function AppShellContent() {
       return;
     }
 
-    applySessionHistory(await fetchSessionHistory(ids));
+    applySessionHistory(
+      await fetchSessionHistory(ids),
+      () => !creatingTaskRef.current && generation === sessionLoadGenerationRef.current
+    );
     await loadArchiveMeta(activeWorkspace?.id);
   }, [activeWorkspace?.id, applySessionHistory, loadArchiveMeta, workspaces]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<number>("sessions-auto-archived", () => {
+      if (!cancelled) {
+        void reloadArchiveData();
+      }
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [reloadArchiveData]);
 
   const allSessions = useMemo(() => {
     return sortSessionsByTimestamp(session.sessions);
