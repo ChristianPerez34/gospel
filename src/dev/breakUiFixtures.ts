@@ -210,7 +210,7 @@ function buildDemoState(): DevDatasetState {
     archivePolicyGlobal: {
       workspace_id: null,
       retention_days: 90,
-      auto_archive_hours: 0,
+      auto_archive_hours: 168,
       uses_workspace_override: false,
     },
     archivePoliciesByWorkspace: {},
@@ -895,7 +895,7 @@ function buildEmptyState(): DevDatasetState {
     archivePolicyGlobal: {
       workspace_id: null,
       retention_days: 90,
-      auto_archive_hours: 0,
+      auto_archive_hours: 168,
       uses_workspace_override: false,
     },
     archivePoliciesByWorkspace: {},
@@ -1230,7 +1230,7 @@ export function installBreakUiMockIPC(mode: BreakUiMode): void {
           const next: ArchivePolicy = {
             workspace_id: wsId,
             retention_days: Number(args.retentionDays ?? 90),
-            auto_archive_hours: Number(args.autoArchiveHours ?? 0),
+            auto_archive_hours: Number(args.autoArchiveHours ?? 168),
             uses_workspace_override: wsId !== null,
           };
           if (wsId) state.archivePoliciesByWorkspace[wsId] = next;
