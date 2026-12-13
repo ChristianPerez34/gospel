@@ -1,7 +1,7 @@
 import { Check, Plus, Search, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { formatCompactCount, pluralizeCount } from "../lib/format";
+import { formatCompactCount, formatCount, pluralizeCount } from "../lib/format";
 import type { Workspace } from "../types";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -28,6 +28,7 @@ export function WorkspaceSwitcher({
   trapPaused = false,
 }: WorkspaceSwitcherProps) {
   const [search, setSearch] = useState("");
+  const [visibleLimit, setVisibleLimit] = useState(80);
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   useFocusTrap({
@@ -40,6 +41,8 @@ export function WorkspaceSwitcher({
   const filtered = workspaces.filter((w) =>
     `${w.name} ${w.path}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())
   );
+  const visibleWorkspaces = filtered.slice(0, visibleLimit);
+  const remainingCount = filtered.length - visibleWorkspaces.length;
   return (
     <>
       <div
@@ -72,7 +75,10 @@ export function WorkspaceSwitcher({
             aria-label="Search workspaces"
             placeholder="Search by name or folder…"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setVisibleLimit(80);
+            }}
             enterKeyHint="search"
             autoCapitalize="none"
             autoCorrect="off"
@@ -90,7 +96,7 @@ export function WorkspaceSwitcher({
                 : "No workspaces found."}
             </p>
           )}
-          {filtered.map((ws) => (
+          {visibleWorkspaces.map((ws) => (
             <div key={ws.id} className="workspace-row">
               <Button
                 variant="ghost"
@@ -125,6 +131,17 @@ export function WorkspaceSwitcher({
               </Button>
             </div>
           ))}
+          {remainingCount > 0 && (
+            <div className="px-3 py-2">
+              <button
+                type="button"
+                className="text-caption font-mono text-accent-structure hover:underline"
+                onClick={() => setVisibleLimit((limit) => limit + 80)}
+              >
+                Show {formatCount(Math.min(remainingCount, 80))} more ({formatCount(remainingCount)} remaining)
+              </button>
+            </div>
+          )}
         </div>
         <div className="workspace-picker-footer">
           <Button variant="ghost" onClick={onAdd}>

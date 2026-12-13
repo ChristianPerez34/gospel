@@ -15,6 +15,18 @@
   background: var(--surface-elevated);
   color: var(--text-primary);
   box-shadow: 0 12px 36px rgb(0 0 0 / 18%);
+  transform-origin: var(--transform-origin);
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 150ms var(--ease-out-quart),
+    transform 150ms var(--ease-out-quart);
+}
+@starting-style {
+  .combobox-content {
+    opacity: 0;
+    transform: scale(0.96);
+  }
 }
 .combobox-search {
   display: flex;
@@ -193,7 +205,18 @@
   border-radius: 12px;
   background: var(--surface-elevated);
   box-shadow: 0 16px 48px rgb(0 0 0 / 24%);
-  transform: translate(-50%, -50%);
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+  transform-origin: center;
+  transition:
+    opacity 200ms var(--ease-out-quart),
+    transform 200ms var(--ease-out-quart);
+}
+@starting-style {
+  .workspace-switcher-dialog {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 8px)) scale(0.97);
+  }
 }
 .workspace-switcher-heading {
   display: flex;

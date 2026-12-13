@@ -98,8 +98,6 @@
   /* ── Animations ── */
   --animate-spin: spin 650ms linear infinite;
   --animate-pulse: pulse 2s ease-in-out infinite;
-  --animate-slide-up: slide-up 0.2s cubic-bezier(0.23, 1, 0.32, 1);
-  --animate-fade-in: fade-in 0.15s cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 /* Prose styling for streamdown */
@@ -749,6 +747,7 @@ summary,
   max-width: 100vw;
   flex-direction: column;
   padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-inline-start: env(safe-area-inset-left, 0px);
   border-inline-end: 1px solid var(--surface-overlay);
   background: var(--surface-elevated);
 
@@ -793,7 +792,8 @@ summary,
   color: var(--text-muted);
   transition:
     background-color var(--duration-fast) var(--ease-out-quart),
-    color var(--duration-fast) var(--ease-out-quart);
+    color var(--duration-fast) var(--ease-out-quart),
+    transform var(--duration-fast) var(--ease-out-quart);
 }
 
 .session-row-select[aria-pressed="true"] {
@@ -832,7 +832,8 @@ summary,
   color: var(--text-muted);
   transition:
     background-color var(--duration-fast) var(--ease-out-quart),
-    color var(--duration-fast) var(--ease-out-quart);
+    color var(--duration-fast) var(--ease-out-quart),
+    transform var(--duration-fast) var(--ease-out-quart);
 }
 
 .session-row > .session-row-action {
@@ -881,6 +882,10 @@ summary,
   color: var(--text-muted);
   font-size: var(--text-caption);
   font-weight: 500;
+  transition:
+    background-color var(--duration-fast) var(--ease-out-quart),
+    color var(--duration-fast) var(--ease-out-quart),
+    transform var(--duration-fast) var(--ease-out-quart);
 }
 
 .session-mode-button.is-active {
@@ -916,7 +921,8 @@ summary,
   transition:
     background-color var(--duration-fast) var(--ease-out-quart),
     border-color var(--duration-fast) var(--ease-out-quart),
-    color var(--duration-fast) var(--ease-out-quart);
+    color var(--duration-fast) var(--ease-out-quart),
+    transform var(--duration-fast) var(--ease-out-quart);
 }
 
 .session-management-button {
@@ -967,7 +973,8 @@ summary,
   transition:
     background-color var(--duration-fast) var(--ease-out-quart),
     border-color var(--duration-fast) var(--ease-out-quart),
-    color var(--duration-fast) var(--ease-out-quart);
+    color var(--duration-fast) var(--ease-out-quart),
+    transform var(--duration-fast) var(--ease-out-quart);
 }
 
 .session-import-panel {
@@ -1211,7 +1218,8 @@ summary,
   cursor: pointer;
   transition:
     color 150ms ease,
-    border-color 150ms ease;
+    border-color 150ms ease,
+    transform 150ms var(--ease-out-quart);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -1356,6 +1364,18 @@ summary,
 .model-menu {
   border-color: color-mix(in srgb, var(--surface-overlay) 76%, var(--text-muted) 14%);
   box-shadow: var(--shadow-floating);
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 150ms var(--ease-out-quart),
+    transform 150ms var(--ease-out-quart);
+}
+
+@starting-style {
+  .model-menu {
+    opacity: 0;
+    transform: scale(0.96);
+  }
 }
 
 .review-summary,
@@ -1436,18 +1456,21 @@ summary,
   }
 }
 
-.external-link-scrim {
+.external-link-scrim,
+.settings-studio-scrim {
   opacity: 1;
   transition: opacity 150ms var(--ease-out-quart);
 }
 
 @starting-style {
-  .external-link-scrim {
+  .external-link-scrim,
+  .settings-studio-scrim {
     opacity: 0;
   }
 }
 
-.external-link-dialog {
+.external-link-dialog,
+.settings-studio-dialog {
   opacity: 1;
   transform: translateY(0) scale(1);
   transform-origin: center;
@@ -1457,7 +1480,8 @@ summary,
 }
 
 @starting-style {
-  .external-link-dialog {
+  .external-link-dialog,
+  .settings-studio-dialog {
     opacity: 0;
     transform: translateY(8px) scale(0.97);
   }
@@ -1577,26 +1601,6 @@ summary,
 .toast-stack-item-clip {
   min-height: 0;
   overflow: hidden;
-}
-
-@keyframes slide-up {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
 }
 
 @theme inline {
@@ -1738,11 +1742,14 @@ summary,
 .session-management-button:active:not(:disabled),
 .session-icon-button:active:not(:disabled),
 .session-row-action:active:not(:disabled),
+.session-row-select:active:not(:disabled),
+.session-mode-button:active:not(:disabled),
 .composer-control-button:active:not(:disabled),
 .chat-earlier:active:not(:disabled) {
   transform: scale(0.97);
 }
 
+.session-row-main:active,
 .command-palette-result:active {
   background: color-mix(in srgb, var(--surface-overlay) 90%, var(--surface-elevated) 10%);
 }

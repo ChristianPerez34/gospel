@@ -723,10 +723,10 @@ export function InputBar({
                                     type="button"
                                     id={`model-option-${index}`}
                                     onMouseEnter={() => setActiveOptionIndex(index)}
-                                    className={`flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 px-1 py-2 text-left ${
+                                    className={`flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 rounded-sm px-1 py-2 text-left ${
                                       isDisabled
                                         ? "cursor-not-allowed opacity-40"
-                                        : "cursor-pointer"
+                                        : "cursor-pointer active:bg-surface-overlay"
                                     }`}
                                     role="option"
                                     aria-selected={isActive}
@@ -926,7 +926,7 @@ export function InputBar({
                         const activeClass = isActive ? " bg-surface-overlay" : "";
                         const disabledClass = isDisabled
                           ? " opacity-40 cursor-not-allowed hover:bg-transparent"
-                          : " hover:bg-surface-overlay";
+                          : " hover:bg-surface-overlay active:bg-surface-overlay";
                         return (
                           <button
                             type="button"

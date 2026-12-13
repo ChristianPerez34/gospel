@@ -91,7 +91,7 @@ export function PlanPanel({ workspacePath, onClose }: PlanPanelProps) {
       <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3 text-sm">
         {!workspacePath && <p className="text-muted-foreground">No active workspace selected.</p>}
         {error && (
-          <p className="text-destructive" role="alert">
+          <p className="text-destructive [overflow-wrap:anywhere]" role="alert">
             Failed to read plan: {error}
           </p>
         )}

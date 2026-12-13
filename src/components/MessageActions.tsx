@@ -74,7 +74,7 @@ export function MessageActions({
         )}
       </div>
       {error && (
-        <p role="alert" className="text-caption text-status-error">
+        <p role="alert" className="text-caption text-status-error [overflow-wrap:anywhere]">
           {error}
         </p>
       )}
