@@ -125,4 +125,47 @@ describe("SessionDrawer", () => {
 
     expect(onImportArchivedSessions).toHaveBeenCalledWith('{"version":1,"sessions":[]}');
   });
+
+  it("defers rendering session rows while closed and paginates large lists when open", () => {
+    const manySessions: Session[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `session-${i}`,
+      title: `Session ${i}`,
+      provider: "openai",
+      model: "gpt-4o",
+      timestamp: new Date(baseDate.getTime() - i * 60_000),
+      messages: [],
+      status: "idle",
+      workspaceId: "workspace-main",
+    }));
+
+    const { container, rerender } = render(
+      <SessionDrawer
+        open={false}
+        sessions={manySessions}
+        activeSessionId="session-0"
+        activeWorkspaceId="workspace-main"
+        workspaceNames={{ "workspace-main": "Main" }}
+        onSelect={vi.fn()}
+        onNewSession={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(container.querySelectorAll(".session-row").length).toBe(0);
+
+    rerender(
+      <SessionDrawer
+        open
+        sessions={manySessions}
+        activeSessionId="session-0"
+        activeWorkspaceId="workspace-main"
+        workspaceNames={{ "workspace-main": "Main" }}
+        onSelect={vi.fn()}
+        onNewSession={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(container.querySelectorAll(".session-row").length).toBe(80);
+    fireEvent.click(screen.getByRole("button", { name: /Show 40 more \(40 remaining\)/ }));
+    expect(container.querySelectorAll(".session-row").length).toBe(120);
+  });
 });

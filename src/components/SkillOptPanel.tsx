@@ -87,6 +87,7 @@ export function SkillOptPanel({
               value={skillName}
               onChange={(event) => setSkillName(event.target.value)}
               aria-label="Skill to optimize"
+              enterKeyHint="done"
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}

@@ -521,7 +521,7 @@ ${
   };
 
   return (
-    <div className="fixed inset-0 bg-scrim z-[var(--z-dialog)] flex items-center justify-center pt-[max(0.75rem,env(safe-area-inset-top,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] pl-[max(0.75rem,env(safe-area-inset-left,0px))] sm:p-5 animate-fade-in font-sans">
+    <div className="fixed inset-0 bg-scrim z-[var(--z-dialog)] flex items-center justify-center pt-[max(0.75rem,env(safe-area-inset-top,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] pl-[max(0.75rem,env(safe-area-inset-left,0px))] sm:pt-[max(1.25rem,env(safe-area-inset-top,0px))] sm:pr-[max(1.25rem,env(safe-area-inset-right,0px))] sm:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pl-[max(1.25rem,env(safe-area-inset-left,0px))] settings-studio-scrim font-sans">
       <button
         type="button"
         className="absolute inset-0 cursor-default"
@@ -531,7 +531,7 @@ ${
       />
       <div
         ref={dialogRef}
-        className="relative w-full max-w-[1180px] h-[90dvh] max-h-[min(860px,calc(100dvh-1.5rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)))] flex flex-col bg-surface-base border border-[var(--surface-line)] rounded-2xl shadow-[0_32px_80px_rgba(0,0,0,0.7)] overflow-hidden animate-slide-up"
+        className="relative w-full max-w-[1180px] h-[90dvh] max-h-[min(860px,calc(100dvh-1.5rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)))] flex flex-col bg-surface-base border border-[var(--surface-line)] rounded-2xl shadow-[0_32px_80px_rgba(0,0,0,0.7)] overflow-hidden settings-studio-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="studio-harness-title"
@@ -631,7 +631,7 @@ ${
             {/* Sync Button with active press scale */}
             <button
               type="button"
-              className="flex items-center justify-center gap-1.5 text-xs h-7 px-2 sm:px-2.5 sm:min-w-[88px] rounded-lg bg-surface-elevated/60 hover:bg-surface-elevated text-text-secondary hover:text-text-primary transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] shrink-0"
+              className="flex items-center justify-center gap-1.5 text-xs h-7 px-2 sm:px-2.5 sm:min-w-[96px] rounded-lg bg-surface-elevated/60 hover:bg-surface-elevated text-text-secondary hover:text-text-primary transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] shrink-0"
               onClick={() => void onRefreshAvailability(true)}
               disabled={isRefreshingModels}
               aria-label={isRefreshingModels ? "Syncing providers" : "Sync providers"}
@@ -1519,14 +1519,16 @@ ${
                     <button
                       type="button"
                       onClick={handleCopyPreamble}
-                      className="flex min-w-[7ch] items-center justify-center gap-1 text-[10px] font-mono text-accent-structure hover:text-text-primary transition-[color,transform] duration-150 ease-out-quart active:scale-[0.95]"
+                      className="flex items-center justify-end gap-1 text-[10px] font-mono text-accent-structure hover:text-text-primary transition-[color,transform] duration-150 ease-out-quart active:scale-[0.95]"
                     >
                       {copiedPreamble ? (
                         <Check size={11} className="text-status-success" />
                       ) : (
                         <Copy size={11} />
                       )}
-                      <span>{copiedPreamble ? "Copied!" : "Copy"}</span>
+                      <span className="min-w-[7ch] text-left">
+                        {copiedPreamble ? "Copied!" : "Copy"}
+                      </span>
                     </button>
                   </div>
 
@@ -1540,7 +1542,7 @@ ${
                     </div>
                   </div>
 
-                  <pre className="flex-1 p-2.5 rounded-lg bg-surface-sunken/60 font-mono text-[10px] text-text-secondary whitespace-pre-wrap leading-relaxed overflow-auto">
+                  <pre className="flex-1 p-2.5 rounded-lg bg-surface-sunken/60 font-mono text-[10px] text-text-secondary whitespace-pre-wrap leading-relaxed overflow-auto overscroll-contain">
                     {compiledPreambleText}
                   </pre>
                 </div>

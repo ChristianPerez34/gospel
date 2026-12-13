@@ -15,6 +15,7 @@ import { useSessionShortcuts } from "../hooks/useSessionShortcuts";
 import { useThemePreference } from "../hooks/useThemePreference";
 import { useWorkspaceGitContext } from "../hooks/useWorkspaceGitContext";
 import { useWorkspaces } from "../hooks/useWorkspaces";
+import { formatCount } from "../lib/format";
 import { noModelCopy } from "../modelAvailabilityCopy";
 import { deriveSessionActivity, nextSessionNeedingYou } from "../sessionActivity";
 import {
@@ -617,7 +618,9 @@ function AppShellContent() {
         }
         await reloadArchiveData();
         showSuccess(
-          targets.length === 1 ? "Session archived." : `${targets.length} sessions archived.`
+          targets.length === 1
+            ? "Session archived."
+            : `${formatCount(targets.length)} sessions archived.`
         );
       } catch (e) {
         showError(`Failed to archive session: ${e}`);
@@ -640,7 +643,9 @@ function AppShellContent() {
         }
         await reloadArchiveData();
         showSuccess(
-          targets.length === 1 ? "Session restored." : `${targets.length} sessions restored.`
+          targets.length === 1
+            ? "Session restored."
+            : `${formatCount(targets.length)} sessions restored.`
         );
       } catch (e) {
         showError(`Failed to restore session: ${e}`);
@@ -655,7 +660,7 @@ function AppShellContent() {
       const label =
         targets.length === 1
           ? `"${targets[0]?.title || "Untitled"}"`
-          : `${targets.length} sessions`;
+          : `${formatCount(targets.length)} sessions`;
       if (!window.confirm(`Delete archived ${label} permanently?`)) return;
 
       try {
@@ -670,7 +675,7 @@ function AppShellContent() {
         showSuccess(
           targets.length === 1
             ? "Archived session deleted."
-            : `${targets.length} archived sessions deleted.`
+            : `${formatCount(targets.length)} archived sessions deleted.`
         );
       } catch (e) {
         showError(`Failed to delete archived session: ${e}`);
@@ -712,7 +717,7 @@ function AppShellContent() {
         showSuccess(
           targets.length === 1
             ? "Archive export copied."
-            : `${targets.length} archive exports copied.`
+            : `${formatCount(targets.length)} archive exports copied.`
         );
       } catch (e) {
         showError(`Failed to export archive: ${e}`);

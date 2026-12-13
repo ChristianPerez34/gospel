@@ -95,6 +95,7 @@ export function SessionDrawer({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [importOpen, setImportOpen] = useState(false);
   const [importPayload, setImportPayload] = useState("");
+  const [visibleLimit, setVisibleLimit] = useState(80);
   const drawerRef = useRef<HTMLElement>(null);
   const visibleSessions = showArchived ? archivedSessions : sessions;
   const hasArchiveMode = Boolean(onShowArchivedChange);
@@ -118,7 +119,9 @@ export function SessionDrawer({
       session.timestamp.getTime() >= Date.now() - rangeDays * 86400000;
     return matchesSearch && matchesWorkspace && matchesDate;
   });
-  const groups = groupByDate(filteredSessions);
+  const visibleFilteredSessions = open ? filteredSessions.slice(0, visibleLimit) : [];
+  const remainingCount = open ? filteredSessions.length - visibleFilteredSessions.length : 0;
+  const groups = groupByDate(visibleFilteredSessions);
   const groupEntries = Object.entries(groups).filter(([, items]) => items.length > 0);
   const hasCrossWorkspaceSessions =
     new Set(filteredSessions.map((session) => session.workspaceId).filter(Boolean)).size > 1;
@@ -153,6 +156,7 @@ export function SessionDrawer({
   // biome-ignore lint/correctness/useExhaustiveDependencies: Dependencies are intentional triggers.
   useEffect(() => {
     setSelectedIds(new Set());
+    setVisibleLimit(80);
   }, [showArchived, workspaceFilter, dateRangeFilter, search]);
 
   const toggleSelected = (session: Session) => {
@@ -591,6 +595,17 @@ export function SessionDrawer({
               })}
             </div>
           ))}
+          {remainingCount > 0 && (
+            <div className="px-3 py-2">
+              <button
+                type="button"
+                className="text-caption font-mono text-accent-structure hover:underline"
+                onClick={() => setVisibleLimit((limit) => limit + 80)}
+              >
+                Show {formatCount(Math.min(remainingCount, 80))} more ({formatCount(remainingCount)} remaining)
+              </button>
+            </div>
+          )}
         </div>
         <button
           type="button"
