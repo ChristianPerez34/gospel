@@ -75,9 +75,8 @@ fn retry_truncates_model_history_but_keeps_the_prompt_visible() {
 
     let detail = conv(&store, &id)
         .retry(RetryTarget {
-            prompt_index: 1,
+            prompt_transcript_index: 2,
             expected_user_turns: 2,
-            failed_response: false,
             prompt: "p2",
         })
         .unwrap();
@@ -103,9 +102,8 @@ fn retry_rejects_a_stale_turn_count() {
     seed_two_turns(&store, &id);
     let error = conv(&store, &id)
         .retry(RetryTarget {
-            prompt_index: 0,
+            prompt_transcript_index: 0,
             expected_user_turns: 5,
-            failed_response: false,
             prompt: "p1",
         })
         .unwrap_err();
@@ -128,9 +126,8 @@ fn retry_and_completion_keep_the_two_histories_in_step() {
 
     let retried = conv(&store, &id)
         .retry(RetryTarget {
-            prompt_index: 1,
+            prompt_transcript_index: 2,
             expected_user_turns: 2,
-            failed_response: true,
             prompt: "p2",
         })
         .unwrap();
@@ -177,12 +174,15 @@ fn fork_copies_through_the_selected_response_and_leaves_the_source_untouched() {
 
     let fork = conv(&store, &id)
         .fork(ForkTarget {
-            prompt_index: 0,
+            prompt_transcript_index: 0,
             expected_user_turns: 2,
             response_text: "a1",
+            prompt: "p1",
         })
         .unwrap();
 
+    assert!(!fork.is_latest);
+    let fork = fork.detail;
     assert_ne!(fork.id, id);
     let fork_history = parse_model_history(fork.model_history.as_deref().unwrap()).unwrap();
     assert_eq!(fork_history.len(), 2, "fork ends at the selected response");
@@ -202,7 +202,9 @@ fn fork_copies_through_the_selected_response_and_leaves_the_source_untouched() {
 fn transcript_page_windows_entries() {
     let (store, id) = store_and_conversation();
     seed_two_turns(&store, &id);
-    let (entries_json, _start, total) = conv(&store, &id).transcript_page(Some(1), None).unwrap();
+    let (entries_json, _start, total, user_turn_total) =
+        conv(&store, &id).transcript_page(Some(1), None).unwrap();
+    assert_eq!(user_turn_total, 2);
     assert_eq!(total, 4);
     let entries: Vec<serde_json::Value> = serde_json::from_str(&entries_json).unwrap();
     assert_eq!(entries.len(), 1);
@@ -239,9 +241,8 @@ fn retry_supports_legacy_failed_turn_and_avoids_double_prefixed_errors() {
 
     let retried = conv(&store, &id)
         .retry(RetryTarget {
-            prompt_index: 1,
+            prompt_transcript_index: 2,
             expected_user_turns: 2,
-            failed_response: true,
             prompt: "p2",
         })
         .unwrap();
@@ -259,9 +260,8 @@ fn retry_supports_legacy_failed_turn_and_avoids_double_prefixed_errors() {
     store.persist_turn(&id, "[]", Some("not json")).unwrap();
     let err = conv(&store, &id)
         .retry(RetryTarget {
-            prompt_index: 0,
+            prompt_transcript_index: 0,
             expected_user_turns: 1,
-            failed_response: false,
             prompt: "p1",
         })
         .unwrap_err();
@@ -278,9 +278,8 @@ fn retry_supports_legacy_failed_turn_and_avoids_double_prefixed_errors() {
         .unwrap();
     let err = conv(&store, &id)
         .retry(RetryTarget {
-            prompt_index: 0,
+            prompt_transcript_index: 0,
             expected_user_turns: 1,
-            failed_response: false,
             prompt: "p1",
         })
         .unwrap_err();
@@ -305,20 +304,247 @@ fn retry_supports_legacy_failed_turn_and_avoids_double_prefixed_errors() {
         .unwrap();
     let err = conv(&store, &id)
         .fork(ForkTarget {
-            prompt_index: 1,
+            prompt_transcript_index: 1,
             expected_user_turns: 1,
             response_text: "a1",
+            prompt: "p1",
         })
         .unwrap_err();
     assert!(matches!(err, ConversationError::TurnUnavailable));
     let err = conv(&store, &id)
         .fork(ForkTarget {
-            prompt_index: 0,
+            prompt_transcript_index: 0,
             expected_user_turns: 1,
             response_text: "wrong text",
+            prompt: "p1",
         })
         .unwrap_err();
     assert!(matches!(err, ConversationError::ResponseMismatch));
+}
+
+#[test]
+fn legacy_failure_paginated_coordinate_does_not_truncate_the_wrong_model_turn() {
+    let (store, id) = store_and_conversation();
+    let mut transcript = Vec::new();
+    let mut model = Vec::new();
+    for turn in 0..5 {
+        transcript.push(serde_json::json!({"role": "user", "content": format!("p{turn}")}));
+        transcript.push(
+            serde_json::json!({"role": "assistant", "content": format!("a{turn}"), "blocks": []}),
+        );
+        model.push(Message::user(format!("p{turn}")));
+        model.push(Message::assistant(format!("a{turn}")));
+    }
+    // A pre-ADR-0017 latest failure is display-only. A tail page of ten
+    // entries contains five user turns, exactly matching Model History's five
+    // turns even though the failure is the sixth display turn.
+    transcript.push(serde_json::json!({"role": "user", "content": "p5"}));
+    transcript.push(serde_json::json!({"role": "assistant", "content": "Error: down", "blocks": [], "error": true}));
+    store
+        .persist_turn(
+            &id,
+            &serde_json::to_string(&transcript).unwrap(),
+            Some(&serde_json::to_string(&model).unwrap()),
+        )
+        .unwrap();
+
+    let retried = conv(&store, &id)
+        .retry(RetryTarget {
+            prompt_transcript_index: 10,
+            expected_user_turns: 6,
+            prompt: "p5",
+        })
+        .unwrap();
+
+    assert_eq!(
+        parse_model_history(retried.model_history.as_deref().unwrap())
+            .unwrap()
+            .len(),
+        10,
+        "the display-only failure is after all five model turns, so retry must not drop turn p4"
+    );
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(&retried.display_transcript).unwrap();
+    assert_eq!(entries.len(), 11);
+    assert_eq!(entries[10]["content"], "p5");
+}
+
+#[test]
+fn retry_and_fork_map_display_positions_into_the_pruned_model_suffix() {
+    let (store, id) = store_and_conversation();
+    let mut transcript = Vec::new();
+    for turn in 0..6 {
+        transcript.push(serde_json::json!({"role": "user", "content": format!("p{turn}")}));
+        transcript.push(
+            serde_json::json!({"role": "assistant", "content": format!("a{turn}"), "blocks": []}),
+        );
+    }
+    // Model History has already pruned turns p0-p2; the Display Transcript
+    // still shows all six turns.
+    let model = vec![
+        Message::user("p3"),
+        Message::assistant("a3"),
+        Message::user("p4"),
+        Message::assistant("a4"),
+        Message::user("p5"),
+        Message::assistant("a5"),
+    ];
+    store
+        .persist_turn(
+            &id,
+            &serde_json::to_string(&transcript).unwrap(),
+            Some(&serde_json::to_string(&model).unwrap()),
+        )
+        .unwrap();
+
+    let retried = conv(&store, &id)
+        .retry(RetryTarget {
+            prompt_transcript_index: 8,
+            expected_user_turns: 6,
+            prompt: "p4",
+        })
+        .unwrap();
+    assert_eq!(
+        parse_model_history(retried.model_history.as_deref().unwrap())
+            .unwrap()
+            .len(),
+        2,
+        "only retained suffix turn p3 precedes p4"
+    );
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(&retried.display_transcript).unwrap();
+    assert_eq!(entries.len(), 9);
+    assert_eq!(entries[8]["content"], "p4");
+
+    // Restore the pruned fixture. A target before the suffix must truncate to
+    // empty for retry rather than aliasing the suffix's first turn.
+    store
+        .persist_turn(
+            &id,
+            &serde_json::to_string(&transcript).unwrap(),
+            Some(&serde_json::to_string(&model).unwrap()),
+        )
+        .unwrap();
+    let retried = conv(&store, &id)
+        .retry(RetryTarget {
+            prompt_transcript_index: 2,
+            expected_user_turns: 6,
+            prompt: "p1",
+        })
+        .unwrap();
+    assert!(
+        parse_model_history(retried.model_history.as_deref().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+
+    store
+        .persist_turn(
+            &id,
+            &serde_json::to_string(&transcript).unwrap(),
+            Some(&serde_json::to_string(&model).unwrap()),
+        )
+        .unwrap();
+    let fork = conv(&store, &id)
+        .fork(ForkTarget {
+            prompt_transcript_index: 8,
+            expected_user_turns: 6,
+            response_text: "a4",
+            prompt: "p4",
+        })
+        .unwrap();
+    assert!(!fork.is_latest);
+    assert_eq!(
+        parse_model_history(fork.detail.model_history.as_deref().unwrap())
+            .unwrap()
+            .len(),
+        4,
+        "the fork contains exactly retained turns p3 and p4"
+    );
+    let err = conv(&store, &id)
+        .fork(ForkTarget {
+            prompt_transcript_index: 2,
+            expected_user_turns: 6,
+            response_text: "a1",
+            prompt: "p1",
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, ConversationError::TurnUnavailable),
+        "a pruned-away fork target cannot manufacture model state"
+    );
+    let latest = conv(&store, &id)
+        .fork(ForkTarget {
+            prompt_transcript_index: 10,
+            expected_user_turns: 6,
+            response_text: "a5",
+            prompt: "p5",
+        })
+        .unwrap();
+    assert!(latest.is_latest);
+}
+
+#[test]
+fn retrying_turn_whose_prompt_was_pruned_mid_turn_drops_orphan_tail() {
+    let (store, id) = store_and_conversation();
+    let mut transcript = Vec::new();
+    for turn in 0..6 {
+        transcript.push(serde_json::json!({"role": "user", "content": format!("p{turn}")}));
+        transcript.push(
+            serde_json::json!({"role": "assistant", "content": format!("a{turn}"), "blocks": []}),
+        );
+    }
+    // Message-granular pruning cut inside turn p2: its prompt is gone, but
+    // its assistant tail still precedes the first complete retained turn.
+    let model = vec![
+        Message::assistant("a2"),
+        Message::user("p3"),
+        Message::assistant("a3"),
+        Message::user("p4"),
+        Message::assistant("a4"),
+        Message::user("p5"),
+        Message::assistant("a5"),
+    ];
+    store
+        .persist_turn(
+            &id,
+            &serde_json::to_string(&transcript).unwrap(),
+            Some(&serde_json::to_string(&model).unwrap()),
+        )
+        .unwrap();
+
+    let retried = conv(&store, &id)
+        .retry(RetryTarget {
+            prompt_transcript_index: 4,
+            expected_user_turns: 6,
+            prompt: "p2",
+        })
+        .unwrap();
+
+    assert!(
+        parse_model_history(retried.model_history.as_deref().unwrap())
+            .unwrap()
+            .is_empty(),
+        "the retried turn's orphaned response tail must not enter its retry context"
+    );
+}
+
+#[test]
+fn retry_verifies_the_prompt_anchor_without_mutating() {
+    let (store, id) = store_and_conversation();
+    seed_two_turns(&store, &id);
+    let before = detail(&store, &id);
+    let err = conv(&store, &id)
+        .retry(RetryTarget {
+            prompt_transcript_index: 2,
+            expected_user_turns: 2,
+            prompt: "not p2",
+        })
+        .unwrap_err();
+    assert!(matches!(err, ConversationError::ResponseMismatch));
+    let after = detail(&store, &id);
+    assert_eq!(before.display_transcript, after.display_transcript);
+    assert_eq!(before.model_history, after.model_history);
 }
 
 #[test]
@@ -600,21 +826,45 @@ fn acp_record_turn_success_retry_and_fork_work_without_model_history() {
 
     let forked = conv(&store, &s.id)
         .fork(ForkTarget {
-            prompt_index: 0,
+            prompt_transcript_index: 0,
             expected_user_turns: 2,
             response_text: "first answer",
+            prompt: "first question",
         })
         .unwrap();
+    assert!(!forked.is_latest);
+    let forked = forked.detail;
     assert!(forked.model_history.is_none());
     assert!(forked.acp_session_id.is_none());
     assert_eq!(transcript_entries(&store, &forked.id).len(), 2);
 
+    let latest_fork = conv(&store, &s.id)
+        .fork(ForkTarget {
+            prompt_transcript_index: 2,
+            expected_user_turns: 2,
+            response_text: "second answer",
+            prompt: "second question",
+        })
+        .unwrap();
+    assert!(latest_fork.is_latest);
+
+    let err = conv(&store, &s.id)
+        .retry(RetryTarget {
+            prompt_transcript_index: 0,
+            prompt: "first question",
+            expected_user_turns: 2,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ConversationError::MidThreadAcpRetryUnsupported
+    ));
+
     let retried = conv(&store, &s.id)
         .retry(RetryTarget {
-            prompt_index: 1,
+            prompt_transcript_index: 2,
             prompt: "second question",
             expected_user_turns: 2,
-            failed_response: false,
         })
         .unwrap();
     assert!(retried.acp_session_id.is_none());

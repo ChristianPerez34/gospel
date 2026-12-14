@@ -124,6 +124,12 @@ interface SessionTranscriptPage {
   display_transcript: string;
   transcript_start: number;
   transcript_total: number;
+  user_turn_total: number;
+}
+
+interface TranscriptSnapshot {
+  entryTotal: number;
+  userTurnTotal: number;
 }
 
 function transcriptPageToMessages(
@@ -135,25 +141,131 @@ function transcriptPageToMessages(
     role: string;
     content: string;
     blocks?: TurnBlock[];
+    error?: boolean;
+    controlled_stop?: boolean;
+    prompt_in_model_history?: boolean;
   }>;
   return transcript.map((msg, i) => {
     const role = msg.role === "user" ? ("user" as const) : ("agent" as const);
-    // Legacy assistant entries without `blocks` synthesize a single
-    // text block from `content` so the renderer has a uniform model.
+    const terminalFailure = msg.error === true || msg.controlled_stop === true;
+    // Legacy assistant entries without `blocks` synthesize a single text
+    // block. Terminal failure rows already carry their text in `error`; an
+    // empty block list keeps that message from rendering twice.
     const blocks: TurnBlock[] | undefined =
       msg.blocks && msg.blocks.length > 0
         ? msg.blocks
-        : role === "agent"
-          ? [{ kind: "text", id: `text-0`, text: msg.content }]
-          : undefined;
+        : terminalFailure
+          ? []
+          : role === "agent"
+            ? [{ kind: "text", id: `text-0`, text: msg.content }]
+            : undefined;
     return {
       id: `m-${sessionId}-${page.transcript_start + i}-${msg.role}`,
       role,
       content: msg.content,
       timestamp,
+      transcriptIndex: page.transcript_start + i,
+      error: terminalFailure ? msg.content : undefined,
+      controlledStop: msg.controlled_stop === true ? true : undefined,
+      promptInModelHistory: msg.prompt_in_model_history === true,
       blocks,
     };
   });
+}
+
+function snapshotFromTranscript(displayTranscript: string): TranscriptSnapshot | null {
+  try {
+    const entries = JSON.parse(displayTranscript) as Array<{ role?: string }>;
+    if (!Array.isArray(entries)) return null;
+    return {
+      entryTotal: entries.length,
+      userTurnTotal: entries.filter((entry) => entry.role === "user").length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function userEntryPositions(page: SessionTranscriptPage): number[] | null {
+  try {
+    const entries = JSON.parse(page.display_transcript) as Array<{ role?: string }>;
+    if (!Array.isArray(entries)) return null;
+    return entries.flatMap((entry, index) =>
+      entry.role === "user" ? [page.transcript_start + index] : []
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** Align rendered user rows as a suffix of transcript user turns. This avoids
+ * counting rendered assistant rows, which can collapse several persisted
+ * entries after tool iterations, and remains positional when prompts repeat. */
+function resolvePromptTranscriptIndex(
+  page: SessionTranscriptPage,
+  messages: Message[],
+  userIndex: number
+): number | undefined {
+  const positions = userEntryPositions(page);
+  if (!positions) return undefined;
+  const localUserIndexes = messages.flatMap((message, index) =>
+    message.role === "user" ? [index] : []
+  );
+  const targetOrdinal = localUserIndexes.indexOf(userIndex);
+  const suffixOffset = positions.length - localUserIndexes.length;
+  if (targetOrdinal < 0 || suffixOffset < 0) return undefined;
+  return positions[suffixOffset + targetOrdinal];
+}
+
+/** Fill live rows' positions from the nearest anchored persisted row. Rows
+ * for a session that started empty in memory have no anchor, but their array
+ * positions are already absolute transcript positions. */
+function withInferredTranscriptIndices(messages: Message[]): Message[] {
+  const anchored = messages.some((message) => message.transcriptIndex !== undefined);
+  return messages.map((message, index) => {
+    if (message.transcriptIndex !== undefined) return message;
+    if (!anchored) return { ...message, transcriptIndex: index };
+    for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+      const anchor = messages[cursor].transcriptIndex;
+      if (anchor !== undefined) {
+        return { ...message, transcriptIndex: anchor + index - cursor };
+      }
+    }
+    for (let cursor = index + 1; cursor < messages.length; cursor += 1) {
+      const anchor = messages[cursor].transcriptIndex;
+      if (anchor !== undefined) {
+        const inferred = anchor - (cursor - index);
+        return inferred >= 0 ? { ...message, transcriptIndex: inferred } : message;
+      }
+    }
+    return message;
+  });
+}
+
+function nextTranscriptIndex(messages: Message[]): number | undefined {
+  if (messages.length === 0) return 0;
+  const indexed = withInferredTranscriptIndices(messages);
+  const last = indexed[indexed.length - 1].transcriptIndex;
+  return last === undefined ? undefined : last + 1;
+}
+
+function absoluteUserTurnCount(
+  messages: Message[],
+  snapshot: TranscriptSnapshot | undefined
+): number {
+  const localUserTurns = messages.filter((message) => message.role === "user").length;
+  if (!snapshot) return localUserTurns;
+  const persistedPrefixUsers = messages.filter(
+    (message) =>
+      message.role === "user" &&
+      message.transcriptIndex !== undefined &&
+      message.transcriptIndex < snapshot.entryTotal
+  ).length;
+  // The snapshot's total already includes every persisted row in the loaded
+  // window. Rows at or beyond its end are newer than that snapshot. Counting
+  // only those newer rows avoids both window-relative undercounts and double
+  // counting when a fetched page already contained a background completion.
+  return snapshot.userTurnTotal + Math.max(0, localUserTurns - persistedPrefixUsers);
 }
 
 /** A draft has no run of its own, so it must not inherit the spinner of the
@@ -212,6 +324,7 @@ export function useSessionManager({
   const [historyCursors, setHistoryCursors] = useState<Record<string, number>>({});
   const historyCursorsRef = useRef(historyCursors);
   historyCursorsRef.current = historyCursors;
+  const transcriptSnapshotsRef = useRef<Record<string, TranscriptSnapshot>>({});
 
   const prevWorkspaceRef = useRef(activeWorkspaceId);
 
@@ -454,6 +567,7 @@ export function useSessionManager({
           ? `/${invokedSkill.name}${invokedSkill.args ? ` ${invokedSkill.args}` : ""}`
           : message,
         timestamp: new Date(),
+        transcriptIndex: nextTranscriptIndex(messages),
       };
       const firstMessageSession = activeSessionId
         ? sessions.find(
@@ -520,6 +634,9 @@ export function useSessionManager({
 
         const sessionId = backendSession?.id ?? `s-${Date.now()}`;
         const isLocalOnly = !backendSession;
+        if (backendSession) {
+          transcriptSnapshotsRef.current[sessionId] = { entryTotal: 0, userTurnTotal: 0 };
+        }
         const newSession: Session = {
           id: sessionId,
           title,
@@ -583,6 +700,7 @@ export function useSessionManager({
       activeWorkspaceId,
       agentId,
       markSessionStatus,
+      messages,
       onError,
       onOpenSettings,
       onSessionsChange,
@@ -610,6 +728,10 @@ export function useSessionManager({
     })
       .then((page) => {
         if (!page) return page;
+        transcriptSnapshotsRef.current[session.id] = {
+          entryTotal: page.transcript_total,
+          userTurnTotal: page.user_turn_total,
+        };
         setHistoryCursors((prev) =>
           prev[session.id] !== undefined ? prev : { ...prev, [session.id]: page.transcript_start }
         );
@@ -657,6 +779,10 @@ export function useSessionManager({
         tail: HISTORY_PAGE_SIZE,
         before: nextBefore,
       });
+      transcriptSnapshotsRef.current[sessionId] = {
+        entryTotal: page.transcript_total,
+        userTurnTotal: page.user_turn_total,
+      };
       const timestamp =
         sessionsRef.current.find((item) => item.id === sessionId)?.timestamp ?? new Date();
       const older = transcriptPageToMessages(sessionId, new Date(timestamp), page);
@@ -829,7 +955,8 @@ export function useSessionManager({
       )
         return;
       const source = sessions.find((item) => item.id === activeSessionId);
-      const index = messages.findIndex(
+      const positionedMessages = withInferredTranscriptIndices(messages);
+      const index = positionedMessages.findIndex(
         (message) => message.id === messageId && message.role === "agent"
       );
       if (!source || index < 0) return;
@@ -837,12 +964,16 @@ export function useSessionManager({
         onError?.("Save this conversation before retrying or forking it.");
         return;
       }
-      const preceding = messages.slice(0, index);
+      const preceding = positionedMessages.slice(0, index);
       let userIndex = preceding.length - 1;
       while (userIndex >= 0 && preceding[userIndex].role !== "user") userIndex -= 1;
       const userMessage = preceding[userIndex];
       if (!userMessage) {
         onError?.("There is no user message to retry or fork.");
+        return;
+      }
+      if (userMessage.transcriptIndex === undefined) {
+        onError?.("Reopen this conversation before retrying or forking it.");
         return;
       }
       if (!fork && (!selectedModel || !selectedModelAvailable)) {
@@ -854,16 +985,40 @@ export function useSessionManager({
       }
       if (
         !fork &&
-        index < messages.length - 1 &&
+        index < positionedMessages.length - 1 &&
         !window.confirm(
           "Retry this response? Later messages in this conversation will be removed. Fork instead to keep them."
         )
       )
         return;
-      const userTurns = preceding.filter((message) => message.role === "user").length;
+      const targetMessage = positionedMessages[index];
+      const expectedUserTurns = absoluteUserTurnCount(
+        positionedMessages,
+        transcriptSnapshotsRef.current[source.id]
+      );
       messageActionPendingRef.current = true;
       setMessageActionsPending(true);
       try {
+        // Rendered live rows can collapse several persisted assistant entries
+        // after tool iterations. Resolve the user ordinal against the backend
+        // transcript immediately before mutating; the freshness count still
+        // comes from the user's snapshot rather than this read.
+        const transcriptPage = await invoke<SessionTranscriptPage>("get_session", {
+          sessionId: source.id,
+        });
+        let resolvedPromptIndex = userMessage.transcriptIndex;
+        if (transcriptPage) {
+          transcriptSnapshotsRef.current[source.id] = {
+            entryTotal: transcriptPage.transcript_total,
+            userTurnTotal: transcriptPage.user_turn_total,
+          };
+          resolvedPromptIndex =
+            resolvePromptTranscriptIndex(transcriptPage, positionedMessages, userIndex) ??
+            resolvedPromptIndex;
+        }
+        if (resolvedPromptIndex === undefined) {
+          throw new Error("This response is no longer available in the saved conversation.");
+        }
         const detail = await invoke<{
           id: string;
           title: string;
@@ -872,19 +1027,22 @@ export function useSessionManager({
           variant?: string | null;
           workspace_id?: string;
           agent_id?: string | null;
+          display_transcript?: string;
         }>("run_session_message_action", {
           request: {
             sessionId: source.id,
-            turnCount: fork ? userTurns : userTurns - 1,
+            promptTranscriptIndex: resolvedPromptIndex,
             fork,
-            responseText: messages[index].content,
-            expectedUserTurns: messages.filter((message) => message.role === "user").length,
-            failedResponse:
-              !fork && Boolean(messages[index].error) && index === messages.length - 1,
+            responseText: targetMessage.content,
+            expectedUserTurns,
             retryPrompt: userMessage.content,
           },
         });
         if (!detail?.id) throw new Error("The conversation could not be saved.");
+        if (detail.display_transcript) {
+          const snapshot = snapshotFromTranscript(detail.display_transcript);
+          if (snapshot) transcriptSnapshotsRef.current[detail.id] = snapshot;
+        }
         if (fork) {
           const task: Session = {
             ...source,
@@ -895,7 +1053,7 @@ export function useSessionManager({
             variant: detail.variant,
             workspaceId: detail.workspace_id ?? source.workspaceId,
             agentId: detail.agent_id ?? source.agentId ?? null,
-            messages: messages.slice(0, index + 1),
+            messages: positionedMessages.slice(0, index + 1),
             timestamp: new Date(),
             status: "active",
             backendCreated: true,
@@ -912,7 +1070,7 @@ export function useSessionManager({
           onSuccess?.("Conversation forked.");
           return;
         }
-        const retryMessages = messages.slice(0, userIndex + 1);
+        const retryMessages = positionedMessages.slice(0, userIndex + 1);
         onSessionsChange((previous) =>
           previous.map((item) =>
             item.id === source.id ? { ...item, messages: retryMessages } : item
@@ -1022,6 +1180,7 @@ export function useSessionManager({
         agentId: agentId ?? null,
       });
       if (!record?.id) throw new Error("The task could not be saved. Try again.");
+      transcriptSnapshotsRef.current[record.id] = { entryTotal: 0, userTurnTotal: 0 };
       const task: Session = {
         id: record.id,
         title: title.trim(),

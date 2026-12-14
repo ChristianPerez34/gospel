@@ -32,19 +32,19 @@ pub(crate) struct FailedTurn<'a> {
     pub(crate) error: &'a LlmError,
 }
 
-fn transcript_entry_role(entry: &serde_json::Value) -> Option<&str> {
+pub(super) fn transcript_entry_role(entry: &serde_json::Value) -> Option<&str> {
     entry.get("role").and_then(|role| role.as_str())
 }
 
-fn transcript_entry_flag(entry: &serde_json::Value, flag: &str) -> bool {
+pub(super) fn transcript_entry_flag(entry: &serde_json::Value, flag: &str) -> bool {
     entry.get(flag).and_then(|value| value.as_bool()) == Some(true)
 }
 
 /// Set on a failure row whose prompt was appended to Model History. Failure
 /// rows written before ADR-0017 lack it: their prompt is display-only.
-const PROMPT_IN_MODEL_HISTORY: &str = "prompt_in_model_history";
+pub(super) const PROMPT_IN_MODEL_HISTORY: &str = "prompt_in_model_history";
 
-fn is_terminal_failure_entry(entry: &serde_json::Value) -> bool {
+pub(super) fn is_terminal_failure_entry(entry: &serde_json::Value) -> bool {
     transcript_entry_flag(entry, "error") || transcript_entry_flag(entry, "controlled_stop")
 }
 
