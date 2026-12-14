@@ -1,8 +1,9 @@
 // The in-flight streaming turn registry (lib.rs::StreamingRunHandles).
 //
-// Run is a registration identity, not a client-supplied run ID. Only the
-// newest run can be live, but all registrations (even aborted waiters) keep
-// the session busy. A permit covers polling the turn AND the stop callback.
+// Run is the backend run id; ids are unique, so it is also the registration
+// identity. Only the newest non-aborted run can be live, but all registrations
+// (even aborted waiters) keep the session busy. A permit covers polling the
+// turn AND the stop callback.
 //
 // Fault assumption: a Tauri command future is never externally destroyed.
 // In the implementation the RAII guard survives even that (a dropped middle
@@ -40,6 +41,14 @@ fn permit(q: Seq<Run>) -> Set<Run> {
     if q.len() == 0 { {} } else { {q.head()} }
 }
 
+fn live_handle(s: Session, r: Run, tombstoned: Bool) -> Set<(Session, Run)> {
+    if tombstoned { {} } else { {(s, r)} }
+}
+
+fn tombstone_abort(r: Run, tombstoned: Bool) -> Set<Run> {
+    if tombstoned { {r} } else { {} }
+}
+
 struct State {
     queues: Map<Session, Seq<Run>>,
     ready: Set<Run>,
@@ -47,6 +56,13 @@ struct State {
     seen: Set<Run>,
     // Logical live handles, distinct from the queue that guards mutations.
     handles: Set<(Session, Run)>,
+    // The by-run cancellation index: every live registration, including an
+    // aborted waiter still settling in FIFO order.
+    registered: Set<Run>,
+    // Cancellation can arrive before registration. A tombstone is consumed by
+    // that run's registration and otherwise never needs cleanup because ids
+    // are unique.
+    tombstones: Set<Run>,
     aborted: Set<Run>,
     // Independent obligation from registration until the result or stop
     // callback returns. This models ordering, not SQLite write success.
@@ -58,7 +74,8 @@ impl State {
     action init() -> State {
         State {
             queues: {s -> [] for s in SESSIONS},
-            ready: {}, seen: {}, handles: {}, aborted: {}, pending: {}, mutating: {},
+            ready: {}, seen: {}, handles: {}, registered: {}, tombstones: {},
+            aborted: {}, pending: {}, mutating: {},
         }
     }
 
@@ -66,14 +83,35 @@ impl State {
         require self.mutating == {};
         require !(r in self.seen);
         let q = self.queues[s];
+        let tombstoned = r in self.tombstones;
         Self {
             ..self,
             queues: self.queues.update(s, q.push(r)),
             ready: if q.len() == 0 { self.ready | {r} } else { self.ready },
             seen: self.seen | {r},
-            handles: {(t, u) for (t, u) in self.handles if t != s} | {(s, r)},
-            aborted: self.aborted | {u for (t, u) in self.handles if t == s},
+            handles: {(t, u) for (t, u) in self.handles if t != s} | live_handle(s, r, tombstoned),
+            registered: self.registered | {r},
+            tombstones: self.tombstones - {r},
+            aborted: self.aborted
+                | {u for (t, u) in self.handles if t == s}
+                | tombstone_abort(r, tombstoned),
             pending: self.pending | {(s, r)},
+        }
+    }
+
+    action cancel_run(self, r: Run) -> State {
+        require self.mutating == {};
+        if r in self.registered {
+            Self {
+                ..self,
+                handles: {(t, u) for (t, u) in self.handles if u != r},
+                aborted: self.aborted | {r},
+            }
+        } else {
+            Self {
+                ..self,
+                tombstones: self.tombstones | {r},
+            }
         }
     }
 
@@ -109,6 +147,7 @@ impl State {
             queues: self.queues.update(s, rest),
             ready: if q.head() == r { (self.ready - {r}) | permit(rest) } else { self.ready },
             handles: self.handles - {(s, r)},
+            registered: self.registered - {r},
         }
     }
 
@@ -138,6 +177,9 @@ impl State {
             },
             any s: Session {
                 self.cancel(s)
+            },
+            any r: Run {
+                self.cancel_run(r)
             },
             any s: Session {
                 any r: Run {
@@ -198,8 +240,21 @@ impl State {
         }
     }
 
+    fn tombstones_are_unregistered(self) -> Bool {
+        all r in self.tombstones {
+            !(r in self.registered)
+        }
+    }
+
     fn aborts_monotone(self, next: State) -> Bool {
         self.aborted <= next.aborted
+    }
+
+    // Consuming a tombstone arms the arriving registration before it can run.
+    fn tombstoned_registration_enters_aborted(self, next: State) -> Bool {
+        all r in next.registered {
+            (r in self.tombstones && !(r in self.registered)) ==> r in next.aborted
+        }
     }
 }
 
@@ -216,13 +271,14 @@ model small {
         State::fifo_permits,
         State::pending_stays_registered,
         State::mutation_excludes_flight,
+        State::tombstones_are_unregistered,
     ];
-    step_properties = [State::aborts_monotone];
+    step_properties = [State::aborts_monotone, State::tombstoned_registration_enters_aborted];
     deadlock = false;
 }
 
 // Only the bounded model above is evidence, not an unbounded proof. It does
-// not model: cancel delivery to a not-yet-registered invoke (a pre-existing
-// race keyed by session rather than run identity), external destruction of
-// command futures, or the success of the SQLite write itself — settlement
-// is an ordering boundary, not a durability guarantee under storage failure.
+// not model: sessionless runs (they share the by-run cancellation index but
+// no FIFO or mutation exclusion), external destruction of command futures, or
+// the success of the SQLite write itself — settlement is an ordering boundary,
+// not a durability guarantee under storage failure.
