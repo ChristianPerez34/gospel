@@ -141,3 +141,66 @@ Net diff (uncommitted): `src-tauri/src/lib.rs` +283/-124 including tests and mig
 **Pre-existing failures unrelated to this wave** (byte-identical to HEAD, files untouched): `bun run typecheck` fails on `useModelPreferences.test.ts:17` (`Array.prototype.at` vs `lib` target); `bun run format:check` fails on `SessionDrawer.tsx:605` and `WorkspaceSwitcher.tsx:141`; biome reports 7 pre-existing warnings. Candidates for a separate cleanup — not wave blockers, not fixed here. Ancillary note: `cargo clippy --all-targets` (not the configured gate) would fail on 9 pre-existing dead-code warnings plus one `cloned-ref-to-slice-refs` in `review/orchestrator.rs:2469` — relevant only if the clippy invocation ever changes.
 
 **Stop:** Wave 1 closed. Awaiting human review of this log — especially the deferred sign-off items — before any further wave.
+
+# Wave 2 — stream finalization and run ownership (hotspot #3)
+
+2026-12-14, stacked branch `harden/wave-2-stream-finalization` in sibling worktree `gospel-architecture-w2`, based on the unmerged wave-1 tip `8556748` (PR #368). User authorized this hotspot over the strictly next-ranked #2, explicitly to absorb wave-1 residuals: session-keyed cancel misses (wave-1 finding 1) and missing terminal transitions for preempted runs (wave-1 finding 7). Scope: exactly one terminal transition per run, keyed by run id, owned backend-side for event truth and frontend-side for rendering — without changing persistence policy or workspace semantics. Wave closed; nothing merged or committed.
+
+## Confirmed bugs fixed
+
+**1. Cancel during a focus switch corrupted the wrong session.** `cancelStreamForSession` sampled `isFocused`/`targetRun` before `await invoke("cancel_streaming")` and applied it after, reading `currentTurnRef` live post-await. A focus switch mid-await wrote the newly focused session's blocks into the cancelled session's message, then `clearCurrentTurn()` wiped the newly focused session's live turn and pending buffers. Red evidence pre-fix: focus-switch test wrote B's content into A's message. Root fix: cancellation is now thin — it sends the run-keyed cancel and performs no finalization at all; the backend's `llm-cancelled` event finalizes keyed by run id, so focus is never on a correctness path (it remains purely a rendering concern).
+
+**2. Pre-stream backend errors leaked the frontend run forever.** Validation failures (missing API key, workspace binding, model selection, agent resolution) returned `Err` before any streaming began and emitted no event; the invoke rejection propagated but nothing removed the run id from the frontend active sets — red evidence: a transport-rejected run still accepted late tokens. Root fix at both ends: every `Err` return from `run_streaming_turn` now passes one emission point that emits `llm-error` keyed by run id (wrapper/inner split in `session_turn.rs`); `startStream` terminates ownership on transport rejection, and structured backend rejections are paired with their authoritative event rather than locally re-finalized.
+
+**3. Preempted runs never produced a terminal transition (wave-1 finding 7, absorbed).** The backend emitted nothing on abort; the frontend only finalized cancels it initiated itself. A preempted run's live turn could persist indefinitely. Root fix: the abort callback in `complete_streaming` emits `llm-cancelled` keyed by run id before ACP teardown and persistence. User cancel and preemption share the single `Abortable` path, so both finalize uniformly; the frontend treats the event as the cancelled terminal outcome exactly once.
+
+**4. Cancel could miss a not-yet-registered invoke (wave-1 finding 1, absorbed).** Cancellation was keyed by session and only matched already-registered runs. Root fix: registrations carry backend run ids, `cancel_streaming` accepts an optional `run_id`, and `cancel_run` either aborts the exact registration or records a tombstone that aborts the registration the moment it arrives — the cancel-miss window is closed structurally, not narrowed. Tombstoned waiters still settle in FIFO order, so wave-1's ordering invariant is untouched. Legacy session-wide cancel remains for compatibility.
+
+**5. Local-only turns could not be cancelled backend-side.** Sessionless turns were never registered, so Stop merely discarded the stream in the UI while the provider kept running (and billing). They now register by run id only: no FIFO permit wait, no mutation-exclusion key, but fully cancel-targetable.
+
+**6. Legacy session-wide cancel could misreport a user Stop as an error (adversarial review, medium).** `cancel_streaming` tore the ACP session down before signalling the abort; the dying process could resolve `ControlledStop` first, surfacing `llm-error` with a Retry toast for a user-initiated stop. Fixed by ordering: the abort flag is signalled first, after which the turn future cannot resolve anything else. (Run-keyed cancel never had this ordering; loop-guard controlled stops correctly remain error outcomes.)
+
+**7. Run-keyed cancel for null-mapped sessions rejected at IPC and leaked the backend run (adversarial review, medium).** `session_id: String` rejected the null session id of a sessionless run; the frontend swallowed the rejection and finalized locally while the backend run kept streaming. `session_id` is now `Option<String>`, ignored when `run_id` is present.
+
+## Formal model
+
+`spec/streaming_run_handles.spock` extended with the implementation: run-keyed cancellation, tombstone creation and consumption, registration entering pre-aborted. All prior invariants preserved (FIFO settlement, no early permit release, mutation exclusion through settlement). Bounded evidence: 3,816 distinct states, depth 15, pass, both cached and `--no-cache`. The spec tail documents what remains unmodeled: sessionless runs, cancel delivery timing external to the registry, SQLite write success.
+
+## Adversarial review dispositions
+
+Cold read-only review (fresh session) of the implementation. Findings 6 and 7 above fixed in-wave. The remainder logged rather than expanding the wave:
+
+| Finding | Disposition |
+|---|---|
+| RunId-less legacy terminal path terminates every active run on the resolved session, including a successor whose events are in flight | **Logged.** Inherent to the compatibility path — without a run id there is no identity to terminate precisely. Unreachable in production: the backend always sends `runId`. The path exists for legacy/test emitters only. |
+| Completed-run index skipped when a done outcome yields no message | **Logged.** Requires empty payload + empty derived text + no blocks; the backend's `EMPTY_RESPONSE_FALLBACK` makes this practically unreachable. |
+| Tombstone created when cancel arrives after settlement | **Accepted by design.** Unique UUIDs make false positives impossible; memory cost is one small string per post-settlement cancel. Documented in code. |
+| Structured-rejection/event pairing has no safety net if the `llm-error` event is genuinely lost | **Logged, pre-existing class.** Same exposure as `llm-done` loss today; folds into the deferred reload-stranding item below. |
+
+The review independently confirmed the load-bearing properties: exactly-once terminal emission (emit happens inside the final synchronous poll; `Abortable` resolves at most once), ACP teardown ordering (a successor cannot start before the predecessor's `on_cancel` returns), wave-1 FIFO invariants intact, cancelled-turn persistence exactly once, spec fidelity, poison safety.
+
+## Structural notes
+
+Net diff (uncommitted): 7 files +1,227/-505 — `lib.rs` +389-ish including registry rework and tests; `session_turn.rs` wrapper/inner split; `spec` +78; frontend `useChatStream.ts` -641/+~500 net contraction (five asymmetric finalize copies consolidated into one `finalizeRun`); new pure `src/runLifecycle.ts` (+ tests) owns run truth with absorbing terminal states. Dead code removed: `activeRunIdRef`/`activeRunIdsRef`/`runSessionMapRef`/`completedRunsRef` all replaced by the owner. No new dependencies. IPC changes additive only: `cancel_streaming` gains optional `run_id`; `session_id` widened to optional; new `llm-cancelled` event. Frontend test count 542 → 558 (16 new incl. focus-switch race, preemption, exactly-once, transport-orphan, thin-cancel); backend 894 → 906 lib tests. Behavior-contract change requiring sign-off: cancel finalization is event-driven — the Stop button's visible effect now waits for one backend round-trip (milliseconds) instead of being synchronous-local.
+
+## Verification log (wave 2)
+
+| Command | Result | Scope |
+|---|---|---|
+| RED reproductions (pre-fix, frontend) | 6 failed / 121 passed in targeted run — thin cancel missing runId, focus-switch wrote B into A, preempted run never finalized, transport orphan accepted late tokens, structured retry double-row, structured send double handling | Proved the inventory scenarios in the unmodified frontend. |
+| `cargo test --locked` full | **907 passed, 0 failed** (906 lib + 1 integration) | After all review fixes. |
+| `bun run test` | **558/558 in 43 files** | After migration; existing cancel tests emit `llm-cancelled`, assertions otherwise intact. Only deliberate changes: listener count 12→13, cancel invoke args gain runId. |
+| `bun run clippy` | Exit 0, `-D warnings` clean | Post-fix. |
+| `bun run rustfmt` / `cargo fmt --check` | Clean | — |
+| `spock spec/` and `spock --no-cache spec/` | **8/8 both**; streaming model 3,816 states fresh | Bounded evidence. |
+| `bun run agent-contracts` / `version:check` | PASS / verified | — |
+| `bun run typecheck` / `format:check` | Same pre-existing failures as HEAD, nothing new | Unrelated, tracked since wave 1. |
+
+**Deferred items carried or refined:**
+
+1. **Reload stranding (refined).** Webview reload discards frontend run membership while backend turns continue. Refined understanding: completed turns are already persisted backend-side, so transcript reload recovers the data; the real residual is mutation-blocking without visible cause and no way to cancel the zombie. Needs a backend in-flight query + UI recovery — still deferred.
+2. **Pre-stream failures persist nothing.** This wave made them emit `llm-error` but deliberately did not extend persistence: whether a validation-rejected prompt belongs in durable history is a product decision (ADR-0017/0019 territory). Consequence: the frontend error row for such failures vanishes on reload. Sign-off requested.
+3. **Cancel finalization latency.** Event-driven cancel means the visible stop completes when the backend processes the abort. For a queued successor the `llm-cancelled` waits for FIFO permit order — bounded by the predecessor's settling, except a hung predecessor. Accepted as the price of transcript-order consistency.
+4. **Wave-1 residuals unchanged:** ~250 ms ACP graceful-teardown overlap; settlement = write attempt not durability; execution-time workspace binding; global mutation lock breadth.
+
+**Stop:** Wave 2 closed. Awaiting human review of this log — especially the behavior-contract change and pre-stream persistence question — before any further wave. Next by rank would be #2 (concurrent workspace file edits) or #4.
