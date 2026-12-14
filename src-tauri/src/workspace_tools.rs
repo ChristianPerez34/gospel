@@ -5,6 +5,7 @@ use rig::tool::{RegisteredTool, Tool, ToolContext, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::io::Write;
@@ -12,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Mutex as StdMutex;
 use thiserror::Error;
 
 pub const WORKSPACE_TOOLS_SYSTEM_PROMPT: &str = r#"
@@ -1571,6 +1573,15 @@ impl Tool for SourceEditTool {
             }
         };
 
+        // Serialize the whole read/match/write sequence against every other
+        // Gospel writer of this file: a concurrent edit either applies first
+        // (and this read observes it, surfacing anchor conflicts as no_match
+        // or ambiguous_match) or waits, so neither replacement is lost. The
+        // critical section below is fully synchronous — no `.await` happens
+        // while the std mutex guard is held.
+        let write_lock = workspace_write_lock(&resolved.absolute_path);
+        let _write_guard = write_lock.lock();
+
         if !resolved.exists {
             return Ok(source_edit_failure(
                 "not_found",
@@ -1679,7 +1690,7 @@ impl Tool for SourceEditTool {
         write_atomic_replacement(
             &resolved.absolute_path,
             edited.as_bytes(),
-            metadata.permissions(),
+            Some(metadata.permissions()),
         )
         .map_err(|e| WorkspaceToolError::Internal(format!("Failed to write file: {}", e)))?;
 
@@ -1851,48 +1862,20 @@ impl Tool for WriteHarnessFileTool {
                 "Resolved path escapes .gospel/ via symlink.",
             ));
         }
-        let write_result = (|| -> Result<(), String> {
-            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let count = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-
-            let parent_dir = resolved
-                .absolute_path
-                .parent()
-                .ok_or_else(|| "Write target has no parent directory.".to_string())?;
-            let file_name = resolved
-                .absolute_path
-                .file_name()
-                .unwrap_or_default()
-                .to_os_string();
-            let mut temp_name = std::ffi::OsString::from(".");
-            temp_name.push(&file_name);
-            temp_name.push(format!(".tmp.{}.{}", std::process::id(), count));
-            let temp_path = parent_dir.join(temp_name);
-
-            let mut file = fs::File::create(&temp_path)
-                .map_err(|e| format!("Failed to create temp file for atomic write: {}", e))?;
-            file.write_all(args.content.as_bytes()).map_err(|e| {
-                let _ = fs::remove_file(&temp_path);
-                format!("Failed to write content to temp file: {}", e)
-            })?;
-            file.sync_all().map_err(|e| {
-                let _ = fs::remove_file(&temp_path);
-                format!("Failed to sync temp file: {}", e)
-            })?;
-            drop(file);
-
-            fs::rename(&temp_path, &resolved.absolute_path).map_err(|e| {
-                let _ = fs::remove_file(&temp_path);
-                format!("Failed to rename temp file to target: {}", e)
-            })?;
-
-            if let Ok(dir_handle) = fs::File::open(parent_dir) {
-                let _ = dir_handle.sync_all();
-            }
-
-            Ok(())
-        })();
+        // Serialize the write sequence against other Gospel writers of this
+        // path. Fully synchronous critical section — no `.await` while the
+        // std mutex guard is held.
+        let write_lock = workspace_write_lock(&resolved.absolute_path);
+        let _write_guard = write_lock.lock();
+        let permissions = fs::metadata(&resolved.absolute_path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.permissions());
+        let write_result = write_atomic_replacement(
+            &resolved.absolute_path,
+            args.content.as_bytes(),
+            permissions,
+        );
 
         if let Err(e) = write_result {
             return Ok(harness_failure(
@@ -2132,10 +2115,98 @@ fn is_generated_file(path: &Path) -> bool {
         || lower.ends_with("_pb2.py")
 }
 
-fn write_atomic_replacement(
+// ============================================================================
+// Process-wide workspace write serialization
+// ============================================================================
+//
+// Writers serialize per canonical target path across sessions and tools, so a
+// read/modify/write edit cannot interleave with a concurrent write to the
+// same file and silently discard the loser's content. Every tool call locks
+// exactly one path — there is no lock nesting, so no lock-ordering discipline
+// is needed and deadlock between path locks is impossible by construction.
+// Coordination is advisory and intra-Gospel only: shell commands, human
+// editors, and other processes do not participate.
+static WORKSPACE_WRITE_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn lock_write_lock_registry() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<StdMutex<()>>>>
+{
+    // Recover a poisoned registry like StreamingRunHandles does: mutations
+    // are short and non-panicking, so the map stays consistent even if a
+    // panic unwound through a lock holder.
+    WORKSPACE_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Best-effort canonical key for a write target. An existing target resolves
+/// fully, so writes reaching the same file through different symlink
+/// spellings share one lock. For a target that does not exist yet, the
+/// canonical parent is joined with the file name.
+fn workspace_write_lock_key(target: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(target) {
+        return canonical;
+    }
+    match (
+        target.parent().and_then(|p| fs::canonicalize(p).ok()),
+        target.file_name(),
+    ) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => target.to_path_buf(),
+    }
+}
+
+/// RAII handle for one path's write lock. Dropping it evicts the registry
+/// entry when no other holder or waiter exists, keeping the map bounded.
+pub(crate) struct WorkspaceWriteLock {
+    key: PathBuf,
+    mutex: Arc<StdMutex<()>>,
+}
+
+impl WorkspaceWriteLock {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutex.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for WorkspaceWriteLock {
+    fn drop(&mut self) {
+        // The path mutex guard always drops before this handle because it
+        // borrows from `mutex`, so the critical section has ended here. The
+        // count check cannot race with clone creation because clones are only
+        // made under the registry mutex: count 2 means the registry and this
+        // handle are the sole owners, and eviction cannot strand a waiter.
+        let mut registry = lock_write_lock_registry();
+        if Arc::strong_count(&self.mutex) == 2
+            && registry
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.mutex))
+        {
+            registry.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) fn workspace_write_lock(target: &Path) -> WorkspaceWriteLock {
+    let key = workspace_write_lock_key(target);
+    let mut registry = lock_write_lock_registry();
+    let mutex = Arc::clone(
+        registry
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(StdMutex::new(()))),
+    );
+    WorkspaceWriteLock { key, mutex }
+}
+
+// Atomically replace `target` with `content`: write a temp file in the same
+// directory, fsync it, rename over the target, then fsync the directory.
+// `Some(permissions)` preserves a pre-existing file's mode exactly; `None` is
+// for new files, which keep umask-default permissions (matching File::create)
+// instead of tempfile's restrictive 0600 default.
+pub(crate) fn write_atomic_replacement(
     target: &Path,
     content: &[u8],
-    permissions: fs::Permissions,
+    permissions: Option<fs::Permissions>,
 ) -> Result<(), String> {
     let parent_dir = target
         .parent()
@@ -2145,14 +2216,25 @@ fn write_atomic_replacement(
     prefix.push(file_name);
     prefix.push(".tmp.");
 
-    let mut temp_file = tempfile::Builder::new()
-        .prefix(&prefix)
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix);
+    #[cfg(unix)]
+    if permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        // Creation-time permissions are masked by the process umask, so 0666
+        // reproduces the mode File::create would have produced.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+
+    let mut temp_file = builder
         .tempfile_in(parent_dir)
         .map_err(|e| format!("Failed to create temp file for atomic edit: {}", e))?;
-    temp_file
-        .as_file()
-        .set_permissions(permissions)
-        .map_err(|e| format!("Failed to preserve file permissions: {}", e))?;
+    if let Some(permissions) = permissions {
+        temp_file
+            .as_file()
+            .set_permissions(permissions)
+            .map_err(|e| format!("Failed to preserve file permissions: {}", e))?;
+    }
     temp_file
         .write_all(content)
         .map_err(|e| format!("Failed to write edited content: {}", e))?;
@@ -3757,6 +3839,247 @@ mod tests {
             .unwrap();
         assert!(!oversized.success);
         assert_eq!(oversized.reason.as_deref(), Some("oversized"));
+    }
+
+    #[test]
+    fn source_edit_concurrent_non_overlapping_edits_both_survive() {
+        // Two writers editing the same file through distinct anchors must not
+        // lose each other's replacement. std threads + a barrier force true
+        // parallelism: the tool call body is fully synchronous, so a threaded
+        // runner is required for the read/modify/write sequences to interleave.
+        let iterations = 60;
+        let mut lost_iterations = 0;
+
+        for iteration in 0..iterations {
+            let dir = tempdir().unwrap();
+            let file_path = dir.path().join("src/main.rs");
+            let padding = "x".repeat(256 * 1024);
+            let initial =
+                format!("// header\n{padding}\nAAA-ANCHOR\n{padding}\nBBB-ANCHOR\n// footer\n");
+            write_file(&file_path, initial.as_bytes());
+
+            let root = dir.path().to_path_buf();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for (old_text, new_text) in [("AAA-ANCHOR", "AAA-DONE"), ("BBB-ANCHOR", "BBB-DONE")] {
+                let root = root.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let tool = create_source_edit_tool(root);
+                    barrier.wait();
+                    futures::executor::block_on(tool.call(
+                        &mut ToolContext::default(),
+                        SourceEditArgs {
+                            path: "src/main.rs".to_string(),
+                            old_text: old_text.to_string(),
+                            new_text: new_text.to_string(),
+                        },
+                    ))
+                }));
+            }
+
+            for handle in handles {
+                let output = handle
+                    .join()
+                    .expect("edit thread panicked")
+                    .expect("edit call errored");
+                assert!(
+                    output.success,
+                    "iteration {iteration}: edit failed with reason {:?}",
+                    output.reason
+                );
+            }
+
+            let final_content = fs::read_to_string(&file_path).unwrap();
+            if !(final_content.contains("AAA-DONE") && final_content.contains("BBB-DONE")) {
+                lost_iterations += 1;
+            }
+        }
+
+        assert_eq!(
+            lost_iterations, 0,
+            "concurrent non-overlapping edits were lost in {lost_iterations}/{iterations} iterations"
+        );
+    }
+
+    #[test]
+    fn source_edit_concurrent_overlapping_edits_report_conflict() {
+        // Two writers racing on the SAME anchor must not both silently apply:
+        // serialized, the loser observes the winner's content and reports
+        // no_match instead of losing content or double-applying.
+        for iteration in 0..10 {
+            let dir = tempdir().unwrap();
+            let file_path = dir.path().join("src/lib.rs");
+            write_file(&file_path, b"alpha\nSHARED-ANCHOR\nomega\n");
+
+            let root = dir.path().to_path_buf();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for new_text in ["WINNER-ONE", "WINNER-TWO"] {
+                let root = root.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let tool = create_source_edit_tool(root);
+                    barrier.wait();
+                    futures::executor::block_on(tool.call(
+                        &mut ToolContext::default(),
+                        SourceEditArgs {
+                            path: "src/lib.rs".to_string(),
+                            old_text: "SHARED-ANCHOR".to_string(),
+                            new_text: new_text.to_string(),
+                        },
+                    ))
+                    .expect("edit call errored")
+                }));
+            }
+
+            let outcomes: Vec<SourceEditOutput> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("edit thread panicked"))
+                .collect();
+            let successes = outcomes.iter().filter(|output| output.success).count();
+            let conflicts = outcomes
+                .iter()
+                .filter(|output| !output.success && output.reason.as_deref() == Some("no_match"))
+                .count();
+            assert_eq!(
+                (successes, conflicts),
+                (1, 1),
+                "iteration {iteration}: expected exactly one success and one no_match, got {:?}",
+                outcomes
+                    .iter()
+                    .map(|output| (output.success, output.reason.clone()))
+                    .collect::<Vec<_>>()
+            );
+
+            let final_content = fs::read_to_string(&file_path).unwrap();
+            let winner_count = ["WINNER-ONE", "WINNER-TWO"]
+                .iter()
+                .filter(|winner| final_content.contains(*winner))
+                .count();
+            assert_eq!(
+                winner_count, 1,
+                "iteration {iteration}: exactly one winner must survive in {final_content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_lock_reuses_one_mutex_per_canonical_path() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("src/shared.rs");
+        write_file(&file_path, b"fn main() {}\n");
+        let other_path = dir.path().join("src/other.rs");
+        write_file(&other_path, b"fn other() {}\n");
+
+        let direct = workspace_write_lock(&file_path);
+        let again = workspace_write_lock(&file_path);
+        assert!(
+            Arc::ptr_eq(&direct.mutex, &again.mutex),
+            "the same canonical path must resolve to the same lock"
+        );
+
+        let other = workspace_write_lock(&other_path);
+        assert!(
+            !Arc::ptr_eq(&direct.mutex, &other.mutex),
+            "distinct paths must resolve to distinct locks"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("src/linked.rs");
+            symlink(&file_path, &link).unwrap();
+            let via_link = workspace_write_lock(&link);
+            assert!(
+                Arc::ptr_eq(&direct.mutex, &via_link.mutex),
+                "a symlinked spelling of the same file must share its lock"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_lock_excludes_concurrent_threaded_holder() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("src/exclusive.rs");
+        write_file(&file_path, b"x\n");
+
+        let holder = workspace_write_lock(&file_path);
+        let guard = holder.lock();
+
+        // The probe thread runs its try_lock entirely before joining, so the
+        // attempt is guaranteed to happen while this thread still holds the
+        // mutex: a true result would prove exclusion is broken.
+        let probe_path = file_path.clone();
+        let acquired_while_held = std::thread::spawn(move || {
+            let probe = workspace_write_lock(&probe_path);
+            let acquired = probe.mutex.try_lock().is_ok();
+            acquired
+        })
+        .join()
+        .expect("probe thread panicked");
+        assert!(
+            !acquired_while_held,
+            "a second holder must not acquire the lock while it is held"
+        );
+
+        drop(guard);
+
+        let probe_path = file_path.clone();
+        let acquired_after_release = std::thread::spawn(move || {
+            let probe = workspace_write_lock(&probe_path);
+            let acquired = probe.mutex.try_lock().is_ok();
+            acquired
+        })
+        .join()
+        .expect("probe thread panicked");
+        assert!(
+            acquired_after_release,
+            "the lock must be acquirable once the holder releases it"
+        );
+    }
+
+    #[test]
+    fn workspace_write_lock_evicts_entries_when_unused() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("src/evict.rs");
+        write_file(&file_path, b"x\n");
+        let key = workspace_write_lock_key(&file_path);
+
+        {
+            let lock = workspace_write_lock(&file_path);
+            let _guard = lock.lock();
+            assert!(
+                lock_write_lock_registry().contains_key(&key),
+                "the entry must exist while the path is in use"
+            );
+        }
+        assert!(
+            !lock_write_lock_registry().contains_key(&key),
+            "the entry must be evicted once the last holder drops"
+        );
+
+        // A live handle keeps the entry even while the mutex is unlocked.
+        let lock = workspace_write_lock(&file_path);
+        assert!(lock_write_lock_registry().contains_key(&key));
+        drop(lock);
+        assert!(
+            !lock_write_lock_registry().contains_key(&key),
+            "the entry must be evicted when only the registry would hold it"
+        );
+
+        // A concurrent handle blocks eviction until it drops.
+        let first = workspace_write_lock(&file_path);
+        let second = workspace_write_lock(&file_path);
+        drop(first);
+        assert!(
+            lock_write_lock_registry().contains_key(&key),
+            "the entry must survive while another holder is alive"
+        );
+        drop(second);
+        assert!(
+            !lock_write_lock_registry().contains_key(&key),
+            "the entry must be evicted after the final holder drops"
+        );
     }
 
     #[tokio::test]
