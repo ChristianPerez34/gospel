@@ -190,6 +190,39 @@ describe("useSessionManager", () => {
       expect(result.current.messages).toHaveLength(2);
     });
 
+    it("lets llm-error own structured backend retry failures without a local duplicate", async () => {
+      mockAction();
+      const actionInvoke = vi.mocked(invoke).getMockImplementation()!;
+      const backendError = { code: "PROVIDER_ERROR", message: "Completion failed: backend down" };
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "complete_streaming") throw backendError;
+        return actionInvoke(cmd, args);
+      });
+      const onError = vi.fn();
+      const source = conversation();
+      const { result } = renderSessionManager({ initialSessions: [source], onError });
+      await act(async () => result.current.handleSessionSelect(source));
+      await act(async () => result.current.retryMessage("answer"));
+      const streamCall = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "complete_streaming");
+      const runId = (streamCall?.[1] as { runId?: string } | undefined)?.runId;
+      expect(runId).toBeTruthy();
+
+      await act(async () => {
+        triggerEvent("llm-error", {
+          runId,
+          code: backendError.code,
+          message: backendError.message,
+        });
+      });
+
+      const errorRows = result.current.messages.filter((message) => message.error);
+      expect(errorRows).toHaveLength(1);
+      expect(errorRows[0].error).toBe(backendError.message);
+      expect(
+        onError.mock.calls.some(([message]) => String(message).includes("Failed to retry"))
+      ).toBe(false);
+    });
+
     it("confirms before removing later turns and reuses the selected prompt", async () => {
       mockAction();
       const source = conversation();
@@ -1541,6 +1574,42 @@ describe("useSessionManager", () => {
       expect(invoke).not.toHaveBeenCalledWith("complete_streaming", expect.anything());
     });
 
+    it("lets llm-error own structured backend send failures instead of local send error state", async () => {
+      const backendError = { code: "PROVIDER_ERROR", message: "Completion failed: backend down" };
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "list_sessions") return [];
+        if (cmd === "complete_streaming") throw backendError;
+        return undefined;
+      });
+      const onError = vi.fn();
+      const source = makeSession({ backendCreated: true });
+      const { result } = renderSessionManager({ initialSessions: [source], onError });
+      await act(async () => result.current.handleSessionSelect(source));
+
+      await act(async () => {
+        await result.current.handleSend("hello");
+      });
+      const streamCall = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "complete_streaming");
+      const runId = (streamCall?.[1] as { runId?: string } | undefined)?.runId;
+      expect(runId).toBeTruthy();
+      expect(
+        onError.mock.calls.some(([message]) => String(message).includes("Failed to send"))
+      ).toBe(false);
+
+      await act(async () => {
+        triggerEvent("llm-error", {
+          runId,
+          code: backendError.code,
+          message: backendError.message,
+        });
+      });
+
+      const errorRows = result.current.messages.filter((message) => message.error);
+      expect(errorRows).toHaveLength(1);
+      expect(errorRows[0].error).toBe(backendError.message);
+      expect(result.current.status).toBe("error");
+    });
+
     it("invokes onError and sets status to error when startStream throws", async () => {
       vi.mocked(invoke).mockImplementation(async (cmd: string) => {
         if (cmd === "list_sessions") return [];
@@ -2040,13 +2109,19 @@ describe("useSessionManager", () => {
       expect(result.current.isStreaming).toBe(true);
       expect(result.current.activeSessionId).toBe("s-cancel-target");
 
+      const streamCall = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "complete_streaming");
+      const runId = (streamCall?.[1] as { runId?: string } | undefined)?.runId;
+      expect(runId).toBeTruthy();
+
       // Cancel the in-flight turn.
       await act(async () => {
         await result.current.cancelStream();
+        triggerEvent("llm-cancelled", { runId });
       });
 
       expect(invoke).toHaveBeenCalledWith("cancel_streaming", {
         sessionId: "s-cancel-target",
+        runId,
       });
       // Streaming is cleared; status returns to connected.
       expect(result.current.isStreaming).toBe(false);

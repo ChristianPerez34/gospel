@@ -30,6 +30,7 @@ use crate::approval_broker::{ApprovalBroker, ApprovalDecision, ApprovalOutcome};
 use crate::harness_profile::ActiveWorkspaceContext;
 use crate::llm::{LlmError, ReasoningPayload, ReasoningPhase, StreamCompletionResult, StreamEvent};
 use crate::text_utils::truncate_text_bytes;
+use crate::workspace_tools::{workspace_write_lock, write_atomic_replacement};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TOOL_RESULT_DISPLAY_BYTES: usize = 24 * 1024;
@@ -620,9 +621,23 @@ impl AcpSessionHandler for AcpTurnHandler {
                 .await
                 .map_err(|e| format!("Failed to create parent directory: {e}"))?;
         }
-        tokio::fs::write(&resolved, request.content.as_bytes())
-            .await
-            .map_err(|e| format!("Failed to write {}: {e}", request.path.display()))?;
+        // Replace atomically (temp file + rename + fsync) so a concurrent
+        // reader never observes a truncated file, and serialize against
+        // Gospel's other writers of the same path. An existing target is
+        // resolved fully so the rename writes through symlinks the way the
+        // previous truncate-in-place write did. The critical section is
+        // synchronous: no `.await` happens while the std mutex guard is held.
+        let write_target = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let write_lock = workspace_write_lock(&write_target);
+        let write_result = {
+            let _write_guard = write_lock.lock();
+            let permissions = std::fs::metadata(&write_target)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+                .map(|metadata| metadata.permissions());
+            write_atomic_replacement(&write_target, request.content.as_bytes(), permissions)
+        };
+        write_result.map_err(|e| format!("Failed to write {}: {e}", request.path.display()))?;
         self.state.lock().await.source_edit_succeeded = true;
         Ok(())
     }
@@ -1221,5 +1236,156 @@ pub async fn fork_acp_session(
             tracing::warn!("ACP session/fork failed for {acp_session_id}: {err}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::WriteTextFileRequest;
+
+    fn write_handler(workspace: &Path) -> Arc<AcpTurnHandler> {
+        let (event_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(AcpTurnHandler {
+            backend: super::super::AcpBackend::FactoryDroid,
+            workspace: Some(workspace.to_path_buf()),
+            source_edit_allowed: true,
+            approval_broker: None,
+            run_id: None,
+            state: Mutex::new(TurnTraceState::default()),
+            event_tx,
+        })
+    }
+
+    fn write_request(path: &str, content: &str) -> WriteTextFileRequest {
+        WriteTextFileRequest::new(SessionId::new("test-session"), path, content)
+    }
+
+    #[tokio::test]
+    async fn acp_write_text_file_writes_new_file_with_umask_default_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reference file with the process-default creation mode in the same
+        // directory, so the assertion is independent of the runner's umask.
+        std::fs::write(dir.path().join("reference.txt"), b"reference").unwrap();
+
+        let handler = write_handler(dir.path());
+        handler
+            .write_text_file(&write_request("created.txt", "fresh content"))
+            .await
+            .unwrap();
+
+        let created = dir.path().join("created.txt");
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "fresh content");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let created_mode = std::fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+            let reference_mode = std::fs::metadata(dir.path().join("reference.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                created_mode, reference_mode,
+                "a new file must keep umask-default permissions, not tempfile's 0600"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_write_text_file_preserves_preexisting_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("existing.txt");
+        std::fs::write(&file, b"original").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let handler = write_handler(dir.path());
+        handler
+            .write_text_file(&write_request("existing.txt", "rewritten"))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "rewritten");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "a pre-existing file's permissions must survive the atomic replacement"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_write_text_file_writes_through_symlink_to_workspace_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        std::fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+
+        let handler = write_handler(dir.path());
+        handler
+            .write_text_file(&write_request("link.txt", "rewritten"))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rewritten");
+        assert!(
+            std::fs::symlink_metadata(dir.path().join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink itself must survive an atomic write-through"
+        );
+    }
+
+    #[test]
+    fn acp_write_text_file_serializes_against_workspace_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shared.txt");
+        std::fs::write(&file, b"original").unwrap();
+
+        let canonical_target = std::fs::canonicalize(&file).unwrap();
+        let write_lock = crate::workspace_tools::workspace_write_lock(&canonical_target);
+        let guard = write_lock.lock();
+
+        let workspace = dir.path().to_path_buf();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let handler = write_handler(&workspace);
+                started_tx.send(()).unwrap();
+                let result = handler
+                    .write_text_file(&write_request("shared.txt", "rewritten"))
+                    .await;
+                done_tx.send(result).unwrap();
+            });
+        });
+
+        started_rx.recv().expect("writer thread did not start");
+        // Negative assertion is timing-based: a writer that ignored the lock
+        // finishes a small atomic write in milliseconds, so 150ms of silence
+        // is strong evidence it is blocked. A slow machine can only produce a
+        // false pass here, never a false failure.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "write completed while the workspace write lock was held"
+        );
+
+        drop(guard);
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("write did not complete after releasing the lock");
+        result.expect("write_text_file failed");
+        writer.join().expect("writer thread panicked");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "rewritten");
     }
 }
