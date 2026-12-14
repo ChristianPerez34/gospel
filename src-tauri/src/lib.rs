@@ -87,7 +87,7 @@ use shell_tools::{CommandApproval, CommandApprovalFuture, CommandApprovalRequest
 use skills::SkillSummary;
 use std::sync::LazyLock;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -132,11 +132,39 @@ pub struct ApprovalBrokerState {
     inner: Mutex<Option<Arc<ApprovalBroker>>>,
 }
 
-/// Tauri-managed state holding the in-flight streaming turn abort handles keyed
-/// by session id. Used by `cancel_streaming` to abort a runaway or user-stopped
-/// turn. A run that completes cleanly removes its own handle.
+/// A Session stays busy from registration through its last turn's persistence.
 pub struct StreamingRunHandles {
-    inner: Mutex<HashMap<String, (String, futures::future::AbortHandle)>>,
+    inner: Mutex<HashMap<String, VecDeque<Arc<StreamingRun>>>>,
+}
+
+struct StreamingRun {
+    abort: futures::future::AbortHandle,
+    ready: tokio::sync::Notify,
+}
+
+struct RunRegistration<'a> {
+    registry: &'a StreamingRunHandles,
+    session_id: &'a str,
+    run: Arc<StreamingRun>,
+}
+
+impl Drop for RunRegistration<'_> {
+    fn drop(&mut self) {
+        let mut handles = self.registry.lock();
+        let queue = handles
+            .get_mut(self.session_id)
+            .expect("registered session");
+        let index = queue
+            .iter()
+            .position(|run| Arc::ptr_eq(run, &self.run))
+            .expect("registered turn");
+        queue.remove(index);
+        if queue.is_empty() {
+            handles.remove(self.session_id);
+        } else if index == 0 {
+            queue[0].ready.notify_one();
+        }
+    }
 }
 
 impl StreamingRunHandles {
@@ -146,56 +174,79 @@ impl StreamingRunHandles {
         }
     }
 
-    /// Insert an abort handle for the given session id, replacing any prior
-    /// handle (which is aborted to avoid orphan tasks).
-    fn insert(&self, session_id: &str, run_id: &str, handle: futures::future::AbortHandle) {
-        if let Some((_, prev)) = self
-            .inner
-            .lock()
-            .expect("streaming handles poisoned")
-            .insert(session_id.to_string(), (run_id.to_string(), handle))
-        {
-            prev.abort();
+    // Recover a poisoned lock like the neighboring ACP registry does: the
+    // registry itself is only mutated in short non-panicking critical
+    // sections, so the map stays consistent even if a mutation closure
+    // panicked while holding it. Panicking here instead would turn a
+    // RAII drop during unwinding into a process abort.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, VecDeque<Arc<StreamingRun>>>> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn register<'a>(
+        &'a self,
+        session_id: &'a str,
+        abort: futures::future::AbortHandle,
+    ) -> RunRegistration<'a> {
+        let run = Arc::new(StreamingRun {
+            abort,
+            ready: tokio::sync::Notify::new(),
+        });
+        let mut handles = self.lock();
+        let queue = handles.entry(session_id.to_owned()).or_default();
+        if let Some(previous) = queue.back() {
+            previous.abort.abort();
+        } else {
+            run.ready.notify_one();
+        }
+        queue.push_back(Arc::clone(&run));
+        RunRegistration {
+            registry: self,
+            session_id,
+            run,
         }
     }
 
-    /// Remove and abort the handle for the given session id. Idempotent: returns
-    /// silently if no handle is registered.
     fn cancel(&self, session_id: &str) {
-        if let Some((_, handle)) = self
-            .inner
-            .lock()
-            .expect("streaming handles poisoned")
-            .remove(session_id)
-        {
-            handle.abort();
+        let handles = self.lock();
+        if let Some(run) = handles.get(session_id).and_then(|queue| queue.back()) {
+            run.abort.abort();
         }
     }
 
-    /// Remove the handle only if it still belongs to the completing run.
-    fn remove_if_run_matches(&self, session_id: &str, run_id: &str) {
-        let mut handles = self.inner.lock().expect("streaming handles poisoned");
-        if handles
-            .get(session_id)
-            .is_some_and(|(stored_run_id, _)| stored_run_id == run_id)
-        {
-            handles.remove(session_id);
-        }
+    async fn run_turn<T>(
+        &self,
+        session_id: Option<&str>,
+        turn: impl std::future::Future<Output = T>,
+        on_cancel: impl FnOnce() -> T,
+    ) -> T {
+        let Some(sid) = session_id else {
+            return turn.await;
+        };
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        let guard = self.register(sid, abort);
+        // Even a cancelled successor must record its stop after its predecessor.
+        guard.run.ready.notified().await;
+        let result = futures::future::Abortable::new(turn, registration).await;
+        result.unwrap_or_else(|_| on_cancel())
     }
 
-    /// Refuse if any of `session_ids` has an in-flight turn; otherwise run
-    /// `mutate` while holding the handle lock.
+    /// Refuse if any of `session_ids` has a pending or settling turn;
+    /// otherwise run `mutate` while holding the handle lock.
     ///
-    /// `complete_streaming` registers a turn's handle before the turn first
-    /// reads its session, so holding the lock across the check and the
-    /// mutation means a turn either registers first (and we refuse) or starts
-    /// after the mutation (and sees the session already gone).
+    /// A session key covers its whole FIFO: from registration, through a
+    /// cancellation signal, until the last turn's cancellation save has
+    /// settled and its registration drops. `complete_streaming` registers a
+    /// turn before the turn first reads its session, so holding the lock
+    /// across the check and the mutation means a turn either registers first
+    /// (and we refuse) or starts after the mutation (and sees the session
+    /// already gone).
     fn mutate_if_idle<'a, T>(
         &self,
         session_ids: impl IntoIterator<Item = &'a str>,
         mutate: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let handles = self.inner.lock().expect("streaming handles poisoned");
+        let handles = self.lock();
         if session_ids
             .into_iter()
             .any(|session_id| handles.contains_key(session_id))
@@ -209,11 +260,11 @@ impl StreamingRunHandles {
         result
     }
 
-    /// Run `mutate` with the ids of sessions that have an in-flight turn,
-    /// holding the handle lock so no new turn registers until it returns. See
-    /// `mutate_if_idle` for why holding the lock closes the race.
+    /// Run `mutate` with the ids of sessions that have a pending or settling
+    /// turn, holding the handle lock so no new turn registers until it
+    /// returns. See `mutate_if_idle` for why holding the lock closes the race.
     fn mutate_excluding_in_flight<T>(&self, mutate: impl FnOnce(&HashSet<String>) -> T) -> T {
-        let handles = self.inner.lock().expect("streaming handles poisoned");
+        let handles = self.lock();
         let in_flight: HashSet<String> = handles.keys().cloned().collect();
         let result = mutate(&in_flight);
         drop(handles);
@@ -1673,10 +1724,6 @@ async fn complete_streaming(
     delegated_agent: Option<session_turn::DelegatedAgentRequest>,
     run_id: String,
 ) -> Result<String, llm::LlmErrorDto> {
-    if providers::is_acp_provider(&provider) && !acp::is_credentialed_sync(&provider) {
-        let _ = acp::probe_auth_status(&provider).await;
-    }
-
     let (delegate_provider, delegate_model, delegate_api_key) =
         resolve_delegate_completion_config(app_config.inner(), &provider, &model);
 
@@ -1689,16 +1736,13 @@ async fn complete_streaming(
         agent_cache: agent_cache.inner(),
     };
 
-    // Cancellation is provided by the `Abortable`/`AbortHandle` pair. When a
-    // session id is present, register the handle so cancel can find it;
-    // local-only turns cannot be cancelled but still run to completion. The
-    // command awaits `abortable.await`; it does not return while a turn runs
-    // independently (errors surface via `llm-error` events regardless).
+    // Local-only turns have no session registration.
     let session_key = session_id.clone();
     let cancelled_run_id = run_id.clone();
     let cancel_prompt = prompt.clone();
+    let probe_provider = provider.clone();
     let memory = session_turn::NoOpMemory;
-    let turn_future = session_turn::run_streaming_turn(
+    let inner_turn = session_turn::run_streaming_turn(
         session_turn::StreamingTurnDependencies {
             store: session_store_state.store.as_ref(),
             workspace: &adapters,
@@ -1727,37 +1771,135 @@ async fn complete_streaming(
         },
     );
 
-    let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
-    if let Some(sid) = &session_key {
-        streaming_handles.insert(sid, &cancelled_run_id, abort_handle);
-    }
-
-    let abortable = futures::future::Abortable::new(turn_future, abort_registration);
-    let result = abortable.await;
-
-    if let Some(sid) = &session_key {
-        streaming_handles.remove_if_run_matches(sid, &cancelled_run_id);
-    }
-
-    match result {
-        Ok(turn_result) => turn_result,
-        // Cancellation is already finalized in the UI by the frontend, but the
-        // database still needs the controlled-stop row: the aborted future
-        // dropped its own persistence. Resolve the original invoke successfully
-        // so its caller cannot overwrite the restored connected state with a
-        // generic command error.
-        Err(_) => {
-            if let (Some(sid), Some(store)) = (&session_key, session_store_state.store.as_ref()) {
-                persist_cancelled_turn(store, sid, &cancel_prompt);
-            }
-            Ok(cancelled_run_id)
+    // The probe only refreshes a credential cache and its result is
+    // discarded, so it runs inside the registered turn: before registration
+    // it only widened the window in which cancel_streaming could not find
+    // the run. Preemption never goes through cancel_streaming, so an aborted
+    // turn must tear down its own ACP subprocess here; for a user Stop the
+    // registry entry is already gone and this is a no-op.
+    let acp_runs = Arc::clone(&*app.state::<Arc<acp::turn::AcpRunRegistry>>());
+    let turn_future = async move {
+        if providers::is_acp_provider(&probe_provider)
+            && !acp::is_credentialed_sync(&probe_provider)
+        {
+            let _ = acp::probe_auth_status(&probe_provider).await;
         }
-    }
+        inner_turn.await
+    };
+
+    streaming_handles
+        .run_turn(session_key.as_deref(), turn_future, || {
+            if let Some(sid) = &session_key {
+                acp_runs.cancel_session(sid);
+                if let Some(store) = session_store_state.store.as_ref() {
+                    persist_cancelled_turn(store, sid, &cancel_prompt);
+                }
+            }
+            // The UI finalizes cancellation; don't turn it into a command error.
+            Ok(cancelled_run_id)
+        })
+        .await
 }
 
 #[cfg(test)]
 mod cancelled_turn_persistence_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn archive_cannot_overtake_cancelled_turn_persistence() {
+        let store = SessionStore::in_memory_for_test().unwrap();
+        let session = store
+            .create_session("Stop", "openai", "gpt-4", None)
+            .unwrap();
+        let sid = session.id.as_str();
+        store.activate_draft_if_needed(sid).unwrap();
+        let handles = StreamingRunHandles::new();
+        let archive = || {
+            handles.mutate_if_idle([sid], || {
+                store.archive_session(sid).map_err(|e| e.to_string())
+            })
+        };
+        let mut turn =
+            Box::pin(
+                handles.run_turn(Some(sid), futures::future::pending::<()>(), || {
+                    assert!(archive().unwrap_err().contains("in-flight turn"));
+                    persist_cancelled_turn(&store, sid, "keep this prompt");
+                }),
+            );
+        assert!(futures::poll!(&mut turn).is_pending());
+        handles.cancel(sid);
+        handles.cancel(sid);
+        assert!(archive().unwrap_err().contains("in-flight turn"));
+        assert!(futures::poll!(&mut turn).is_ready());
+        archive().unwrap();
+        let saved = store.get_archived_session(sid).unwrap().unwrap();
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&saved.display_transcript).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["content"], "keep this prompt");
+        assert_eq!(entries[1]["controlled_stop"], true);
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_stops_in_order_without_blocking_other_sessions() {
+        let handles = StreamingRunHandles::new();
+        let store = SessionStore::in_memory_for_test().unwrap();
+        let session = store
+            .create_session("Replacing", "openai", "gpt-4", None)
+            .unwrap();
+        let sid = session.id.as_str();
+        let pending = |prompt: &'static str| {
+            let store = &store;
+            Box::pin(
+                handles.run_turn(Some(sid), futures::future::pending::<()>(), move || {
+                    persist_cancelled_turn(store, sid, prompt);
+                }),
+            )
+        };
+        let mut first = pending("first");
+        let mut second = pending("second");
+        let mut third = Box::pin(handles.run_turn(
+            Some(sid),
+            async {
+                let detail = store.get_session(sid).unwrap().unwrap();
+                let entries: Vec<serde_json::Value> =
+                    serde_json::from_str(&detail.display_transcript).unwrap();
+                assert_eq!(entries.len(), 4);
+                assert_eq!(entries[0]["content"], "first");
+                assert_eq!(entries[2]["content"], "second");
+            },
+            || panic!("latest run was aborted"),
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        let mut other = Box::pin(handles.run_turn(Some("other"), async {}, || unreachable!()));
+        assert!(futures::poll!(&mut other).is_ready());
+        assert!(futures::poll!(&mut first).is_ready());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut second).is_ready());
+        assert!(futures::poll!(&mut third).is_ready());
+        handles.mutate_if_idle([sid], || Ok(())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_waiter_does_not_release_the_next_run_early() {
+        let handles = StreamingRunHandles::new();
+        let pending =
+            || Box::pin(handles.run_turn(Some("s"), futures::future::pending::<()>(), || {}));
+        let mut first = pending();
+        let mut second = pending();
+        let mut last = Box::pin(handles.run_turn(Some("s"), async {}, || unreachable!()));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut last).is_pending());
+        drop(second);
+        assert!(futures::poll!(&mut last).is_pending());
+        drop(first);
+        assert!(futures::poll!(&mut last).is_ready());
+        handles.mutate_if_idle(["s"], || Ok(())).unwrap();
+    }
 
     #[test]
     fn cancelled_turn_is_persisted_as_controlled_stop() {
@@ -4231,81 +4373,90 @@ mod streaming_run_handles_tests {
     }
 
     #[test]
-    fn remove_if_run_matches_with_no_in_flight_handle_is_idempotent() {
-        let handles = StreamingRunHandles::new();
-        handles.remove_if_run_matches("never-streamed", "run-1");
-        assert!(handles.inner.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn insert_then_cancel_aborts_and_clears() {
+    fn dropping_the_only_registration_clears_the_session() {
         let handles = StreamingRunHandles::new();
         let (abort_handle, _reg) = futures::future::AbortHandle::new_pair();
         let probe = abort_handle.clone();
-        handles.insert("session-1", "run-1", abort_handle);
+        let guard = handles.register("session-1", abort_handle);
         assert!(handles.inner.lock().unwrap().contains_key("session-1"));
-        handles.cancel("session-1");
-        assert!(!handles.inner.lock().unwrap().contains_key("session-1"));
-        assert!(probe.is_aborted());
-    }
 
-    #[test]
-    fn completing_run_removes_its_handle_without_aborting_it() {
-        let handles = StreamingRunHandles::new();
-        let (abort_handle, _reg) = futures::future::AbortHandle::new_pair();
-        let probe = abort_handle.clone();
-        handles.insert("session-1", "run-1", abort_handle);
-
-        // The completing run removes its own registration; it is not aborted.
-        handles.remove_if_run_matches("session-1", "run-1");
+        // A run that completes without cancellation is not aborted.
+        drop(guard);
         assert!(handles.inner.lock().unwrap().is_empty());
         assert!(!probe.is_aborted());
-
-        // A stale completion neither removes nor aborts the newer run.
-        let (old_handle, _old_reg) = futures::future::AbortHandle::new_pair();
-        let old_probe = old_handle.clone();
-        handles.insert("session-1", "run-1", old_handle);
-        let (new_handle, _new_reg) = futures::future::AbortHandle::new_pair();
-        let new_probe = new_handle.clone();
-        handles.insert("session-1", "run-2", new_handle);
-        handles.remove_if_run_matches("session-1", "run-1");
-        assert_eq!(
-            handles.inner.lock().unwrap().get("session-1").unwrap().0,
-            "run-2"
-        );
-        assert!(old_probe.is_aborted());
-        assert!(!new_probe.is_aborted());
     }
 
     #[test]
-    fn older_run_cleanup_retains_newer_handle() {
+    fn cancel_signals_but_stays_in_flight_until_the_registration_drops() {
+        let handles = StreamingRunHandles::new();
+        let (abort_handle, _reg) = futures::future::AbortHandle::new_pair();
+        let probe = abort_handle.clone();
+        let guard = handles.register("session-1", abort_handle);
+
+        handles.cancel("session-1");
+        // The cancellation signal fires, but the key still covers the
+        // session while its stop is settling.
+        assert!(probe.is_aborted());
+        assert!(handles.inner.lock().unwrap().contains_key("session-1"));
+        assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_err());
+
+        // A duplicate cancel neither errors nor releases the session early.
+        handles.cancel("session-1");
+        assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_err());
+
+        drop(guard);
+        assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn replacement_aborts_the_old_run_whose_cleanup_retains_the_newer() {
         let handles = StreamingRunHandles::new();
         let (old_handle, old_registration) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-1", old_handle);
+        let old_probe = old_handle.clone();
+        let old_guard = handles.register("session-1", old_handle);
 
         let (new_handle, _new_registration) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-2", new_handle);
-        handles.remove_if_run_matches("session-1", "run-1");
+        let new_probe = new_handle.clone();
+        let new_guard = handles.register("session-1", new_handle);
 
-        assert_eq!(
-            handles.inner.lock().unwrap().get("session-1").unwrap().0,
-            "run-2"
-        );
+        // Registering the replacement aborts the previous run but keeps its
+        // queue entry until its own registration drops.
+        assert!(old_probe.is_aborted());
+        assert!(!new_probe.is_aborted());
         assert!(futures::executor::block_on(futures::future::Abortable::new(
             futures::future::pending::<()>(),
             old_registration,
         ))
         .is_err());
 
-        handles.remove_if_run_matches("session-1", "run-2");
-        assert!(!handles.inner.lock().unwrap().contains_key("session-1"));
+        // The stale run's completion neither removes nor aborts the newer run.
+        drop(old_guard);
+        assert!(handles.inner.lock().unwrap().contains_key("session-1"));
+        assert!(!new_probe.is_aborted());
+
+        drop(new_guard);
+        assert!(handles.inner.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn registrations_on_one_session_do_not_affect_another() {
+        let handles = StreamingRunHandles::new();
+        let (handle_1, _reg_1) = futures::future::AbortHandle::new_pair();
+        let (handle_2, _reg_2) = futures::future::AbortHandle::new_pair();
+        let probe_2 = handle_2.clone();
+        let guard_1 = handles.register("session-1", handle_1);
+        let _guard_2 = handles.register("session-2", handle_2);
+        handles.cancel("session-1");
+        assert!(!probe_2.is_aborted());
+        drop(guard_1);
+        assert!(handles.inner.lock().unwrap().contains_key("session-2"));
     }
 
     #[test]
     fn mutate_if_idle_refuses_in_flight_sessions_without_mutating() {
         let handles = StreamingRunHandles::new();
         let (handle, _reg) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-1", handle);
+        let guard = handles.register("session-1", handle);
 
         let mut mutated = false;
         let err = handles
@@ -4320,7 +4471,7 @@ mod streaming_run_handles_tests {
         let result = handles.mutate_if_idle(["session-2"], || Ok("archived"));
         assert_eq!(result.unwrap(), "archived");
 
-        handles.cancel("session-1");
+        drop(guard);
         assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_ok());
     }
 
@@ -4346,10 +4497,18 @@ mod streaming_run_handles_tests {
 
         let (handle_1, _reg_1) = futures::future::AbortHandle::new_pair();
         let (handle_2, _reg_2) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-1", handle_1);
-        handles.insert("session-2", "run-2", handle_2);
+        let guard_1 = handles.register("session-1", handle_1);
+        let _guard_2 = handles.register("session-2", handle_2);
+        // A cancelled turn is still excluded while its registration lives.
         handles.cancel("session-1");
 
+        let in_flight = handles.mutate_excluding_in_flight(|in_flight| in_flight.clone());
+        assert_eq!(
+            in_flight,
+            HashSet::from(["session-1".to_string(), "session-2".to_string()])
+        );
+
+        drop(guard_1);
         let in_flight = handles.mutate_excluding_in_flight(|in_flight| in_flight.clone());
         assert_eq!(in_flight, HashSet::from(["session-2".to_string()]));
     }
