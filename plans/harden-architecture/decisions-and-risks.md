@@ -204,3 +204,51 @@ Net diff (uncommitted): 7 files +1,227/-505 — `lib.rs` +389-ish including regi
 4. **Wave-1 residuals unchanged:** ~250 ms ACP graceful-teardown overlap; settlement = write attempt not durability; execution-time workspace binding; global mutation lock breadth.
 
 **Stop:** Wave 2 closed. Awaiting human review of this log — especially the behavior-contract change and pre-stream persistence question — before any further wave. Next by rank would be #2 (concurrent workspace file edits) or #4.
+
+# Wave 3 — concurrent workspace file edits (hotspot #2)
+
+2026-12-14, branch `harden/wave-3-workspace-writes` in sibling worktree `gospel-architecture-w3`, based on `7ca4978` (wave 1 + wave 2 merged content). Strict rank order. Scope: concurrent edits of one workspace file by overlapping sessions must both survive or report conflict — preserving ADR-0006 exact-replacement semantics, permissions, and all path guards. Wave closed; nothing merged.
+
+## Confirmed bugs fixed
+
+**1. Concurrent `source_edit` calls silently lost whole-file content.** Across sessions there was zero write coordination: two calls interleaved read→replace→persist; atomic rename kept the file consistent but last-writer-wins discarded the loser's entire replacement — including regions neither party contested. Red evidence: `source_edit_concurrent_non_overlapping_edits_both_survive` (60 iterations, barrier-aligned threads, distinct anchors) lost one edit in **60/60 iterations** pre-fix, 0 post-fix. Root fix: a process-wide per-canonical-path lock registry (`workspace_tools.rs`), mirroring the `StreamingRunHandles` idiom with poison recovery and eviction; the full read→match→write is one critical section. Non-overlapping edits now both survive; overlapping concurrent edits surface as the existing `no_match` soft conflict (pinned deterministically).
+
+**2. ACP `write_text_file` was a non-atomic truncate-in-place overwrite** — torn writes on crash, no fsync, no permission preservation — and bypassed any coordination with `source_edit` on the same path. Now shares the per-path lock and writes through `write_atomic_replacement` (atomic temp+rename+fsync, mode preservation for existing files, umask-faithful `0o666` for new files, write-through-symlink preserved for valid links).
+
+**3. `write_harness_file` hand-rolled its atomic write with a predictable temp name (adversarial review, medium).** `.{file}.tmp.{pid}.{counter}` via `File::create` follows planted symlinks — a local actor could redirect the write — and it never preserved existing file modes. Fixed in-wave by delegating to the shared helper; ~40 lines of dead machinery removed.
+
+## Formal model
+
+None added — documented decision: mutual exclusion over a single primitive is below the modeling cutoff, and no existing spec covers these protocols. Bounded stress + deterministic ordering tests carry the evidence instead.
+
+## Adversarial review dispositions
+
+| Finding | Disposition |
+|---|---|
+| Harness-write duplication/symlink plant | **Fixed in-wave** (bug 3). |
+| Case-insensitive filesystems: two case spellings of a not-yet-existing file produce different lock keys; same for hardlinked paths | **Logged.** Real but bounded: trigger requires differing spellings of one file, consequence is a lost update not a tear (rename atomicity), and closing it needs filesystem-dependent case normalization + inode keying. Documented as a known limit of the advisory mechanism. |
+| Dangling-symlink write-through: rename now replaces the dangling link itself rather than creating its target | **Logged, arguably safer.** The old behavior could create files outside the workspace; the claim wording corrected, behavior kept. |
+| Blocking `std::Mutex` inside async tool bodies stalls a worker thread during the critical section | **Accepted.** Deadlock-safe (no awaits, no nesting while held), matches the codebase's blocking-`std::fs`-in-async precedent; `spawn_blocking` plumbing not justified. |
+| canonicalize→lock TOCTOU vs external actors; NAME_MAX temp-prefix edge; new tempfile error text in ACP path | **Logged.** Advisory intra-Gospel coordination is the documented scope; error text verified unparsed upstream. |
+
+The review independently verified: critical-section coverage, registry hygiene (eviction race sound, poison recovery, drop ordering), atomic-write correctness (same-dir temp, fsync ordering, unix mode handling), no contract drift in soft-failure shapes, and test determinism.
+
+## Structural notes
+
+Net diff (uncommitted): `workspace_tools.rs` and `acp/turn.rs` only, roughly +520/-50 — lock registry + RAII handle, three choke points wired, shared atomic-write helper, 9 new tests. No new dependencies (`tempfile` already present), no IPC changes, no contract changes. Out-of-scope documented limits: shell/git/MCP writes, human editors, other processes — advisory intra-Gospel coordination only.
+
+## Verification log (wave 3)
+
+| Command | Result |
+|---|---|
+| RED: concurrent non-overlapping edits | 60/60 iterations lost one edit pre-fix; 0 post-fix, stable across 3 re-runs |
+| `cargo test --locked` full | **916 passed, 0 failed** (915 lib + 1 integration) — rerun 915/915 after review fix |
+| `bun run test` | 558/558 in 43 files — unchanged frontend |
+| `bun run clippy` / rustfmt | clean / clean |
+| `spock spec/` | 8/8 (unchanged models) |
+| agent-contracts / version:check | PASS / verified |
+| typecheck / format:check | same pre-existing HEAD failures only, nothing new |
+
+**Deferred item carried:** the review flagged a pre-existing gap (not wave-3): ACP `validate_existing_ancestors` checks ancestors only — a leaf symlink pointing outside the workspace escapes containment on write-through. Candidate for a future wave; logged for sign-off.
+
+**Stop:** Wave 3 closed. Next by rank: #4 (Retry/Fork across paginated histories).
