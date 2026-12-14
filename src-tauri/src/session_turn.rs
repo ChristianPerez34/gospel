@@ -375,6 +375,23 @@ pub async fn run_streaming_turn(
     deps: StreamingTurnDependencies<'_>,
     request: StreamingTurnRequest,
 ) -> Result<String, llm::LlmErrorDto> {
+    let events = deps.events;
+    let error_run_id = request.run_id.clone();
+    match run_streaming_turn_inner(deps, request).await {
+        Ok(run_id) => Ok(run_id),
+        Err(error) => {
+            // Every terminal failure takes this one exit, whether validation
+            // failed before the stream or the provider failed mid-stream.
+            events.emit_error(&error_run_id, &error);
+            Err(error.to_dto())
+        }
+    }
+}
+
+async fn run_streaming_turn_inner(
+    deps: StreamingTurnDependencies<'_>,
+    request: StreamingTurnRequest,
+) -> Result<String, LlmError> {
     let active_workspace = deps.workspace.active_workspace_selection();
     let workspace_resolution =
         resolve_streaming_active_workspace(deps.workspace, active_workspace).await;
@@ -389,17 +406,14 @@ pub async fn run_streaming_turn(
             .unwrap_or_else(|| "<none>".to_string())
     );
 
-    let api_key = deps
-        .credentials
-        .api_key(&request.provider)
-        .map_err(|error| error.to_dto())?;
+    let api_key = deps.credentials.api_key(&request.provider)?;
 
     if let Some(sid) = &request.session_id {
         if let Err(e) = deps
             .sessions
             .validate_workspace_binding(sid, workspace_resolution.workspace_id.as_deref())
         {
-            return Err(LlmError::ProviderError(e.to_string()).to_dto());
+            return Err(LlmError::ProviderError(e.to_string()));
         }
     }
     let resolved_model_variant = ModelRegistry::resolve_model_variant(
@@ -415,7 +429,7 @@ pub async fn run_streaming_turn(
                 &request.model,
                 resolved_model_variant.variant.as_deref(),
             )
-            .map_err(|e| LlmError::ProviderError(e).to_dto())?;
+            .map_err(LlmError::ProviderError)?;
     }
 
     let chat_history = request
@@ -434,8 +448,7 @@ pub async fn run_streaming_turn(
             if workspace_path.is_none() {
                 return Err(LlmError::ProviderError(
                     "custom agents require an active workspace".to_string(),
-                )
-                .to_dto());
+                ));
             }
             let agents = deps.agents.load_agents(workspace_path.as_deref());
             Some(
@@ -446,7 +459,6 @@ pub async fn run_streaming_turn(
                         LlmError::ProviderError(format!(
                             "agent '{name}' was not found in .agents/agents"
                         ))
-                        .to_dto()
                     })?,
             )
         }
@@ -511,15 +523,12 @@ pub async fn run_streaming_turn(
                     let agent_api_key = if agent_provider == request.provider {
                         api_key.clone()
                     } else {
-                        deps.credentials
-                            .api_key(&agent_provider)
-                            .map_err(|error| error.to_dto())?
+                        deps.credentials.api_key(&agent_provider)?
                     };
                     let Some(workspace_path) = workspace_path.as_ref() else {
                         return Err(LlmError::ProviderError(
                             "delegated agents require an active workspace".to_string(),
-                        )
-                        .to_dto());
+                        ));
                     };
                     let workspace = ActiveWorkspaceContext {
                         workspace_path: workspace_path.clone(),
@@ -544,9 +553,7 @@ pub async fn run_streaming_turn(
                     );
                     let report = match agent.orchestration {
                         Some(orchestration) => {
-                            let (worker_provider, worker_model) = match agent
-                                .worker_model
-                                .as_ref()
+                            let (worker_provider, worker_model) = match agent.worker_model.as_ref()
                             {
                                 Some(model) => (
                                     model.provider(&agent_provider).to_string(),
@@ -559,9 +566,7 @@ pub async fn run_streaming_turn(
                             } else if worker_provider == agent_provider {
                                 agent_api_key.clone()
                             } else {
-                                deps.credentials
-                                    .api_key(&worker_provider)
-                                    .map_err(|error| error.to_dto())?
+                                deps.credentials.api_key(&worker_provider)?
                             };
                             let on_event = |event: SessionTurnEvent| {
                                 deps.events.emit_stream_event(
@@ -797,8 +802,7 @@ pub async fn run_streaming_turn(
                     }
                 }
             }
-            deps.events.emit_error(&run_id, &e);
-            Err(e.to_dto())
+            Err(e)
         }
     }
 }
@@ -1480,6 +1484,9 @@ mod tests {
         active_workspace: Option<ActiveWorkspaceSelection>,
         validate_result: Mutex<Result<(), String>>,
         api_key: String,
+        api_key_failures: Vec<String>,
+        workspace_binding_error: Option<String>,
+        model_update_error: Option<String>,
         validated_bindings: Mutex<Vec<(String, Option<String>)>>,
         unresolved_notes: Vec<SessionNote>,
         skills: Vec<Skill>,
@@ -1509,6 +1516,9 @@ mod tests {
                 }),
                 validate_result: Mutex::new(Ok(())),
                 api_key: "api-key".to_string(),
+                api_key_failures: Vec::new(),
+                workspace_binding_error: None,
+                model_update_error: None,
                 validated_bindings: Mutex::new(Vec::new()),
                 unresolved_notes: Vec::new(),
                 skills: Vec::new(),
@@ -1586,7 +1596,14 @@ mod tests {
     }
 
     impl SessionTurnCredentials for FakeSessionTurnAdapters {
-        fn api_key(&self, _provider: &str) -> Result<String, LlmError> {
+        fn api_key(&self, provider: &str) -> Result<String, LlmError> {
+            if self
+                .api_key_failures
+                .iter()
+                .any(|failing| failing == provider)
+            {
+                return Err(LlmError::ApiKeyMissing);
+            }
             Ok(self.api_key.clone())
         }
     }
@@ -1601,6 +1618,9 @@ mod tests {
                 session_id.to_string(),
                 active_workspace_id.map(str::to_string),
             ));
+            if let Some(error) = &self.workspace_binding_error {
+                return Err(error.clone());
+            }
             Ok(())
         }
 
@@ -1621,6 +1641,9 @@ mod tests {
                 model.to_string(),
                 variant.map(str::to_string),
             ));
+            if let Some(error) = &self.model_update_error {
+                return Err(error.clone());
+            }
             Ok(())
         }
     }
@@ -3385,6 +3408,159 @@ mod tests {
             delegate_model: "gpt-4o-mini".to_string(),
             delegate_api_key: "api-key".to_string(),
         }
+    }
+
+    fn agent_definition(name: &str) -> AgentDefinition {
+        AgentDefinition {
+            name: name.to_string(),
+            description: "test agent".to_string(),
+            source: crate::agents::AgentSource::Workspace,
+            body: "test instructions".to_string(),
+            tools: Vec::new(),
+            skills: Vec::new(),
+            model: None,
+            worker_model: None,
+            orchestration: None,
+            max_turns: crate::agents::DEFAULT_MAX_TURNS,
+            deadline: None,
+            network: false,
+        }
+    }
+
+    fn detailed_model(provider: &str, model: &str) -> crate::agents::AgentModelRef {
+        crate::agents::AgentModelRef::Detailed {
+            provider: Some(provider.to_string()),
+            model: model.to_string(),
+        }
+    }
+
+    fn pre_stream_adapters() -> FakeSessionTurnAdapters {
+        FakeSessionTurnAdapters::with_stream_result(Ok(successful_history_turn("unused", "unused")))
+    }
+
+    async fn expect_pre_stream_error(
+        adapters: &FakeSessionTurnAdapters,
+        request: StreamingTurnRequest,
+        expected_code: &str,
+    ) {
+        let run_id = request.run_id.clone();
+        let err = run_streaming_turn(adapters.deps(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, expected_code);
+        assert_eq!(
+            *adapters.emitted_errors.lock().unwrap(),
+            vec![(run_id, expected_code.to_string())]
+        );
+        assert!(adapters.stream_requests.lock().unwrap().is_empty());
+        assert!(adapters.error_traces.lock().unwrap().is_empty());
+        assert!(adapters.done_responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pre_stream_api_key_failure_emits_one_run_keyed_error() {
+        let mut adapters = pre_stream_adapters();
+        adapters.api_key_failures.push("openai".to_string());
+
+        expect_pre_stream_error(
+            &adapters,
+            streaming_request("run-no-api-key", "hello", Some("session-1")),
+            "API_KEY_MISSING",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pre_stream_workspace_binding_failure_emits_one_run_keyed_error() {
+        let mut adapters = pre_stream_adapters();
+        adapters.workspace_binding_error = Some("workspace binding mismatch".to_string());
+
+        expect_pre_stream_error(
+            &adapters,
+            streaming_request("run-bad-binding", "hello", Some("session-1")),
+            "PROVIDER_ERROR",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pre_stream_model_update_failure_emits_one_run_keyed_error() {
+        let mut adapters = pre_stream_adapters();
+        adapters.model_update_error = Some("model selection unavailable".to_string());
+
+        expect_pre_stream_error(
+            &adapters,
+            streaming_request("run-model-update", "hello", Some("session-1")),
+            "PROVIDER_ERROR",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pre_stream_custom_agent_without_workspace_emits_one_run_keyed_error() {
+        let mut adapters = pre_stream_adapters();
+        adapters.active_workspace = None;
+        let mut request = streaming_request("run-agent-no-workspace", "hello", Some("session-1"));
+        request.agent_id = Some("reviewer".to_string());
+
+        expect_pre_stream_error(&adapters, request, "PROVIDER_ERROR").await;
+    }
+
+    #[tokio::test]
+    async fn pre_stream_missing_agent_emits_one_run_keyed_error() {
+        let adapters = pre_stream_adapters();
+        let mut request = streaming_request("run-missing-agent", "hello", Some("session-1"));
+        request.agent_id = Some("missing".to_string());
+
+        expect_pre_stream_error(&adapters, request, "PROVIDER_ERROR").await;
+    }
+
+    #[tokio::test]
+    async fn pre_stream_delegate_key_failure_emits_one_run_keyed_error() {
+        let mut adapters = pre_stream_adapters();
+        let mut agent = agent_definition("reviewer");
+        agent.model = Some(detailed_model("anthropic", "claude-test"));
+        adapters.agents = vec![agent];
+        adapters.api_key_failures.push("anthropic".to_string());
+        let mut request = streaming_request("run-delegate-key", "hello", Some("session-1"));
+        request.delegated_agent = Some(DelegatedAgentRequest {
+            name: "reviewer".to_string(),
+            task: "inspect it".to_string(),
+        });
+
+        expect_pre_stream_error(&adapters, request, "API_KEY_MISSING").await;
+    }
+
+    #[tokio::test]
+    async fn pre_stream_delegation_without_workspace_emits_one_run_keyed_error() {
+        let mut adapters = pre_stream_adapters();
+        adapters.active_workspace = None;
+        adapters.agents = vec![agent_definition("reviewer")];
+        let mut request =
+            streaming_request("run-delegate-no-workspace", "hello", Some("session-1"));
+        request.delegated_agent = Some(DelegatedAgentRequest {
+            name: "reviewer".to_string(),
+            task: "inspect it".to_string(),
+        });
+
+        expect_pre_stream_error(&adapters, request, "PROVIDER_ERROR").await;
+    }
+
+    #[tokio::test]
+    async fn pre_stream_worker_key_failure_emits_one_run_keyed_error() {
+        let mut adapters = pre_stream_adapters();
+        let mut agent = agent_definition("sweeper");
+        agent.orchestration = Some(AgentOrchestration::Sweep);
+        agent.worker_model = Some(detailed_model("anthropic", "claude-worker"));
+        adapters.agents = vec![agent];
+        adapters.api_key_failures.push("anthropic".to_string());
+        let mut request = streaming_request("run-worker-key", "hello", Some("session-1"));
+        request.delegated_agent = Some(DelegatedAgentRequest {
+            name: "sweeper".to_string(),
+            task: "inspect it".to_string(),
+        });
+
+        expect_pre_stream_error(&adapters, request, "API_KEY_MISSING").await;
     }
 
     #[tokio::test]

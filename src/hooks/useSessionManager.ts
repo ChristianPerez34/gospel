@@ -17,7 +17,11 @@ import type {
   Session,
   TurnBlock,
 } from "../types";
-import { type ModelVariantWarningPayload, useChatStream } from "./useChatStream";
+import {
+  isBackendStreamError,
+  type ModelVariantWarningPayload,
+  useChatStream,
+} from "./useChatStream";
 import {
   resolveWorkspaceLastModel,
   type SelectedModel,
@@ -561,6 +565,10 @@ export function useSessionManager({
           delegatedAgent: delegatedAgent ?? null,
         });
       } catch (e) {
+        // Backend LlmErrorDto rejections are paired with llm-error, which is
+        // authoritative for the row, status, and toast. Transport failures
+        // produce no event and still need local cleanup.
+        if (isBackendStreamError(e)) return;
         setStatus("error");
         markSessionStatus(effectiveSessionId ?? activeSessionIdRef.current, "error");
         resetStream();
@@ -924,6 +932,9 @@ export function useSessionManager({
           runSessionId: source.id,
           agentId: source.agentId ?? agentId ?? null,
         }).catch((error) => {
+          // Structured backend failures are finalized by llm-error. Only
+          // transport failures need this local retryable row and status.
+          if (isBackendStreamError(error)) return;
           handleStatusForSession(source.id, "error");
           handleMessagesForSession(source.id, (previous) => {
             // llm-error may already have finalized the failed turn. Command
