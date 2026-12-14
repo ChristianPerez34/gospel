@@ -1,74 +1,120 @@
 // The in-flight streaming turn registry (lib.rs::StreamingRunHandles).
 //
-// At most one abort handle per session. Inserting a new run replaces and
-// aborts the old one; cancelling removes and aborts; a completing run removes
-// only its own handle and never aborts. Mutations that must not race a turn
-// hold the registry lock: either the turn registers first (the mutation is
-// refused) or the mutation finishes first (the turn starts afterwards).
+// Run is a registration identity, not a client-supplied run ID. Only the
+// newest run can be live, but all registrations (even aborted waiters) keep
+// the session busy. A permit covers polling the turn AND the stop callback.
 //
-// The registry is a map session -> run in the code; here it is the equivalent
-// set of (session, run) pairs with functional invariants.
+// Fault assumption: a Tauri command future is never externally destroyed.
+// In the implementation the RAII guard survives even that (a dropped middle
+// waiter cannot release its successor early), but the normal lifecycle —
+// and the only lifecycle this model admits — is register, settle, release,
+// in that order. `settle` abstracts the turn's terminal handling including
+// the synchronous controlled-stop write ATTEMPT: it models ordering, not
+// SQLite write success. Replay: lib.rs::cancelled_turn_persistence_tests.
 
 type Session;
 
 type Run;
 
+const SESSIONS: Set<Session>;
+
+fn contains_run(q: Seq<Run>, r: Run) -> Bool {
+    if q.len() == 0 { false } else { q.head() == r || contains_run(q.tail(), r) }
+}
+
+fn without(q: Seq<Run>, r: Run) -> Seq<Run> {
+    if q.len() == 0 {
+        []
+    } else if q.head() == r {
+        q.tail()
+    } else {
+        [q.head()] ++ without(q.tail(), r)
+    }
+}
+
+fn disjoint(a: Seq<Run>, b: Seq<Run>) -> Bool {
+    if a.len() == 0 { true } else { !contains_run(b, a.head()) && disjoint(a.tail(), b) }
+}
+
+fn permit(q: Seq<Run>) -> Set<Run> {
+    if q.len() == 0 { {} } else { {q.head()} }
+}
+
 struct State {
+    queues: Map<Session, Seq<Run>>,
+    ready: Set<Run>,
+    // Every registration identity ever used: runs are never reused.
+    seen: Set<Run>,
+    // Logical live handles, distinct from the queue that guards mutations.
     handles: Set<(Session, Run)>,
     aborted: Set<Run>,
-    // Sessions whose mutation currently holds the lock.
+    // Independent obligation from registration until the result or stop
+    // callback returns. This models ordering, not SQLite write success.
+    pending: Set<(Session, Run)>,
     mutating: Set<Session>,
 }
 
 impl State {
     action init() -> State {
-        State { handles: {}, aborted: {}, mutating: {} }
+        State {
+            queues: {s -> [] for s in SESSIONS},
+            ready: {}, seen: {}, handles: {}, aborted: {}, pending: {}, mutating: {},
+        }
     }
 
-    // Run ids are never reused: a fresh run is neither aborted nor registered.
-    action insert(self, s: Session, r: Run) -> State {
+    action register(self, s: Session, r: Run) -> State {
         require self.mutating == {};
-        require !(r in self.aborted);
-        require all (t, u) in self.handles {
-            u != r
-        };
+        require !(r in self.seen);
+        let q = self.queues[s];
         Self {
+            ..self,
+            queues: self.queues.update(s, q.push(r)),
+            ready: if q.len() == 0 { self.ready | {r} } else { self.ready },
+            seen: self.seen | {r},
             handles: {(t, u) for (t, u) in self.handles if t != s} | {(s, r)},
             aborted: self.aborted | {u for (t, u) in self.handles if t == s},
-            mutating: self.mutating,
+            pending: self.pending | {(s, r)},
         }
     }
 
     action cancel(self, s: Session) -> State {
         require self.mutating == {};
         Self {
+            ..self,
             handles: {(t, u) for (t, u) in self.handles if t != s},
             aborted: self.aborted | {u for (t, u) in self.handles if t == s},
-            mutating: self.mutating,
         }
     }
 
-    // A completing run removes its own handle; a stale completion is a no-op
-    // and must never remove or abort the newer run.
-    action complete(self, s: Session, r: Run) -> State {
+    // No registry lock during the turn or its final write. A late abort can
+    // race an already completed result, but cannot start the successor.
+    action settle(self, s: Session, r: Run) -> State {
+        require (s, r) in self.pending && r in self.ready;
+        Self { ..self, pending: self.pending - {(s, r)} }
+    }
+
+    // Guard drop. Settlement is a hard prerequisite: in the implementation
+    // the guard drops only after the turn result or the stop callback has
+    // returned, so a registration can never leave the queue — and a mutation
+    // can never start — while its terminal write is still outstanding. Only
+    // the head passes on a permit.
+    action release(self, s: Session, r: Run) -> State {
         require self.mutating == {};
-        if (s, r) in self.handles {
-            Self {
-                ..self,
-                handles: self.handles - {(s, r)},
-            }
-        } else {
-            self
+        let q = self.queues[s];
+        require contains_run(q, r);
+        require !((s, r) in self.pending);
+        let rest = without(q, r);
+        Self {
+            ..self,
+            queues: self.queues.update(s, rest),
+            ready: if q.head() == r { (self.ready - {r}) | permit(rest) } else { self.ready },
+            handles: self.handles - {(s, r)},
         }
     }
 
-    // The idle guard: the mutation starts only when its session is idle, and
-    // holds the lock until end_mutate.
     action begin_mutate(self, s: Session) -> State {
         require self.mutating == {};
-        require all (t, u) in self.handles {
-            t != s
-        };
+        require self.queues[s].len() == 0;
         Self {
             ..self,
             mutating: {s},
@@ -87,7 +133,7 @@ impl State {
         any {
             any s: Session {
                 any r: Run {
-                    self.insert(s, r)
+                    self.register(s, r)
                 }
             },
             any s: Session {
@@ -95,7 +141,7 @@ impl State {
             },
             any s: Session {
                 any r: Run {
-                    self.complete(s, r)
+                    any { self.settle(s, r), self.release(s, r) }
                 }
             },
             any s: Session {
@@ -105,10 +151,10 @@ impl State {
         }
     }
 
-    // A run that was replaced or cancelled is never the registered handle.
+    // A replaced or cancelled registration can settle but is no longer live.
     fn live_handles(self) -> Bool {
         all (s, r) in self.handles {
-            !(r in self.aborted)
+            !(r in self.aborted) && contains_run(self.queues[s], r)
         }
     }
 
@@ -121,20 +167,34 @@ impl State {
         }
     }
 
+    // No run registration appears in two sessions' queues, whether or not it
+    // was ever signalled: disjointness is a property of the queues alone.
     fn one_session_per_run(self) -> Bool {
-        all (s, r) in self.handles {
-            all (t, u) in self.handles {
-                r == u ==> s == t
+        all s in SESSIONS {
+            all t in SESSIONS {
+                s == t || disjoint(self.queues[s], self.queues[t])
             }
         }
     }
 
-    // While a mutation holds the lock, its target cannot register a turn.
+    fn fifo_permits(self) -> Bool {
+        all s in SESSIONS {
+            let q = self.queues[s];
+            permit(q) <= self.ready && all r in self.ready {
+                contains_run(q, r) ==> r in permit(q)
+            }
+        }
+    }
+
+    fn pending_stays_registered(self) -> Bool {
+        all (s, r) in self.pending {
+            contains_run(self.queues[s], r) && !(s in self.mutating)
+        }
+    }
+
     fn mutation_excludes_flight(self) -> Bool {
         all s in self.mutating {
-            all (t, u) in self.handles {
-                t != s
-            }
+            self.queues[s].len() == 0
         }
     }
 
@@ -146,18 +206,23 @@ impl State {
 model small {
     type Session = {s1, s2};
     type Run = {r1, r2, r3};
+    const SESSIONS = {s1, s2};
     init = State::init;
     next = State::next;
     invariants = [
         State::live_handles,
         State::one_run_per_session,
         State::one_session_per_run,
+        State::fifo_permits,
+        State::pending_stays_registered,
         State::mutation_excludes_flight,
     ];
     step_properties = [State::aborts_monotone];
     deadlock = false;
 }
 
-// An unbounded proof was attempted and is NOT checked: the prover returned
-// unknown for insert/cancel obligations over abstract sorts (no finite
-// cross-check bound), so only the bounded model above is evidence.
+// Only the bounded model above is evidence, not an unbounded proof. It does
+// not model: cancel delivery to a not-yet-registered invoke (a pre-existing
+// race keyed by session rather than run identity), external destruction of
+// command futures, or the success of the SQLite write itself — settlement
+// is an ordering boundary, not a durability guarantee under storage failure.
