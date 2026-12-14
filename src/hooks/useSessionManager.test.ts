@@ -131,6 +131,247 @@ describe("useSessionManager", () => {
       });
     }
 
+    it("sends absolute transcript coordinates for a latest retry in a paginated history", async () => {
+      const entries = Array.from({ length: 21 }, (_, turn) => [
+        { role: "user", content: `prompt ${turn}` },
+        { role: "assistant", content: `answer ${turn}`, blocks: [] },
+      ]).flat();
+      const page = {
+        id: "s-paged",
+        display_transcript: JSON.stringify(entries.slice(2)),
+        transcript_start: 2,
+        transcript_total: 42,
+        user_turn_total: 21,
+      };
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session") return page;
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-paged",
+            title: "Paged",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: page.display_transcript,
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const source = makeSession({
+        id: "s-paged",
+        messages: [],
+        backendCreated: true,
+        workspaceId: "ws-1",
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+      expect(result.current.messages).toHaveLength(40);
+
+      const latest = result.current.messages[result.current.messages.length - 1];
+      await act(async () => result.current.retryMessage(latest.id));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 40,
+          fork: false,
+          responseText: "answer 20",
+          expectedUserTurns: 21,
+          retryPrompt: "prompt 20",
+        },
+      });
+    });
+
+    it("keeps absolute transcript coordinates after earlier history prepends", async () => {
+      const entries = Array.from({ length: 21 }, (_, turn) => [
+        { role: "user", content: `prompt ${turn}` },
+        { role: "assistant", content: `answer ${turn}`, blocks: [] },
+      ]).flat();
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "get_session") {
+          const before = (args as { before?: number } | undefined)?.before;
+          const end = before ?? 42;
+          const start = before === undefined ? 2 : 0;
+          return {
+            id: "s-paged",
+            display_transcript: JSON.stringify(entries.slice(start, end)),
+            transcript_start: start,
+            transcript_total: 42,
+            user_turn_total: 21,
+          };
+        }
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-paged",
+            title: "Paged",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: JSON.stringify(entries),
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      const source = makeSession({
+        id: "s-paged",
+        messages: [],
+        backendCreated: true,
+        workspaceId: "ws-1",
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+      await act(async () => result.current.loadEarlierMessages());
+      expect(result.current.messages).toHaveLength(42);
+
+      await act(async () => result.current.retryMessage(result.current.messages[1].id));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 0,
+          fork: false,
+          responseText: "answer 0",
+          expectedUserTurns: 21,
+          retryPrompt: "prompt 0",
+        },
+      });
+      confirm.mockRestore();
+    });
+
+    it("resolves a live row past tool-expanded transcript entries by user ordinal", async () => {
+      const entries = [
+        { role: "user", content: "first" },
+        { role: "assistant", content: "working", blocks: [] },
+        { role: "assistant", content: "first answer", blocks: [] },
+        { role: "user", content: "second" },
+        { role: "assistant", content: "second answer", blocks: [] },
+      ];
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session")
+          return {
+            id: "s-live",
+            display_transcript: JSON.stringify(entries),
+            transcript_start: 0,
+            transcript_total: entries.length,
+            user_turn_total: 2,
+          };
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-live",
+            title: "Live",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: JSON.stringify(entries.slice(0, 4)),
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const source = makeSession({
+        id: "s-live",
+        backendCreated: true,
+        workspaceId: "ws-1",
+        messages: [
+          { id: "u1", role: "user", content: "first", timestamp: new Date() },
+          {
+            id: "a1",
+            role: "agent",
+            content: "first answer",
+            timestamp: new Date(),
+            blocks: [
+              { kind: "text", id: "t0", text: "working" },
+              { kind: "text", id: "t1", text: "first answer" },
+            ],
+          },
+          { id: "u2", role: "user", content: "second", timestamp: new Date() },
+          { id: "a2", role: "agent", content: "second answer", timestamp: new Date() },
+        ],
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+
+      await act(async () => result.current.retryMessage("a2"));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 3,
+          fork: false,
+          responseText: "second answer",
+          expectedUserTurns: 2,
+          retryPrompt: "second",
+        },
+      });
+    });
+
+    it("retries a reloaded legacy failure row by transcript coordinate", async () => {
+      const entries = [
+        { role: "user", content: "first" },
+        { role: "assistant", content: "answer", blocks: [] },
+        { role: "user", content: "legacy failure" },
+        { role: "assistant", content: "Error: down", blocks: [], error: true },
+      ];
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session")
+          return {
+            id: "s-legacy",
+            display_transcript: JSON.stringify(entries),
+            transcript_start: 0,
+            transcript_total: entries.length,
+            user_turn_total: 2,
+          };
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-legacy",
+            title: "Legacy",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: JSON.stringify(entries),
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const source = makeSession({
+        id: "s-legacy",
+        messages: [],
+        backendCreated: true,
+        workspaceId: "ws-1",
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+
+      const failure = result.current.messages[result.current.messages.length - 1];
+      expect(failure.error).toBe("Error: down");
+      expect(failure.controlledStop).toBeUndefined();
+      expect(failure.promptInModelHistory).toBe(false);
+      await act(async () => result.current.retryMessage(failure.id));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 2,
+          fork: false,
+          responseText: "Error: down",
+          expectedUserTurns: 2,
+          retryPrompt: "legacy failure",
+        },
+      });
+    });
+
     it("rewinds the saved history and retries without duplicating the user message", async () => {
       mockAction();
       const source = conversation();
@@ -143,11 +384,10 @@ describe("useSessionManager", () => {
       expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
         request: {
           sessionId: source.id,
-          turnCount: 0,
+          promptTranscriptIndex: 0,
           fork: false,
           responseText: "Original",
           expectedUserTurns: 1,
-          failedResponse: false,
           retryPrompt: "Try this",
         },
       });
@@ -259,11 +499,10 @@ describe("useSessionManager", () => {
       expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
         request: {
           sessionId: source.id,
-          turnCount: 1,
+          promptTranscriptIndex: 0,
           fork: true,
           responseText: "Original",
           expectedUserTurns: 1,
-          failedResponse: false,
           retryPrompt: "Try this",
         },
       });

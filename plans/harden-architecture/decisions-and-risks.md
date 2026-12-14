@@ -252,3 +252,53 @@ Net diff (uncommitted): `workspace_tools.rs` and `acp/turn.rs` only, roughly +52
 **Deferred item carried:** the review flagged a pre-existing gap (not wave-3): ACP `validate_existing_ancestors` checks ancestors only — a leaf symlink pointing outside the workspace escapes containment on write-through. Candidate for a future wave; logged for sign-off.
 
 **Stop:** Wave 3 closed. Next by rank: #4 (Retry/Fork across paginated histories).
+
+# Wave 4 — Retry/Fork across paginated and pruned histories (hotspot #4)
+
+2026-12-14, branch `harden/wave-4-retry-fork-histories` in sibling worktree `gospel-architecture-w4`, based on dev tip `0ae58ee` (waves 1-3 merged). Scope: message actions must target the turn the user actually clicked regardless of pagination, pruning, and display/model-history divergence — preserving stale rejection, tool-pair integrity, and ADR-0020 ACP restrictions. Wave closed; nothing merged.
+
+## Confirmed bugs fixed
+
+**1. Valid actions falsely rejected Stale in paginated transcripts.** Coordinates were counts over the frontend's *loaded window* interpreted as absolute positions: 21 prompt/reply pairs with a 40-row first page yields 20 loaded user rows vs 21 actual — every action rejected. Red evidence: `twenty_one_pair_paginated_retry_of_the_latest_turn_is_not_stale` failed pre-fix with the exact stale error. Root fix: coordinates are now absolute display-transcript positions (`promptTranscriptIndex`), with `SessionTranscriptPage` carrying `user_turn_total` so the freshness check compares full-transcript counts.
+
+**2. Wrong-coordinate acceptance — the dangerous direction.** The same count-based integer independently indexed the display transcript AND the model history, which diverge under pruning, legacy display-only failures, and failure-row asymmetry. When counts coincidentally aligned, retry truncated the wrong turn — red evidence: `legacy_failure_paginated_coordinate_does_not_truncate_the_wrong_model_turn` left model history at length 8 instead of 10, silently dropping completed turn `p4`. Worse, `is_latest_fork` was derived from client count equality, so a mid-thread fork could read as latest and attach external ACP state containing *future* turns. Root fix: the display→model-history translation happens once, server-side (`resolve_display_prompt` in slicing.rs), inside `mutate_if_idle`, with exact prompt/response anchor verification — wrong-coordinate acceptance is structurally impossible; `is_latest` derives from server-resolved transcript state.
+
+**3. Rehydrated legacy failures could never be retried.** `transcriptPageToMessages` dropped `error`/`controlled_stop`/`prompt_in_model_history`, so reloaded rows lost the metadata retry detection depends on. Now propagated; red-then-green covered by `retries a reloaded legacy failure row by transcript coordinate`.
+
+**4. Orphaned assistant tail re-entered retry context (adversarial review, medium).** Pruning is message-granular and can cut mid-turn, leaving a turn's assistant tail whose prompt is gone. Retrying that boundary turn resolved to a cut point that *included* the orphan tail — the retried prompt was appended after its own stale response. Fixed: truncated retry history starts at the first complete retained user-turn prompt. Regression: `retrying_turn_whose_prompt_was_pruned_mid_turn_drops_orphan_tail` red pre-fix, green post-fix.
+
+## Formal model
+
+`spec/conversation_histories.spock` unchanged — and that is the interesting result: the spec already modeled retry/fork as display-position operations; the *implementation* had diverged from it. Post-fix the implementation matches the model at turn granularity (161 states, depth 9, fresh `--no-cache`). Documented blind spot: the model cannot express partial turns, so pruning's sub-turn granularity is outside its reach either way.
+
+## Adversarial review dispositions
+
+| Finding | Disposition |
+|---|---|
+| Orphaned-tail retry cut | **Fixed in-wave** (bug 4). |
+| Spec turn-granularity blind spot | **Logged.** Aligning means turn-boundary pruning — changes retention behavior; product decision. |
+| Error precedence swaps (`TurnUnavailable` before `ResponseMismatch`; ACP mid-thread guard after anchor verification) | **Logged as defensible but model-facing.** Sign-off requested — retry loops keying on error kinds may observe different ordering. |
+| Phantom-row ordinal drift in `resolvePromptTranscriptIndex` | **Logged.** Fails closed via anchor verification; the identical-repeat edge is semantically equivalent for retry. `llm-error` finalization never removes the user row (wave-2 design), so the phantom case is narrow. |
+| Dead `failed_response` wire field | **Removed in-wave** — wire contract shrinks. |
+| ACP latest-fork attach runs after the idle guard releases | **Logged.** Cross-instance only; same-client covered by `messageActionPendingRef`. |
+| Just-in-time transcript read adds one IPC round trip per action | **Accepted.** Mutation remains guarded by view-snapshot freshness count + anchors; backend never trusts client resolution. |
+
+The review independently verified: backend re-derives everything from one consistent read inside the idle guard; single-integer dual-column indexing eliminated; divergence arithmetic correct for whole-turn cases across all combinations; anchor checks make wrong-coordinate acceptance impossible; `Stale` still meaningful in both directions; wire migration complete.
+
+## Structural notes
+
+Net diff: 9 files +998/-203 (plus review-fix removals). IPC contract change (internal): `turnCount` → `promptTranscriptIndex`, `failedResponse` removed, `SessionTranscriptPage` gains `user_turn_total`. One behavioral addition: a just-in-time transcript read before mutation resolution. The old missing-prompt recovery branch in `transcript_through_prompt` is gone — mismatches now fail closed (unreachable in practice since `record_failure` writes the user row first).
+
+## Verification log (wave 4)
+
+| Command | Result |
+|---|---|
+| RED evidence | 3 backend/frontend scenarios red pre-fix (21-pair stale, wrong-turn truncation length 8≠10, reloaded legacy failure); orphan-tail test red pre-fix |
+| `cargo test --locked` | **920 passed, 0 failed** post-fixes |
+| `bun run test` | **562/562 in 43 files** |
+| clippy / rustfmt | clean / clean |
+| `spock spec/` + `--no-cache` | 8/8 both; conversation_histories 161 states fresh |
+| agent-contracts / version:check | PASS / verified |
+| typecheck / format:check | same pre-existing failures only |
+
+**Stop:** Wave 4 closed. Next by rank: #5 (archive/restore/deletion batch partial completion) — smaller surface — or #6/#7.

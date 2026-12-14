@@ -3218,6 +3218,9 @@ pub struct SessionTranscriptPage {
     pub display_transcript: String,
     pub transcript_start: usize,
     pub transcript_total: usize,
+    /// Full transcript's user-turn count; unlike a page window, safe to use
+    /// as the optimistic freshness count for message actions.
+    pub user_turn_total: usize,
 }
 
 #[tauri::command]
@@ -3240,7 +3243,7 @@ fn get_session(
     let detail = authorized_session_detail(store, &session_id, app_config.inner())?;
 
     let conversation = crate::conversation::Conversation::for_session(store, &session_id);
-    let (display_transcript, transcript_start, transcript_total) = conversation
+    let (display_transcript, transcript_start, transcript_total, user_turn_total) = conversation
         .transcript_page(tail, before)
         .map_err(|error| error.to_string())?;
     Ok(SessionTranscriptPage {
@@ -3248,6 +3251,7 @@ fn get_session(
         display_transcript,
         transcript_start,
         transcript_total,
+        user_turn_total,
     })
 }
 
@@ -3256,7 +3260,7 @@ fn run_session_message_action_in(
     app_config: &AppConfigState,
     streaming_handles: &StreamingRunHandles,
     request: session_actions::MessageActionRequest,
-) -> Result<SessionDetail, String> {
+) -> Result<(SessionDetail, bool), String> {
     streaming_handles.mutate_if_idle([request.session_id.as_str()], || {
         // Workspace authorization stays at the command layer; the
         // Conversation owns every history-shaped consequence of the action.
@@ -3264,27 +3268,24 @@ fn run_session_message_action_in(
         let conversation =
             crate::conversation::Conversation::for_session(store, &request.session_id);
         if request.fork {
-            let prompt_index = request
-                .turn_count
-                .checked_sub(1)
-                .ok_or("No user turn to fork")?;
-            conversation
+            let outcome = conversation
                 .fork(crate::conversation::ForkTarget {
-                    prompt_index,
+                    prompt_transcript_index: request.prompt_transcript_index,
                     expected_user_turns: request.expected_user_turns,
                     response_text: &request.response_text,
-                })
-                .map_err(|error| error.to_string())
-        } else {
-            let detail = conversation
-                .retry(crate::conversation::RetryTarget {
-                    prompt_index: request.turn_count,
-                    expected_user_turns: request.expected_user_turns,
-                    failed_response: request.failed_response,
                     prompt: &request.retry_prompt,
                 })
                 .map_err(|error| error.to_string())?;
-            Ok(detail)
+            Ok((outcome.detail, outcome.is_latest))
+        } else {
+            let detail = conversation
+                .retry(crate::conversation::RetryTarget {
+                    prompt_transcript_index: request.prompt_transcript_index,
+                    expected_user_turns: request.expected_user_turns,
+                    prompt: &request.retry_prompt,
+                })
+                .map_err(|error| error.to_string())?;
+            Ok((detail, false))
         }
     })
 }
@@ -3305,8 +3306,7 @@ async fn run_session_message_action(
     } else {
         None
     };
-    let is_latest_fork = request.fork && request.turn_count == request.expected_user_turns;
-    let forked = run_session_message_action_in(
+    let (forked, is_latest_fork) = run_session_message_action_in(
         store,
         app_config.inner(),
         streaming_handles.inner(),
@@ -5560,21 +5560,77 @@ mod session_message_action_tests {
             &streaming_handles,
             session_actions::MessageActionRequest {
                 session_id: session.id.clone(),
-                turn_count: 1,
+                prompt_transcript_index: 2,
                 fork: false,
                 response_text: "answer 2".to_string(),
                 expected_user_turns: 2,
-                failed_response: false,
                 retry_prompt: "second".to_string(),
             },
         )
         .unwrap();
+        let (detail, _) = detail;
 
         assert_eq!(detail.id, session.id);
         assert_eq!(
             conversation::parse_model_history(detail.model_history.as_deref().unwrap()).unwrap(),
             full_history[..2],
             "the retried turn and everything after it leave Model History"
+        );
+    }
+
+    #[test]
+    fn twenty_one_pair_paginated_retry_of_the_latest_turn_is_not_stale() {
+        let session_store = SessionStore::in_memory_for_test().unwrap();
+        let app_config = AppConfigState {
+            store: Some(AppConfigStore::in_memory_for_test().unwrap()),
+            init_warning: None,
+        };
+        let streaming_handles = StreamingRunHandles::new();
+        let session = session_store
+            .create_session("Chat", "openai", "gpt-4", None)
+            .unwrap();
+        let mut transcript = Vec::new();
+        let mut history = Vec::new();
+        for turn in 0..21 {
+            transcript
+                .push(serde_json::json!({"role": "user", "content": format!("prompt {turn}")}));
+            transcript.push(serde_json::json!({"role": "assistant", "content": format!("answer {turn}"), "blocks": []}));
+            history.push(Message::user(format!("prompt {turn}")));
+            history.push(Message::assistant(format!("answer {turn}")));
+        }
+        session_store
+            .persist_turn(
+                &session.id,
+                &serde_json::to_string(&transcript).unwrap(),
+                Some(&serde_json::to_string(&history).unwrap()),
+            )
+            .unwrap();
+
+        // The first UI page contains only the last 40 entries: 20 of the 21
+        // user turns. The request nevertheless carries the prompt's absolute
+        // transcript position and the full conversation's user-turn count.
+        let detail = run_session_message_action_in(
+            &session_store,
+            &app_config,
+            &streaming_handles,
+            session_actions::MessageActionRequest {
+                session_id: session.id.clone(),
+                prompt_transcript_index: 40,
+                fork: false,
+                response_text: "answer 20".to_string(),
+                expected_user_turns: 21,
+                retry_prompt: "prompt 20".to_string(),
+            },
+        )
+        .unwrap();
+        let (detail, _) = detail;
+
+        assert_eq!(
+            conversation::parse_model_history(detail.model_history.as_deref().unwrap())
+                .unwrap()
+                .len(),
+            40,
+            "retrying the latest of 21 turns leaves the first 20 complete pairs"
         );
     }
 }
