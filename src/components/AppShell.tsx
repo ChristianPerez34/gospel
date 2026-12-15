@@ -16,7 +16,7 @@ import { useSessionShortcuts } from "../hooks/useSessionShortcuts";
 import { useThemePreference } from "../hooks/useThemePreference";
 import { useWorkspaceGitContext } from "../hooks/useWorkspaceGitContext";
 import { useWorkspaces } from "../hooks/useWorkspaces";
-import { formatCount } from "../lib/format";
+import { formatCount, normalizeSingleLineText } from "../lib/format";
 import { noModelCopy } from "../modelAvailabilityCopy";
 import { deriveSessionActivity, nextSessionNeedingYou } from "../sessionActivity";
 import {
@@ -62,6 +62,93 @@ interface BackendSessionRecord {
 
 interface BackendArchivedSessionRecord extends BackendSessionRecord {
   archived_at: string;
+}
+
+interface SessionBatchFailure {
+  id: string;
+  reason: string;
+}
+
+interface ArchiveSessionsBatchResult {
+  archived: BackendArchivedSessionRecord[];
+  failed: SessionBatchFailure[];
+}
+
+interface RestoreArchivedSessionsBatchResult {
+  restored: BackendSessionRecord[];
+  failed: SessionBatchFailure[];
+}
+
+interface DeleteArchivedSessionsBatchResult {
+  deleted_count: number;
+  failed: SessionBatchFailure[];
+}
+
+interface SessionBatchOutcome {
+  successCount: number;
+  succeededIds: string[];
+  failures: SessionBatchFailure[];
+}
+
+function archiveBatchOutcome(
+  result: ArchiveSessionsBatchResult | BackendArchivedSessionRecord[]
+): SessionBatchOutcome {
+  const archived = Array.isArray(result) ? result : result.archived;
+  return {
+    successCount: archived.length,
+    succeededIds: archived.map((session) => session.id),
+    failures: Array.isArray(result) ? [] : result.failed,
+  };
+}
+
+function restoreBatchOutcome(
+  result: RestoreArchivedSessionsBatchResult | BackendSessionRecord[]
+): SessionBatchOutcome {
+  const restored = Array.isArray(result) ? result : result.restored;
+  return {
+    successCount: restored.length,
+    succeededIds: restored.map((session) => session.id),
+    failures: Array.isArray(result) ? [] : result.failed,
+  };
+}
+
+function deleteBatchOutcome(
+  result: DeleteArchivedSessionsBatchResult | number
+): SessionBatchOutcome {
+  return {
+    successCount: typeof result === "number" ? result : result.deleted_count,
+    succeededIds: [],
+    failures: typeof result === "number" ? [] : result.failed,
+  };
+}
+
+function batchErrorReason(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function formatBatchFailureMessage(
+  actionPast: string,
+  outcome: SessionBatchOutcome,
+  targets: Session[]
+): string {
+  const titles = new Map(targets.map((target) => [target.id, target.title]));
+  const details = outcome.failures
+    .slice(0, 3)
+    .map((failure) => {
+      const title = normalizeSingleLineText(titles.get(failure.id) ?? "") || failure.id;
+      return `"${title}" (${failure.reason})`;
+    })
+    .join("; ");
+  const remaining = outcome.failures.length - 3;
+  const overflow = remaining > 0 ? `; +${formatCount(remaining)} more` : "";
+  const noun = targets.length === 1 ? "session" : "sessions";
+  return `${actionPast} ${formatCount(outcome.successCount)} of ${formatCount(targets.length)} ${noun}. ${formatCount(outcome.failures.length)} failed: ${details}${overflow}`;
+}
+
+function mergeBatchOutcome(target: SessionBatchOutcome, incoming: SessionBatchOutcome) {
+  target.successCount += incoming.successCount;
+  target.succeededIds.push(...incoming.succeededIds);
+  target.failures.push(...incoming.failures);
 }
 
 function sortSessionsByTimestamp(items: Session[]): Session[] {
@@ -266,6 +353,8 @@ function AppShellContent() {
   const [workspaceArchivePolicy, setWorkspaceArchivePolicy] = useState<ArchivePolicy | null>(null);
   const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
   const [archivePolicySaving, setArchivePolicySaving] = useState(false);
+  const [archiveBatchInFlight, setArchiveBatchInFlight] = useState(false);
+  const archiveBatchInFlightRef = useRef(false);
   const activeWorkspaceIdRef = useRef(activeWorkspace?.id);
   activeWorkspaceIdRef.current = activeWorkspace?.id;
   const selectedModelRef = useRef(selectedModel);
@@ -473,10 +562,12 @@ function AppShellContent() {
   }, []);
 
   const clearArchivedActiveSessionRef = useRef<() => void>(() => {});
-  clearArchivedActiveSessionRef.current = () => {
-    session.handleNewSession();
-    setOverviewOpen(true);
-  };
+  useEffect(() => {
+    clearArchivedActiveSessionRef.current = () => {
+      session.handleNewSession();
+      setOverviewOpen(true);
+    };
+  }, [session.handleNewSession]);
 
   const applySessionHistory = useCallback(
     (history: SessionHistory, canMergeSessions: () => boolean = () => true) => {
@@ -578,8 +669,8 @@ function AppShellContent() {
       await fetchSessionHistory(ids),
       () => !creatingTaskRef.current && generation === sessionLoadGenerationRef.current
     );
-    await loadArchiveMeta(activeWorkspace?.id);
-  }, [activeWorkspace?.id, applySessionHistory, loadArchiveMeta, workspaces]);
+    await loadArchiveMeta(activeWorkspaceIdRef.current);
+  }, [applySessionHistory, loadArchiveMeta, workspaces]);
 
   useEffect(() => {
     let cancelled = false;
@@ -639,78 +730,134 @@ function AppShellContent() {
   );
 
   const ensureSessionWorkspaceActive = useCallback(
-    async (target: Session) => {
-      if (!target.workspaceId || target.workspaceId === activeWorkspace?.id) return true;
-      const switched = await switchWorkspace(target.workspaceId);
-      if (!switched) {
-        showError("Unable to switch workspace for this session.");
-      }
-      return switched;
+    async (target: Session, currentWorkspaceId?: string | null) => {
+      const activeId =
+        currentWorkspaceId === undefined ? (activeWorkspace?.id ?? null) : currentWorkspaceId;
+      if (!target.workspaceId || target.workspaceId === activeId) return true;
+      return switchWorkspace(target.workspaceId);
     },
-    [activeWorkspace?.id, showError, switchWorkspace]
+    [activeWorkspace?.id, switchWorkspace]
+  );
+
+  const runGroupedSessionBatch = useCallback(
+    async (
+      targets: Session[],
+      runGroup: (group: Session[]) => Promise<SessionBatchOutcome>,
+      initialFailures: SessionBatchFailure[] = []
+    ): Promise<SessionBatchOutcome> => {
+      const outcome: SessionBatchOutcome = {
+        successCount: 0,
+        succeededIds: [],
+        failures: [...initialFailures],
+      };
+      let currentWorkspaceId = activeWorkspace?.id ?? null;
+      for (const group of groupSessionsByWorkspace(targets)) {
+        const first = group[0];
+        if (!first) continue;
+        if (!(await ensureSessionWorkspaceActive(first, currentWorkspaceId))) {
+          for (const item of group) {
+            outcome.failures.push({ id: item.id, reason: "could not switch workspace" });
+          }
+          continue;
+        }
+        if (first.workspaceId) currentWorkspaceId = first.workspaceId;
+        try {
+          mergeBatchOutcome(outcome, await runGroup(group));
+        } catch (error) {
+          const reason = batchErrorReason(error);
+          for (const item of group) {
+            outcome.failures.push({ id: item.id, reason });
+          }
+        }
+      }
+      return outcome;
+    },
+    [activeWorkspace?.id, ensureSessionWorkspaceActive]
+  );
+
+  const runExclusiveArchiveBatch = useCallback(
+    async (operation: () => Promise<void>) => {
+      if (archiveBatchInFlightRef.current) return;
+      archiveBatchInFlightRef.current = true;
+      setArchiveBatchInFlight(true);
+      try {
+        await operation();
+      } catch (error) {
+        showError(`Archive action failed: ${batchErrorReason(error)}`);
+      } finally {
+        try {
+          await reloadArchiveData();
+        } catch (error) {
+          showError(`Failed to refresh session history: ${batchErrorReason(error)}`);
+        }
+        archiveBatchInFlightRef.current = false;
+        setArchiveBatchInFlight(false);
+      }
+    },
+    [reloadArchiveData, showError]
   );
 
   const handleArchiveSessions = useCallback(
     async (targets: Session[]) => {
       if (targets.length === 0) return;
-      const running = new Set(session.streamingSessionIds);
-      const blocked = targets.filter((t) => running.has(t.id));
-      if (blocked.length > 0) {
-        showError(
-          blocked.length === 1
-            ? "Stop the running task before archiving it."
-            : "Stop running tasks before archiving them."
+      await runExclusiveArchiveBatch(async () => {
+        const running = new Set(session.streamingSessionIds);
+        const runnableTargets = targets.filter((target) => !running.has(target.id));
+        const blockedFailures = targets
+          .filter((target) => running.has(target.id))
+          .map((target) => ({ id: target.id, reason: "session is running" }));
+        const outcome = await runGroupedSessionBatch(
+          runnableTargets,
+          async (group) =>
+            archiveBatchOutcome(
+              await invoke<ArchiveSessionsBatchResult | BackendArchivedSessionRecord[]>(
+                "archive_sessions",
+                { sessionIds: group.map((item) => item.id) }
+              )
+            ),
+          blockedFailures
         );
-        return;
-      }
-
-      try {
-        for (const group of groupSessionsByWorkspace(targets)) {
-          const first = group[0];
-          if (!first || !(await ensureSessionWorkspaceActive(first))) return;
-          await invoke<BackendArchivedSessionRecord[]>("archive_sessions", {
-            sessionIds: group.map((item) => item.id),
-          });
-        }
-        if (targets.some((target) => target.id === session.activeSessionId)) {
+        if (session.activeSessionId && outcome.succeededIds.includes(session.activeSessionId)) {
           session.handleNewSession();
         }
-        await reloadArchiveData();
-        showSuccess(
-          targets.length === 1
-            ? "Session archived."
-            : `${formatCount(targets.length)} sessions archived.`
-        );
-      } catch (e) {
-        showError(`Failed to archive session: ${e}`);
-      }
+        if (outcome.failures.length > 0) {
+          showError(formatBatchFailureMessage("Archived", outcome, targets));
+        } else {
+          showSuccess(
+            targets.length === 1
+              ? "Session archived."
+              : `${formatCount(targets.length)} sessions archived.`
+          );
+        }
+      });
     },
-    [ensureSessionWorkspaceActive, reloadArchiveData, session, showError, showSuccess]
+    [runExclusiveArchiveBatch, runGroupedSessionBatch, session, showError, showSuccess]
   );
 
   const handleRestoreArchivedSessions = useCallback(
     async (targets: Session[]) => {
       if (targets.length === 0) return;
-
-      try {
-        for (const group of groupSessionsByWorkspace(targets)) {
-          const first = group[0];
-          if (!first || !(await ensureSessionWorkspaceActive(first))) return;
-          await invoke<BackendSessionRecord[]>("restore_archived_sessions", {
-            sessionIds: group.map((item) => item.id),
-          });
-        }
-        await reloadArchiveData();
-        showSuccess(
-          targets.length === 1
-            ? "Session restored."
-            : `${formatCount(targets.length)} sessions restored.`
+      await runExclusiveArchiveBatch(async () => {
+        const outcome = await runGroupedSessionBatch(targets, async (group) =>
+          restoreBatchOutcome(
+            await invoke<RestoreArchivedSessionsBatchResult | BackendSessionRecord[]>(
+              "restore_archived_sessions",
+              { sessionIds: group.map((item) => item.id) }
+            )
+          )
         );
-      } catch (e) {
-        showError(`Failed to restore session: ${e}`);
-      }
+        if (outcome.failures.length > 0) {
+          showError(formatBatchFailureMessage("Restored", outcome, targets));
+        } else {
+          showSuccess(
+            targets.length === 1
+              ? "Session restored."
+              : `${formatCount(targets.length)} sessions restored.`
+          );
+        }
+      });
     },
-    [ensureSessionWorkspaceActive, reloadArchiveData, showError, showSuccess]
+    [runExclusiveArchiveBatch, runGroupedSessionBatch, showError, showSuccess]
   );
 
   const handleDeleteArchivedSessions = useCallback(
@@ -722,85 +869,103 @@ function AppShellContent() {
           : `${formatCount(targets.length)} sessions`;
       if (!window.confirm(`Delete archived ${label} permanently?`)) return;
 
-      try {
-        for (const group of groupSessionsByWorkspace(targets)) {
-          const first = group[0];
-          if (!first || !(await ensureSessionWorkspaceActive(first))) return;
-          await invoke<number>("delete_archived_sessions", {
-            sessionIds: group.map((item) => item.id),
-          });
-        }
-        await reloadArchiveData();
-        showSuccess(
-          targets.length === 1
-            ? "Archived session deleted."
-            : `${formatCount(targets.length)} archived sessions deleted.`
+      await runExclusiveArchiveBatch(async () => {
+        const outcome = await runGroupedSessionBatch(targets, async (group) =>
+          deleteBatchOutcome(
+            await invoke<DeleteArchivedSessionsBatchResult | number>("delete_archived_sessions", {
+              sessionIds: group.map((item) => item.id),
+            })
+          )
         );
-      } catch (e) {
-        showError(`Failed to delete archived session: ${e}`);
-      }
+        if (outcome.failures.length > 0) {
+          showError(formatBatchFailureMessage("Deleted", outcome, targets));
+        } else {
+          showSuccess(
+            targets.length === 1
+              ? "Archived session deleted."
+              : `${formatCount(targets.length)} archived sessions deleted.`
+          );
+        }
+      });
     },
-    [ensureSessionWorkspaceActive, reloadArchiveData, showError, showSuccess]
+    [runExclusiveArchiveBatch, runGroupedSessionBatch, showError, showSuccess]
   );
 
   const handleExportArchivedSessions = useCallback(
     async (targets: Session[]) => {
       if (targets.length === 0) return;
-
-      try {
-        const exportedPayloads: string[] = [];
-        for (const group of groupSessionsByWorkspace(targets)) {
-          const first = group[0];
-          if (!first || !(await ensureSessionWorkspaceActive(first))) return;
-          exportedPayloads.push(
-            await invoke<string>("export_archived_sessions", {
-              sessionIds: group.map((item) => item.id),
-            })
+      await runExclusiveArchiveBatch(async () => {
+        try {
+          const exportedPayloads: string[] = [];
+          // Loop-local tracking mirrors runGroupedSessionBatch: the
+          // render-captured active workspace goes stale after the first
+          // switch, so later groups must compare against where the loop
+          // actually is.
+          let currentWorkspaceId = activeWorkspace?.id ?? null;
+          for (const group of groupSessionsByWorkspace(targets)) {
+            const first = group[0];
+            if (!first || !(await ensureSessionWorkspaceActive(first, currentWorkspaceId))) {
+              if (first) showError("Unable to switch workspace for this session.");
+              return;
+            }
+            if (first.workspaceId) currentWorkspaceId = first.workspaceId;
+            exportedPayloads.push(
+              await invoke<string>("export_archived_sessions", {
+                sessionIds: group.map((item) => item.id),
+              })
+            );
+          }
+          const clipboardPayload =
+            exportedPayloads.length === 1
+              ? exportedPayloads[0]
+              : JSON.stringify(
+                  {
+                    version: 1,
+                    exported_at: new Date().toISOString(),
+                    sessions: exportedPayloads.flatMap(
+                      (payload) => JSON.parse(payload).sessions ?? []
+                    ),
+                  },
+                  null,
+                  2
+                );
+          await navigator.clipboard.writeText(clipboardPayload);
+          showSuccess(
+            targets.length === 1
+              ? "Archive export copied."
+              : `${formatCount(targets.length)} archive exports copied.`
           );
+        } catch (e) {
+          showError(`Failed to export archive: ${e}`);
         }
-        const clipboardPayload =
-          exportedPayloads.length === 1
-            ? exportedPayloads[0]
-            : JSON.stringify(
-                {
-                  version: 1,
-                  exported_at: new Date().toISOString(),
-                  sessions: exportedPayloads.flatMap(
-                    (payload) => JSON.parse(payload).sessions ?? []
-                  ),
-                },
-                null,
-                2
-              );
-        await navigator.clipboard.writeText(clipboardPayload);
-        showSuccess(
-          targets.length === 1
-            ? "Archive export copied."
-            : `${formatCount(targets.length)} archive exports copied.`
-        );
-      } catch (e) {
-        showError(`Failed to export archive: ${e}`);
-      }
+      });
     },
-    [ensureSessionWorkspaceActive, showError, showSuccess]
+    [
+      activeWorkspace?.id,
+      ensureSessionWorkspaceActive,
+      runExclusiveArchiveBatch,
+      showError,
+      showSuccess,
+    ]
   );
 
   const handleImportArchivedSessions = useCallback(
     async (payload: string) => {
       if (!payload.trim()) return;
-
-      try {
-        await invoke<BackendArchivedSessionRecord[]>("import_archived_sessions", {
-          payload,
-          workspaceId: activeWorkspace?.id ?? null,
-        });
-        await reloadArchiveData();
-        showSuccess("Archive import complete.");
-      } catch (e) {
-        showError(`Failed to import archive: ${e}`);
-      }
+      // runExclusiveArchiveBatch reloads archive data in its finally block.
+      await runExclusiveArchiveBatch(async () => {
+        try {
+          await invoke<BackendArchivedSessionRecord[]>("import_archived_sessions", {
+            payload,
+            workspaceId: activeWorkspace?.id ?? null,
+          });
+          showSuccess("Archive import complete.");
+        } catch (e) {
+          showError(`Failed to import archive: ${e}`);
+        }
+      });
     },
-    [activeWorkspace?.id, reloadArchiveData, showError, showSuccess]
+    [activeWorkspace?.id, runExclusiveArchiveBatch, showError, showSuccess]
   );
 
   const handleDeleteExpiredArchivedSessions = useCallback(async () => {
@@ -810,16 +975,17 @@ function AppShellContent() {
     )
       return;
 
-    try {
-      await invoke<number>("delete_expired_archived_sessions", {
-        workspaceId: activeWorkspace?.id ?? null,
-      });
-      await reloadArchiveData();
-      showSuccess("Expired archived sessions deleted.");
-    } catch (e) {
-      showError(`Failed to delete expired archives: ${e}`);
-    }
-  }, [activeWorkspace?.id, archiveStats, reloadArchiveData, showError, showSuccess]);
+    await runExclusiveArchiveBatch(async () => {
+      try {
+        await invoke<number>("delete_expired_archived_sessions", {
+          workspaceId: activeWorkspace?.id ?? null,
+        });
+        showSuccess("Expired archived sessions deleted.");
+      } catch (e) {
+        showError(`Failed to delete expired archives: ${e}`);
+      }
+    });
+  }, [activeWorkspace?.id, archiveStats, runExclusiveArchiveBatch, showError, showSuccess]);
 
   const handleArchivePolicyChange = useCallback(
     async (workspaceId: string | null, retentionDays: number, autoArchiveHours: number) => {
@@ -860,17 +1026,20 @@ function AppShellContent() {
   const handleRunArchiveMaintenance = useCallback(async () => {
     setArchivePolicySaving(true);
     try {
-      await invoke("run_archive_maintenance", {
-        workspaceId: activeWorkspace?.id ?? null,
+      await runExclusiveArchiveBatch(async () => {
+        try {
+          await invoke("run_archive_maintenance", {
+            workspaceId: activeWorkspace?.id ?? null,
+          });
+          showSuccess("Archive cleanup complete.");
+        } catch (e) {
+          showError(`Archive cleanup failed: ${e}`);
+        }
       });
-      await reloadArchiveData();
-      showSuccess("Archive cleanup complete.");
-    } catch (e) {
-      showError(`Archive cleanup failed: ${e}`);
     } finally {
       setArchivePolicySaving(false);
     }
-  }, [activeWorkspace?.id, reloadArchiveData, showError, showSuccess]);
+  }, [activeWorkspace?.id, runExclusiveArchiveBatch, showError, showSuccess]);
 
   const activeSession = session.sessions.find((s) => s.id === session.activeSessionId);
   const activeSessionId = activeSession?.id;
@@ -1408,7 +1577,7 @@ function AppShellContent() {
         onDeleteExpiredArchivedSessions={() => {
           void handleDeleteExpiredArchivedSessions();
         }}
-        archiveActionsDisabled={false}
+        archiveActionsDisabled={archiveBatchInFlight}
         onNewSession={() => {
           newTask();
           closeSessionDrawer();

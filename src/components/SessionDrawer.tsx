@@ -602,7 +602,8 @@ export function SessionDrawer({
                 className="text-caption font-mono text-accent-structure hover:underline"
                 onClick={() => setVisibleLimit((limit) => limit + 80)}
               >
-                Show {formatCount(Math.min(remainingCount, 80))} more ({formatCount(remainingCount)} remaining)
+                Show {formatCount(Math.min(remainingCount, 80))} more ({formatCount(remainingCount)}{" "}
+                remaining)
               </button>
             </div>
           )}
