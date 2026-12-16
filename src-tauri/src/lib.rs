@@ -80,8 +80,9 @@ use models::{ModelInfo, ModelRegistry};
 use oauth::OauthChallenge;
 use serde::Serialize;
 use session_store::{
-    ArchiveMaintenanceResult, ArchivePolicy, ArchiveStats, ArchivedSessionRecord, SessionDetail,
-    SessionRecord, SessionStore, SessionStoreState,
+    ArchiveMaintenanceResult, ArchivePolicy, ArchiveSessionsBatchResult, ArchiveStats,
+    ArchivedSessionRecord, DeleteArchivedSessionsBatchResult, RestoreArchivedSessionsBatchResult,
+    SessionBatchFailure, SessionDetail, SessionRecord, SessionStore, SessionStoreState,
 };
 use shell_tools::{CommandApproval, CommandApprovalFuture, CommandApprovalRequest};
 use skills::SkillSummary;
@@ -3510,6 +3511,102 @@ fn run_archive_maintenance(
     }
 }
 
+fn concise_batch_validation_reason(error: String, not_found_reason: &str) -> String {
+    let lowercase = error.to_lowercase();
+    if lowercase.contains("workspace") {
+        "workspace mismatch".to_string()
+    } else if lowercase.contains("not found") {
+        not_found_reason.to_string()
+    } else {
+        error
+    }
+}
+
+fn validate_batch_access(
+    session_ids: &[String],
+    not_found_reason: &str,
+    validate: impl Fn(&str) -> Result<(), String>,
+) -> (Vec<String>, Vec<SessionBatchFailure>) {
+    let mut eligible = Vec::new();
+    let mut failed = Vec::new();
+    for session_id in session_ids {
+        match validate(session_id) {
+            Ok(()) => eligible.push(session_id.clone()),
+            Err(error) => failed.push(SessionBatchFailure {
+                id: session_id.clone(),
+                reason: concise_batch_validation_reason(error, not_found_reason),
+            }),
+        }
+    }
+    (eligible, failed)
+}
+
+fn archive_sessions_in(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    streaming_handles: &StreamingRunHandles,
+    session_ids: &[String],
+) -> ArchiveSessionsBatchResult {
+    let (eligible_ids, validation_failures) =
+        validate_batch_access(session_ids, "session not found", |session_id| {
+            validate_session_access(store, session_id, app_config)
+        });
+    let mut result = streaming_handles.mutate_excluding_in_flight(|in_flight| {
+        let mut result = ArchiveSessionsBatchResult::default();
+        let mut runnable_ids = Vec::new();
+        for session_id in eligible_ids {
+            if in_flight.contains(&session_id) {
+                result.failed.push(SessionBatchFailure {
+                    id: session_id,
+                    reason: "session is running".to_string(),
+                });
+            } else {
+                runnable_ids.push(session_id);
+            }
+        }
+        let mut store_result = store.archive_sessions_by_ids(&runnable_ids);
+        result.archived.append(&mut store_result.archived);
+        result.failed.append(&mut store_result.failed);
+        result
+    });
+    let mut failed = validation_failures;
+    failed.extend(result.failed);
+    result.failed = failed;
+    result
+}
+
+fn restore_archived_sessions_in(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    session_ids: &[String],
+) -> RestoreArchivedSessionsBatchResult {
+    let (eligible_ids, validation_failures) =
+        validate_batch_access(session_ids, "archived session not found", |session_id| {
+            validate_archived_session_access(store, session_id, app_config)
+        });
+    let mut result = store.restore_archived_sessions_by_ids(&eligible_ids);
+    let mut failed = validation_failures;
+    failed.extend(result.failed);
+    result.failed = failed;
+    result
+}
+
+fn delete_archived_sessions_in(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    session_ids: &[String],
+) -> DeleteArchivedSessionsBatchResult {
+    let (eligible_ids, validation_failures) =
+        validate_batch_access(session_ids, "archived session not found", |session_id| {
+            validate_archived_session_access(store, session_id, app_config)
+        });
+    let mut result = store.delete_archived_sessions_by_ids(&eligible_ids);
+    let mut failed = validation_failures;
+    failed.extend(result.failed);
+    result.failed = failed;
+    result
+}
+
 #[tauri::command]
 fn archive_session(
     session_store: tauri::State<'_, SessionStoreState>,
@@ -3539,18 +3636,14 @@ fn archive_sessions(
     app_config: tauri::State<'_, AppConfigState>,
     streaming_handles: tauri::State<'_, StreamingRunHandles>,
     session_ids: Vec<String>,
-) -> Result<Vec<ArchivedSessionRecord>, String> {
+) -> Result<ArchiveSessionsBatchResult, String> {
     match &session_store.store {
-        Some(store) => {
-            for session_id in &session_ids {
-                validate_session_access(store, session_id, app_config.inner())?;
-            }
-            streaming_handles.mutate_if_idle(session_ids.iter().map(String::as_str), || {
-                store
-                    .archive_sessions_by_ids(&session_ids)
-                    .map_err(|e| e.to_string())
-            })
-        }
+        Some(store) => Ok(archive_sessions_in(
+            store,
+            app_config.inner(),
+            streaming_handles.inner(),
+            &session_ids,
+        )),
         None => Err(session_store
             .init_warning
             .clone()
@@ -3583,16 +3676,13 @@ fn restore_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
     session_ids: Vec<String>,
-) -> Result<Vec<SessionRecord>, String> {
+) -> Result<RestoreArchivedSessionsBatchResult, String> {
     match &session_store.store {
-        Some(store) => {
-            for session_id in &session_ids {
-                validate_archived_session_access(store, session_id, app_config.inner())?;
-            }
-            store
-                .restore_archived_sessions_by_ids(&session_ids)
-                .map_err(|e| e.to_string())
-        }
+        Some(store) => Ok(restore_archived_sessions_in(
+            store,
+            app_config.inner(),
+            &session_ids,
+        )),
         None => Err(session_store
             .init_warning
             .clone()
@@ -3625,16 +3715,13 @@ fn delete_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
     session_ids: Vec<String>,
-) -> Result<usize, String> {
+) -> Result<DeleteArchivedSessionsBatchResult, String> {
     match &session_store.store {
-        Some(store) => {
-            for session_id in &session_ids {
-                validate_archived_session_access(store, session_id, app_config.inner())?;
-            }
-            store
-                .delete_archived_sessions_by_ids(&session_ids)
-                .map_err(|e| e.to_string())
-        }
+        Some(store) => Ok(delete_archived_sessions_in(
+            store,
+            app_config.inner(),
+            &session_ids,
+        )),
         None => Err(session_store
             .init_warning
             .clone()
@@ -5065,6 +5152,23 @@ mod session_access {
         )
     }
 
+    fn archivable_session(store: &SessionStore, title: &str, workspace_id: &str) -> SessionRecord {
+        let session = store
+            .create_session(title, "openai", "gpt-4", Some(workspace_id))
+            .unwrap();
+        store.update_status(&session.id, "active").unwrap();
+        session
+    }
+
+    fn failure_reason<'a>(failures: &'a [SessionBatchFailure], id: &str) -> &'a str {
+        failures
+            .iter()
+            .find(|failure| failure.id == id)
+            .unwrap_or_else(|| panic!("missing itemized failure for {id}"))
+            .reason
+            .as_str()
+    }
+
     #[test]
     fn validate_optional_workspace_id_rejects_inactive_workspace() {
         let (_root, app_state, _session_store, first_id, second_id) = setup();
@@ -5274,6 +5378,197 @@ mod session_access {
             .unwrap();
 
         assert!(validate_session_access(&session_store, &first_session.id, &app_state).is_ok());
+    }
+
+    #[test]
+    fn archive_batch_itemizes_failures_and_continues() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+        let valid = archivable_session(&store, "Valid", &first_id);
+        let draft = store
+            .create_session("Draft", "openai", "gpt-4", Some(&first_id))
+            .unwrap();
+        let mismatched = archivable_session(&store, "Wrong workspace", &second_id);
+        let last = archivable_session(&store, "Last", &first_id);
+        let streaming_handles = StreamingRunHandles::new();
+
+        let result = archive_sessions_in(
+            &store,
+            &app_state,
+            &streaming_handles,
+            &[
+                valid.id.clone(),
+                draft.id.clone(),
+                mismatched.id.clone(),
+                last.id.clone(),
+            ],
+        );
+
+        assert_eq!(
+            result
+                .archived
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![valid.id.as_str(), last.id.as_str()]
+        );
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            failure_reason(&result.failed, &draft.id),
+            "session is a draft"
+        );
+        assert_eq!(
+            failure_reason(&result.failed, &mismatched.id),
+            "workspace mismatch"
+        );
+        assert!(store.get_session(&draft.id).unwrap().is_some());
+        assert!(store.get_session(&mismatched.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn archive_batch_itemizes_cancelled_in_flight_sessions_without_overtaking_persistence() {
+        let (_root, app_state, store, first_id, _second_id) = setup();
+        let running = archivable_session(&store, "Running", &first_id);
+        let idle = archivable_session(&store, "Idle", &first_id);
+        let streaming_handles = StreamingRunHandles::new();
+        let (abort_handle, _registration) = futures::future::AbortHandle::new_pair();
+        let guard = streaming_handles.register(Some(&running.id), "run-running", abort_handle);
+        streaming_handles.cancel(&running.id);
+
+        let result = archive_sessions_in(
+            &store,
+            &app_state,
+            &streaming_handles,
+            &[running.id.clone(), idle.id.clone()],
+        );
+
+        assert_eq!(result.archived.len(), 1);
+        assert_eq!(result.archived[0].id, idle.id);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(
+            failure_reason(&result.failed, &running.id),
+            "session is running"
+        );
+        assert!(store.get_session(&running.id).unwrap().is_some());
+
+        drop(guard);
+        let next_pass = archive_sessions_in(
+            &store,
+            &app_state,
+            &streaming_handles,
+            std::slice::from_ref(&running.id),
+        );
+        assert_eq!(next_pass.archived.len(), 1);
+        assert!(next_pass.failed.is_empty());
+        assert!(store.get_archived_session(&running.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_batch_itemizes_failures_and_continues() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+        let first = archivable_session(&store, "First", &first_id);
+        let mismatched = archivable_session(&store, "Wrong workspace", &second_id);
+        let last = archivable_session(&store, "Last", &first_id);
+        for id in [&first.id, &mismatched.id, &last.id] {
+            store.archive_session(id).unwrap();
+        }
+
+        let result = restore_archived_sessions_in(
+            &store,
+            &app_state,
+            &[
+                first.id.clone(),
+                "missing".to_string(),
+                mismatched.id.clone(),
+                last.id.clone(),
+            ],
+        );
+
+        assert_eq!(
+            result
+                .restored
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![first.id.as_str(), last.id.as_str()]
+        );
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            failure_reason(&result.failed, "missing"),
+            "archived session not found"
+        );
+        assert_eq!(
+            failure_reason(&result.failed, &mismatched.id),
+            "workspace mismatch"
+        );
+        assert!(store.get_session(&first.id).unwrap().is_some());
+        assert!(store.get_session(&last.id).unwrap().is_some());
+        assert!(store
+            .get_archived_session(&mismatched.id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn delete_batch_itemizes_failures_and_continues() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+        let first = archivable_session(&store, "First", &first_id);
+        let mismatched = archivable_session(&store, "Wrong workspace", &second_id);
+        let last = archivable_session(&store, "Last", &first_id);
+        for id in [&first.id, &mismatched.id, &last.id] {
+            store.archive_session(id).unwrap();
+        }
+
+        let result = delete_archived_sessions_in(
+            &store,
+            &app_state,
+            &[
+                first.id.clone(),
+                "missing".to_string(),
+                mismatched.id.clone(),
+                last.id.clone(),
+            ],
+        );
+
+        assert_eq!(result.deleted_count, 2);
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            failure_reason(&result.failed, "missing"),
+            "archived session not found"
+        );
+        assert_eq!(
+            failure_reason(&result.failed, &mismatched.id),
+            "workspace mismatch"
+        );
+        assert!(store.get_archived_session(&first.id).unwrap().is_none());
+        assert!(store.get_archived_session(&last.id).unwrap().is_none());
+        assert!(store
+            .get_archived_session(&mismatched.id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn batch_results_serialize_itemized_failures() {
+        let archive_result = ArchiveSessionsBatchResult {
+            archived: Vec::new(),
+            failed: vec![SessionBatchFailure {
+                id: "session-1".to_string(),
+                reason: "session is running".to_string(),
+            }],
+        };
+        let wire = serde_json::to_value(&archive_result).unwrap();
+        assert!(wire.get("archived").is_some());
+        assert_eq!(wire["failed"][0]["id"], "session-1");
+        assert_eq!(wire["failed"][0]["reason"], "session is running");
+
+        let delete_result = DeleteArchivedSessionsBatchResult {
+            deleted_count: 2,
+            failed: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&delete_result).unwrap()["deleted_count"],
+            2
+        );
     }
 
     #[test]

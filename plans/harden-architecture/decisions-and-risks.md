@@ -302,3 +302,51 @@ Net diff: 9 files +998/-203 (plus review-fix removals). IPC contract change (int
 | typecheck / format:check | same pre-existing failures only |
 
 **Stop:** Wave 4 closed. Next by rank: #5 (archive/restore/deletion batch partial completion) — smaller surface — or #6/#7.
+
+# Wave 5 — archive/restore/deletion batch partial completion (hotspot #5)
+
+2026-12-14, branch `harden/wave-5-archive-batches` in sibling worktree `gospel-architecture-w5`, based on dev tip `288d72a` (waves 1-4 merged). Scope: batch archive/restore/delete must never leave silent partial state — every item attempts, every failure itemizes, lists always reload. Wave closed; nothing merged.
+
+## Semantics decision (sign-off requested)
+
+**Best-effort with itemized results at every level**, chosen over atomic batches: atomicity would let one stale row veto everything the user asked for — strictly worse than the bug being fixed. Batch commands now return `{succeeded, failed: [{id, reason}]}`; the UI aggregates one itemized toast. Flagged as the wave's one product-flavored decision.
+
+## Confirmed bugs fixed
+
+**1. Cross-workspace batches silently stopped after the first group.** `ensureSessionWorkspaceActive` compared against the render-time-captured workspace: processing group B then group A never switched back, backend validation rejected, the handler bailed mid-batch with earlier groups committed and **no toast at all**. Red evidence: `expected ['ws-2'] to deeply equal ['ws-2','ws-1']`. Fix: loop-local workspace tracking threaded through every batch handler. The cold review caught that **export** had the same defect in concatenation form (aborting mid-export discarding payloads) — fixed in-wave with a discriminating regression test.
+
+**2. Mid-batch item failure aborted the remainder with no itemization and no reload.** Store loops aborted on first error; `reloadArchiveData` ran only on success, leaving lists showing already-committed items. Red evidence both. Fix: store loops continue-on-error with honest reasons (`session is a draft`, `already archived`, `session not found`, ...); reload moved to `finally` on all paths.
+
+**3. Re-click during a batch invoked it twice.** `archiveActionsDisabled` was plumbed but hardwired `false`. Wired to real in-flight state; review extended coverage to export/import/expired-delete/maintenance, closing the delete-expired-during-batch-delete gap.
+
+**4. Archive batch semantics vs in-flight turns.** `mutate_if_idle` refused the whole group for one running session. Now exclusion-based (`mutate_excluding_in_flight`): running sessions itemize as `session is running`, everything else archives — wave-1 no-overtaking invariant fully preserved (exclusion computed inside the registry lock; registration between check and mutation is impossible because registration takes the same lock — independently verified by the cold review).
+
+**5. Auto-archive cross-workspace starvation (adversarial review, medium).** Any itemized failure became a wholesale `Err`, skipping all later workspaces forever and misreporting committed work as total failure. Fixed with per-workspace failure isolation; retention-delete conservative behavior preserved exactly (any archive failure still skips the permanent delete).
+
+## Adversarial review dispositions
+
+| Finding | Disposition |
+|---|---|
+| Export workspace tracking (high) | **Fixed in-wave** (part of bug 1). |
+| Auto-archive starvation (medium) | **Fixed in-wave** (bug 5). |
+| Re-click gap for sibling actions (low) | **Fixed in-wave** (part of bug 3). |
+| Registry lock held across batch — ms-scale Stop delay | **Logged.** Same accepted pattern as wave 1; batches are short SQLite transactions. |
+| Drawer selection clears optimistically rather than per-succeeded-id | **Logged.** Cosmetic; precise reconciliation needs broader callback coupling. |
+
+The review independently verified: exclusion handoff race-free, delete cascades clean (FK ON DELETE CASCADE), no wrong-workspace binding possible (INSERT...SELECT preserves stored workspace_id), itemized honesty down to duplicate ids, backward-compat shim cannot misfire, single-session commands unchanged, restore correctly needs no idle guard.
+
+## Verification log (wave 5)
+
+| Command | Result |
+|---|---|
+| RED evidence | cross-workspace stall, missing itemization/reload, double-invoke — all red pre-fix |
+| `cargo test --locked` | **929 passed, 0 failed** post-fixes |
+| `bun run test` | **567/567 in 43 files** |
+| clippy / rustfmt / biome | clean |
+| `spock spec/` + `--no-cache` | 8/8 both |
+| agent-contracts / version:check | PASS / verified |
+| typecheck / format:check | pre-existing failures only; SessionDrawer format failure incidentally fixed |
+
+**Environmental note:** verification was interrupted by a 100%-full disk (145 GiB main-checkout target cache); resolved with user approval by cleaning merged waves' worktree build artifacts (~47 GiB reclaimed).
+
+**Stop:** Wave 5 closed. Next by rank: #6 (verification note ordering) or #7 (workspace switching/snapshot ownership).
