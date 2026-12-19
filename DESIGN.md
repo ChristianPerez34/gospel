@@ -25,19 +25,19 @@ Tokens live in `src/styles/tokens.css`. The existing semantic aliases remain the
 
 | Token | Dark value | Role |
 | --- | --- | --- |
-| `--surface-sunken` | `#12120f` | Navigation and secondary monitor |
-| `--surface-base` | `#1c1b17` | Working canvas |
-| `--surface-elevated` | `#26251f` | Composer and tools |
-| `--surface-overlay` | `#34322a` | Inset controls |
-| `--surface-line` | `#504c3e` | Dividers |
-| `--text-primary` | `#f6eddb` | Titles, conversation, primary information |
-| `--text-secondary` | `#d1c5b3` | Task previews and supporting information |
-| `--text-muted` | `#aea294` | Timestamps, metadata, secondary labels |
-| `--accent-action` | `#ffd153` | Primary action, selection, chapter numbers and focus |
-| `--accent-structure` | `#ffda77` | Links, inline code and prompt text |
-| `--status-success` | `#a4d699` | Running work |
-| `--accent-signal` | `#ffb877` | Approval requests and unread replies |
-| `--status-error` | `#ff8b7d` | Failed tasks and actionable errors |
+| `--surface-sunken` | `oklch(0.181 0.00598 106.98)` | Navigation and secondary monitor |
+| `--surface-base` | `oklch(0.22174 0.00772 95.41)` | Working canvas |
+| `--surface-elevated` | `oklch(0.26341 0.01094 99.32)` | Composer and tools |
+| `--surface-overlay` | `oklch(0.31649 0.01406 95.49)` | Inset controls |
+| `--surface-line` | `oklch(0.41609 0.02298 93.94)` | Dividers |
+| `--text-primary` | `oklch(0.94835 0.02572 84.59)` | Titles, conversation, primary information |
+| `--text-secondary` | `oklch(0.82837 0.02804 78.16)` | Task previews and supporting information |
+| `--text-muted` | `oklch(0.71852 0.0243 71.68)` | Timestamps, metadata, secondary labels |
+| `--accent-action` | `oklch(0.87844 0.14903 88.6)` | Primary action, selection, chapter numbers and focus |
+| `--accent-structure` | `oklch(0.89983 0.12517 89.3)` | Links, inline code and prompt text |
+| `--status-success` | `oklch(0.82552 0.09834 139.99)` | Running work |
+| `--accent-signal` | `oklch(0.83548 0.11601 62.64)` | Approval requests and unread replies |
+| `--status-error` | `oklch(0.76032 0.14304 28.07)` | Failed tasks and actionable errors |
 
 Light mode uses warm paper, dark ink and ochre controls. State always includes a written label. Do not reuse the running color for decorative accents.
 
