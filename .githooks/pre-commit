@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+# Check the index, even when a file is only partially staged.
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot"' EXIT
+git checkout-index --all --prefix="$snapshot/"
+unset $(git rev-parse --local-env-vars)
+ln -s "$PWD/node_modules" "$snapshot/node_modules"
+(cd "$snapshot" && bun run check:commit)

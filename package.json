@@ -4,6 +4,7 @@
   "version": "0.1.0-alpha.2",
   "type": "module",
   "scripts": {
+    "prepare": "sh scripts/install-hooks.sh",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
@@ -23,7 +24,9 @@
     "clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings",
     "rustfmt": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check",
     "agent-contracts": "bun scripts/check-agent-contracts.mjs",
-    "check": "bun run typecheck && biome check . && bun run clippy && bun run rustfmt && bun run agent-contracts"
+    "check:commit": "biome check . && bun run typecheck && bun run rustfmt && bun run agent-contracts",
+    "check:push": "bun run clippy && bun run test && cargo test --locked --manifest-path src-tauri/Cargo.toml && spock spec/ && bun run version:check",
+    "check": "bun run check:commit && bun run clippy"
   },
   "dependencies": {
     "@base-ui/react": "^1.6.0",

@@ -20,4 +20,10 @@ Provider definitions are stored in Gospel's app settings database. API keys use 
 
 Install dependencies with `bun install`, then run `bun tauri dev`.
 
+`bun install` activates `.githooks` for this clone. Commits check the staged snapshot
+with `bun run check:commit`. Push the checked-out commit with a clean tracked tree;
+`bun run check:push` requires [Spock](https://spock.leostera.dev) 0.18.0 and Z3.
+PRs to `dev`, `main` and `master` run both checks and `bun run build`. Require
+**Code Quality Gates** in GitHub branch rules to block merges on failure.
+
 The canonical app version is stored in `src-tauri/Cargo.toml`. See [the release guide](docs/releasing.md) before publishing a build.

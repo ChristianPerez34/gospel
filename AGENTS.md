@@ -4,6 +4,13 @@ This project uses [Bun](https://bun.sh/) as its package manager (`bun.lock` is p
 
 ## Running tests
 
+Run `bun install` to activate the repository hooks. On any commit or push
+failure, diagnose and fix the cause, rerun the failed gate (`bun run check:commit`
+or `bun run check:push`) and retry only when green. Never bypass hooks with
+`--no-verify`, override the hook path, or weaken checks. If blocked, report the
+failure instead of pushing. For architectural hardening waves, require a regression
+check, relevant invariant verification and independent review before closing a wave.
+
 The frontend test suite uses [Vitest](https://vitest.dev). Always run it with:
 
 ```bash
