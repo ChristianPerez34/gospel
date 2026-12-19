@@ -997,15 +997,19 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-action) 45%, transparent);
 }
 
-.running-card strong {
+.running-card strong,
+.command-task-copy strong {
   display: -webkit-box;
   overflow: hidden;
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 600;
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+.running-card strong {
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .running-card-top {
@@ -1204,12 +1208,6 @@
 }
 
 .command-task-copy strong {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  color: var(--text-primary);
   font-weight: normal;
   letter-spacing: -0.035em;
 }
