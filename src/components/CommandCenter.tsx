@@ -252,12 +252,6 @@ export function CommandCenter({
                 </label>
               </div>
             </div>
-            <div className="command-task-columns" aria-hidden="true">
-              <span>Task / latest activity</span>
-              <span>Workspace</span>
-              <span>Status</span>
-              <span>Updated</span>
-            </div>
             <ul
               className="command-task-list"
               aria-label="All workspace tasks"
@@ -268,7 +262,9 @@ export function CommandCenter({
                 const activity = activityFor(activityBySession, session.id);
                 const title = normalizeSingleLineText(session.title) || "Untitled";
                 const workspaceName = normalizeSingleLineText(projectName(session)) || "Unscoped";
-                const preview = sessionActivityPreview(session, liveTurnsBySession[session.id]);
+                const turn = liveTurnsBySession[session.id];
+                const preview =
+                  turn || session.messages.length ? sessionActivityPreview(session, turn) : null;
                 return (
                   <li key={session.id}>
                     <button
@@ -280,14 +276,13 @@ export function CommandCenter({
                       aria-label={`Open ${title} in ${workspaceName}`}
                     >
                       <span className="command-task-content">
-                        <span className="command-task-icon">
-                          <CircleDot size={16} aria-hidden="true" />
-                        </span>
                         <span className="command-task-copy">
                           <strong dir="auto">{title}</strong>
-                          <span className="command-task-preview" dir="auto">
-                            {preview.replace(/\s+/g, " ").slice(0, 180)}
-                          </span>
+                          {preview && (
+                            <span className="command-task-preview" dir="auto">
+                              {preview.slice(0, 180)}
+                            </span>
+                          )}
                           <span className="command-task-model">{sessionModelLabel(session)}</span>
                         </span>
                       </span>
@@ -351,20 +346,11 @@ export function CommandCenter({
                 </label>
               </div>
             </div>
-            <div className="command-task-columns" aria-hidden="true">
-              <span>Task / latest activity</span>
-              <span>Workspace</span>
-              <span>Status</span>
-              <span>Updated</span>
-            </div>
             <ul className="command-task-list" aria-hidden="true">
               {["sk-1", "sk-2", "sk-3", "sk-4"].map((id) => (
                 <li key={id}>
                   <div className="command-task-row is-idle">
                     <span className="command-task-content">
-                      <span className="command-task-icon">
-                        <CircleDot size={16} />
-                      </span>
                       <span className="command-task-copy">
                         <span className="block h-4 w-56 max-w-[75%] rounded bg-surface-overlay" />
                         <span className="mt-1.5 block h-3 w-40 max-w-[60%] rounded bg-surface-elevated" />
