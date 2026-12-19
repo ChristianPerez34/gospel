@@ -1195,14 +1195,22 @@
   flex: 1;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 4px;
   min-width: 0;
+  /* Reserve two title lines, the preview, model and gaps during live updates. */
+  font: clamp(21px, 2.1vw, 29px) / 1.1 var(--font-reading);
+  min-height: calc(2lh + 18px + 18px + 8px);
 }
 
 .command-task-copy strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
   overflow-wrap: anywhere;
   color: var(--text-primary);
-  font: clamp(21px, 2.1vw, 29px) / 1.1 var(--font-reading);
+  font-weight: normal;
   letter-spacing: -0.035em;
 }
 
@@ -1211,14 +1219,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font: 11.5px / 18px var(--font-body);
 }
 
 .command-task-model {
   overflow: hidden;
   color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font: 12px / 18px var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1523,8 +1530,8 @@
 
 .command-task-row:active,
 .task-rail-row:active,
-.task-rail-home button:active,
-.command-filters button:active,
+.task-rail-home button:not([aria-current="page"]):active,
+.command-filters button:not([aria-pressed="true"]):active,
 .live-task-item:active {
   background: var(--surface-overlay);
 }
@@ -1665,6 +1672,9 @@
   }
   .command-task-age {
     display: none;
+  }
+  .command-task-copy {
+    min-height: calc(2lh + 36px + 18px + 8px);
   }
   .command-task-preview {
     white-space: normal;
