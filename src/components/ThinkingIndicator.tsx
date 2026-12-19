@@ -11,7 +11,6 @@ const ORBIT_PATH =
 export function ThinkingIndicator() {
   const uid = useId();
   const maskId = `thinking-orbit-mask-${uid}`;
-  const gradientId = `thinking-orbit-pulse-${uid}`;
 
   return (
     <div
@@ -38,11 +37,6 @@ export function ThinkingIndicator() {
           focusable="false"
         >
           <defs>
-            <linearGradient id={gradientId} x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stopColor="currentColor" stopOpacity="0" />
-              <stop offset="50%" stopColor="currentColor" stopOpacity="1" />
-              <stop offset="100%" stopColor="currentColor" stopOpacity="0" />
-            </linearGradient>
             <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width="560" height="36">
               <path
                 className="thinking-orbit-path-mask"
@@ -64,7 +58,7 @@ export function ThinkingIndicator() {
               y="0"
               width="120"
               height="36"
-              fill={`url(#${gradientId})`}
+              fill="currentColor"
             />
           </g>
           <circle className="thinking-orbit-node" cx="66" cy="18" r="2" />

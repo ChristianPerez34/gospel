@@ -1094,6 +1094,7 @@ ${
                       <button
                         key={mode}
                         type="button"
+                        aria-pressed={themePreference === mode}
                         onClick={() => onThemePreferenceChange(mode)}
                         className={`p-3.5 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
                           themePreference === mode
@@ -1104,10 +1105,10 @@ ${
                         <div className="text-xs font-semibold capitalize">{mode}</div>
                         <div className="text-[10px] text-text-muted mt-1">
                           {mode === "dark"
-                            ? "Geist Dark (Default)"
+                            ? "Canon Dark (default)"
                             : mode === "light"
-                              ? "Crisp high-contrast light"
-                              : "Synchronize with macOS"}
+                              ? "Canon Light"
+                              : "Match system appearance"}
                         </div>
                       </button>
                     ))}
