@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+# Only report success for the revision we actually tested.
+head=$(git rev-parse HEAD)
+check=false
+while read -r local_ref local_oid remote_ref remote_oid; do
+  [ "$local_ref" != "(delete)" ] || continue
+  if [ "$(git rev-parse "$local_oid^{commit}")" != "$head" ]; then
+    echo "Check out $local_ref before pushing it so checks run on that commit." >&2
+    exit 1
+  fi
+  check=true
+done
+[ "$check" = true ] || exit 0
+if ! git diff --quiet HEAD --; then
+  echo "Tracked changes differ from HEAD. Commit or set them aside before pushing." >&2
+  exit 1
+fi
+# Tests initialize their own repositories. Never point them at the caller's Git directory.
+unset $(git rev-parse --local-env-vars)
+bun run check:push
