@@ -14,7 +14,7 @@ function mockPreferences(value: string | null) {
 
 function savedPreferences(): unknown {
   const calls = invokeMock.mock.calls.filter(([command]) => command === "set_model_preferences");
-  const last = calls.at(-1);
+  const last = calls[calls.length - 1];
   return last ? JSON.parse((last[1] as { value: string }).value) : undefined;
 }
 

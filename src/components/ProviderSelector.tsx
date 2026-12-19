@@ -80,8 +80,8 @@ export function ProviderVisibilitySwitch({
       title={label}
     >
       <span
-        className={`absolute top-0.5 left-0.5 w-4 h-4 bg-text-inverse rounded-full transition-transform duration-150 ease-out-quart ${
-          visible ? "translate-x-4" : ""
+        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full transition-transform duration-150 ease-out-quart ${
+          visible ? "translate-x-4 bg-text-inverse" : "bg-text-secondary"
         }`}
       />
     </button>

@@ -1331,7 +1331,7 @@ function AppShellContent() {
     document.documentElement.dataset.themePreference = themePreference;
     document.documentElement.style.colorScheme = resolvedTheme;
 
-    const themeColors = { dark: "#131418", light: "#f9fafc" } as const;
+    const themeColors = { dark: "#1c1b17", light: "#fffdf6" } as const;
     const activeColor = themeColors[resolvedTheme];
     const darkMeta = document.querySelector<HTMLMetaElement>(
       'meta[name="theme-color"][media*="dark"]'

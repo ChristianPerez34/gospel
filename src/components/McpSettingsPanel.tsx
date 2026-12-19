@@ -819,8 +819,8 @@ function Toggle({
       onClick={() => onChange(!checked)}
     >
       <span
-        className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-text-inverse transition-transform duration-150 ease-out-quart ${
-          checked ? "translate-x-4" : ""
+        className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full transition-transform duration-150 ease-out-quart ${
+          checked ? "translate-x-4 bg-text-inverse" : "bg-text-secondary"
         }`}
       />
     </button>

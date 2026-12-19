@@ -39,7 +39,6 @@
   --color-status-success: var(--gospel-status-success);
 
   --color-agent-cyan: var(--gospel-agent-cyan);
-  --color-agent-violet: var(--gospel-agent-violet);
   --color-agent-amber: var(--gospel-agent-amber);
   --color-agent-rose: var(--gospel-agent-rose);
 
@@ -135,11 +134,11 @@
 }
 
 .prose :not(pre) > code {
-  background-color: var(--code-block-background);
-  border: 1px solid color-mix(in srgb, var(--surface-overlay) 82%, var(--text-muted) 18%);
+  background-color: var(--inline-code);
+  border: 1px solid var(--surface-line);
   border-radius: var(--radius-sm);
   padding: 1px 4px;
-  color: color-mix(in srgb, var(--accent-action) 72%, var(--text-primary) 28%);
+  color: var(--accent-structure);
 }
 
 .prose table {
@@ -238,8 +237,8 @@ a {
 }
 
 ::selection {
-  background: color-mix(in srgb, var(--accent-action) 62%, transparent);
-  color: var(--text-primary);
+  background: var(--accent-action);
+  color: var(--text-inverse);
 }
 
 button,
@@ -696,13 +695,7 @@ summary,
   flex-direction: column;
   overflow: hidden;
   border-right: 0;
-  background:
-    radial-gradient(
-      ellipse 60% 42% at 50% 0%,
-      color-mix(in srgb, var(--accent-action) 5%, transparent),
-      transparent
-    ),
-    var(--surface-base);
+  background: var(--surface-base);
 }
 
 .task-rail-toggle-count {
@@ -751,7 +744,6 @@ summary,
   border-inline-end: 1px solid var(--surface-overlay);
   background: var(--surface-elevated);
 
-  box-shadow: 20px 0 40px -15px rgba(0, 0, 0, 0.5);
   transform: translateX(-100%);
   transition: transform 200ms var(--ease-drawer);
 }
@@ -1076,11 +1068,6 @@ summary,
   scrollbar-gutter: stable;
 }
 
-.chat-feed {
-  padding-top: var(--space-6);
-  padding-bottom: var(--space-6);
-}
-
 .chat-empty-state > div {
   max-width: min(560px, calc(100vw - 48px));
   padding: var(--space-6);
@@ -1090,7 +1077,27 @@ summary,
 .chat-feed {
   width: min(100%, 860px);
   margin-inline: auto;
-  gap: 28px;
+  padding-block: 22px;
+  gap: 14px;
+}
+
+@media (min-width: 1000px) {
+  .chat-feed {
+    padding-block: 30px;
+    gap: 32px;
+  }
+
+  .chat-feed :is(.agent-turn, .message-block) {
+    position: relative;
+  }
+
+  .chat-feed .message-actions {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 0;
+    width: auto;
+    margin: 0;
+  }
 }
 
 .agent-turn,
@@ -1113,7 +1120,7 @@ summary,
 
 /* Live reasoning inherits the orbital scan/edge language only while streaming. */
 .agent-reasoning-block {
-  --reasoning-accent: var(--agent-cyan);
+  --reasoning-accent: var(--accent-structure);
   position: relative;
   overflow: hidden;
   isolation: isolate;
@@ -1126,12 +1133,7 @@ summary,
   left: 0;
   width: 2px;
   border-radius: var(--radius-full);
-  background: linear-gradient(
-    180deg,
-    transparent,
-    color-mix(in srgb, var(--reasoning-accent) 72%, var(--text-inverse) 8%),
-    transparent
-  );
+  background: var(--reasoning-accent);
   content: "";
   opacity: 0.42;
 }
@@ -1139,25 +1141,6 @@ summary,
 .agent-reasoning-block[data-phase="delta"]::before {
   opacity: 0.72;
   animation: reasoning-edge-pulse 2s ease-in-out infinite;
-}
-
-.agent-reasoning-block[data-phase="delta"]::after {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 1;
-  width: 88px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--reasoning-accent) 8%, transparent),
-    transparent
-  );
-  content: "";
-  pointer-events: none;
-  transform: translateX(-110%);
-  animation: reasoning-scan-sweep 2.9s var(--ease-in-out) infinite;
 }
 
 @keyframes reasoning-edge-pulse {
@@ -1173,15 +1156,9 @@ summary,
   }
 }
 
-@keyframes reasoning-scan-sweep {
-  54%,
-  100% {
-    transform: translateX(calc(100vw + 110%));
-  }
-}
-
 .agent-text-block,
 .message-body-agent {
+  font: 18px / 1.48 var(--font-reading);
   padding: 4px 0;
   border: 0;
   background: transparent;
@@ -1191,8 +1168,12 @@ summary,
 .message-body-user {
   margin-left: 30px;
   width: calc(100% - 30px);
-  background: var(--surface-elevated);
-  border: 1px solid var(--surface-line);
+  background: var(--surface-prompt);
+  border-block: 1px solid var(--prompt-line);
+  border-radius: 0;
+  font-size: 15px;
+  font-weight: 620;
+  color: var(--accent-structure);
 }
 
 /* Reserve fixed width so Copy → Copied never resizes the button or nudges siblings. */
@@ -1203,7 +1184,7 @@ summary,
 
 .agent-avatar {
   background: var(--accent-action);
-  border-radius: 6px;
+  border-radius: 2px;
 }
 
 .chat-earlier {
@@ -1301,13 +1282,7 @@ summary,
 .activity-step-body pre,
 .review-finding pre {
   border: 1px solid var(--surface-overlay) !important;
-  background:
-    repeating-linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--text-primary) 1.5%, transparent) 0 1px,
-      transparent 1px 24px
-    ),
-    var(--code-block-background) !important;
+  background: var(--code-block-background) !important;
 }
 
 .input-bar {
@@ -1323,8 +1298,9 @@ summary,
 }
 .composer-deck {
   border: 1px solid var(--surface-line);
+  border-top: 4px double var(--accent-action);
   background: var(--surface-elevated);
-  border-radius: 12px;
+  border-radius: 2px;
 }
 .composer-deck:focus-within {
   border-color: var(--accent-action);
@@ -1380,9 +1356,7 @@ summary,
 
 .review-summary,
 .review-finding {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.028), rgba(255, 255, 255, 0)),
-    color-mix(in srgb, var(--surface-base) 78%, var(--surface-elevated) 22%);
+  background: var(--surface-elevated);
 }
 
 .review-finding {

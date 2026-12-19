@@ -8,7 +8,7 @@ Primary: [Linear project issues on Mobbin](https://mobbin.com/screens/ef923b0e-9
 
 Secondary: [Motion tasks on Mobbin](https://mobbin.com/screens/0955ab12-2387-492c-a404-07d7f4b55f1d). Adapt explicit workspace attribution and an all-workspace task view. Workspace filtering changes the view, while switching a workspace changes where a new task runs.
 
-The reference screenshots are light interfaces. Gospel retains its existing dark-default theme and Geist typography. Emil Kowalski's interaction principles guide fast feedback, instant repeated navigation, and reduced motion.
+The approved direction is **Canon**. Edition’s gold chapter numbers and warm black surfaces meet Strike’s bold masthead and book typography. Dark is the default. Keep surfaces flat, use rules instead of gradients, and reserve gold for navigation, actions, and points of emphasis.
 
 | Decision | Implementation | Reason |
 | --- | --- | --- |
@@ -25,31 +25,31 @@ Tokens live in `src/styles/tokens.css`. The existing semantic aliases remain the
 
 | Token | Dark value | Role |
 | --- | --- | --- |
-| `--surface-sunken` | `#0b0c0f` | Full-height recessed navigation frame and secondary monitor |
-| `--surface-base` | `#131418` | Inset rounded working canvas |
-| `--surface-elevated` | `#1a1b21` | Composer, tools, hover feedback |
-| `--surface-overlay` | `#23252d` | Selected items and inset controls |
-| `--surface-line` | `rgba(255, 255, 255, 0.06)` | Whisper-quiet inset sheet edge and subtle dividers |
-| `--text-primary` | `#ededf0` | Titles, conversation, primary information |
-| `--text-secondary` | `#b7b8c2` | Task previews and supporting information |
-| `--text-muted` | `#9697a3` | Timestamps, metadata, secondary labels |
-| `--accent-action` | `#6e64cf` | Primary action, selection and focus |
-| `--accent-structure` | `#aba6ee` | Selected navigation and links on dark surfaces |
-| `--status-success` | `#79bd9a` | Running work |
-| `--accent-signal` | `#dfb56c` | Approval requests and unread replies |
-| `--status-error` | Existing semantic error token | Failed tasks and actionable errors |
+| `--surface-sunken` | `#12120f` | Navigation and secondary monitor |
+| `--surface-base` | `#1c1b17` | Working canvas |
+| `--surface-elevated` | `#26251f` | Composer and tools |
+| `--surface-overlay` | `#34322a` | Inset controls |
+| `--surface-line` | `#504c3e` | Dividers |
+| `--text-primary` | `#f6eddb` | Titles, conversation, primary information |
+| `--text-secondary` | `#d1c5b3` | Task previews and supporting information |
+| `--text-muted` | `#aea294` | Timestamps, metadata, secondary labels |
+| `--accent-action` | `#ffd153` | Primary action, selection, chapter numbers and focus |
+| `--accent-structure` | `#ffda77` | Links, inline code and prompt text |
+| `--status-success` | `#a4d699` | Running work |
+| `--accent-signal` | `#ffb877` | Approval requests and unread replies |
+| `--status-error` | `#ff8b7d` | Failed tasks and actionable errors |
 
-Light mode swaps surfaces and text, with darker green, amber, and violet foregrounds for contrast. State always includes a written label. Do not reuse the running color for decorative accents.
+Light mode uses warm paper, dark ink and ochre controls. State always includes a written label. Do not reuse the running color for decorative accents.
 
-Geist is the interface and conversation font. Monospace is reserved for code, model names, and compact timers. Main headings are 24–34px, task titles 13px, navigation 12px, supporting text 11–12px, and short metadata 9–10px. Use the existing 4px spacing scale. Default control radius is 6–8px; the composer uses 12px.
+Use heavy Geist for the uppercase command center masthead, Georgia for task titles and 18px agent replies, and Geist for controls and user prompts. Use monospace for code, model names, filters, workspace labels, and timers. Chapter numbers indicate position in the current view, not persistent task IDs.
 
 ## Application structure
 
-The shell uses an **Inset Canvas** frame (validated via prototype against a full-width command ribbon and a headerless floating HUD): on desktop (`>= 1000px`), the 264px task rail spans 100% full window height on `--surface-sunken` (`#0b0c0f`) with no vertical border wall, while the right-hand workspace (`TopBar` + `CommandCenter` / `ChatView`) floats as an inset rounded sheet (`border-radius: 12px`, `margin: 8px 8px 8px 0`) on `--surface-base` (`#131418`) with a 46px borderless context header inside the top of the sheet. Separating navigation from the working canvas via tonal surface depth and an 8px recessed frame eliminates harsh intersecting 1px wireframe borders while keeping the Command Center as the primary focal point.
+On desktop (`>= 1000px`), a vertical rule divides the full-height task rail from the workspace. A 46px context header sits above the canvas. The command center has a 920px maximum reading width and a double rule above and below the masthead.
 
 Home shows All workspaces / Overview and, when applicable, the global running count. It never shows an idle agent, a selected model, or a compute graph. Conversations show their workspace, editable task title, model, and that task's status. A background run cannot change the selected task's status to Acting. Settings stays in the same place across views. Clicking Gospel returns to the command center and leaves the focused task running in the background.
 
-The task rail is 264px wide and stays visible on desktop. Its top bar pairs the Gospel brand mark with a compact New task (`⌘N`) button, followed immediately by the Command center link and a borderless recessed task search input. Below the search bar sit Needs you, Running, and a chronological Recent list (with per-row workspace attribution) using borderless tonal pill rows (`border-radius: 8px`). Its footer anchors the Active workspace selector (name and path) above History & archive access. The workspace selector falls back to the inset context bar when navigation is collapsed.
+The 294px task rail pairs the Gospel brand mark with New task (`⌘N`), followed by Command center, search, Needs you, Running, and chronological Recent tasks. A gold rule marks the selected task. The footer anchors the Active workspace selector above History & archive. When collapsed, the workspace selector moves to the context bar.
 
 The command center contains a title, small cross-workspace status summary, status filters, search, workspace filter, and a task list. Rows show title, latest activity, model, workspace, state, and age or elapsed run time. Tasks needing attention come first, followed by running tasks and recent tasks ordered newest first. Rows keep their place while the pointer is over the list. Status filters update as work changes state. Filtering never switches the execution workspace. Counts describe all sessions, while the footer describes the current filtered view. With no tasks, hide empty filters, search, column headings, and zero-count summaries; show a clear first-task instruction and keep the New task action visible.
 
@@ -71,7 +71,7 @@ Returning to the overview clears the focused session. The conversation composer 
 
 Conversation content uses a centered reading width of 860px. Agent text is unboxed; user messages have a subtle inset surface. Tool activity uses compact disclosure rows, with details available on demand. Do not decorate tool rows with simulated window controls, terminal prompts, large colored borders, or glow effects.
 
-Previews prefer a pending approval title, then a currently calling tool, then public response text. They never show reasoning or raw tool arguments. Session records loaded without messages show an honest continuation prompt until opened. Idle does not imply task completion: there is no persisted completion state in the current session model.
+Previews prefer a pending approval title, then a currently calling tool, then public response text. They never show reasoning or raw tool arguments. Task rows omit the preview when no messages or live turn are loaded. Idle does not imply task completion: there is no persisted completion state in the current session model.
 
 Settings, provider configuration, archive operations, approval cards, and command search reuse the same semantic foundations. Retain their validation and error recovery behavior.
 

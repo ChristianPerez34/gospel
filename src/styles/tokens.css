@@ -29,29 +29,32 @@
 }
 
 :root {
-  --gospel-surface-base: #131418;
-  --gospel-surface-elevated: #1a1b21;
-  --gospel-surface-overlay: #23252d;
-  --gospel-surface-sunken: #0b0c0f;
-  --gospel-surface-line: rgba(255, 255, 255, 0.06);
+  --gospel-surface-base: #1c1b17;
+  --gospel-surface-elevated: #26251f;
+  --gospel-surface-overlay: #34322a;
+  --gospel-surface-sunken: #12120f;
+  --gospel-surface-line: #504c3e;
+  --surface-selected: #3a311b;
+  --surface-prompt: #302b1d;
+  --prompt-line: #746336;
+  --inline-code: #15140f;
   --gospel-scrim: rgb(5 6 7 / 0.68);
 
-  --gospel-text-primary: #ededf0;
-  --gospel-text-secondary: #b7b8c2;
-  --gospel-text-muted: #9697a3;
-  --gospel-text-inverse: #ffffff;
+  --gospel-text-primary: #f6eddb;
+  --gospel-text-secondary: #d1c5b3;
+  --gospel-text-muted: #aea294;
+  --gospel-text-inverse: #101110;
 
-  --gospel-accent-action: #6e64cf;
-  --gospel-accent-structure: #aba6ee;
-  --gospel-accent-signal: #dfb56c;
+  --gospel-accent-action: #ffd153;
+  --gospel-accent-structure: #ffda77;
+  --gospel-accent-signal: #ffb877;
   --gospel-accent-data: oklch(0.7 0.13 30);
 
-  --gospel-status-error: oklch(0.65 0.2 25);
-  --gospel-status-warning: oklch(0.75 0.15 85);
-  --gospel-status-success: #79bd9a;
+  --gospel-status-error: #ff8b7d;
+  --gospel-status-warning: var(--gospel-accent-signal);
+  --gospel-status-success: #a4d699;
 
   --gospel-agent-cyan: oklch(0.75 0.12 195);
-  --gospel-agent-violet: oklch(0.65 0.18 300);
   --gospel-agent-amber: oklch(0.72 0.15 80);
   --gospel-agent-rose: oklch(0.65 0.18 10);
 
@@ -59,6 +62,7 @@
     "Geist Variable", "Geist Variable Fallback", system-ui, -apple-system, sans-serif;
   --gospel-font-body:
     "Geist Variable", "Geist Variable Fallback", system-ui, -apple-system, sans-serif;
+  --font-reading: Georgia, "Times New Roman", serif;
   --gospel-font-mono: "Geist Mono", "JetBrains Mono", "Fira Code", "Menlo", "Consolas", monospace;
 
   --gospel-font-size-display: 32px;
@@ -105,7 +109,7 @@
   --gospel-titlebar-height: 0px;
   --gospel-topbar-height: 60px;
   --gospel-input-min-height: 56px;
-  --gospel-sidebar-width: 264px;
+  --gospel-sidebar-width: 294px;
   --gospel-panel-width: 500px;
   --gospel-context-panel-width: 320px;
 
@@ -131,7 +135,6 @@
   --status-success: var(--gospel-status-success);
 
   --agent-cyan: var(--gospel-agent-cyan);
-  --agent-violet: var(--gospel-agent-violet);
   --agent-amber: var(--gospel-agent-amber);
   --agent-rose: var(--gospel-agent-rose);
 
@@ -193,25 +196,30 @@
 }
 
 [data-theme="light"] {
-  --gospel-surface-base: oklch(0.985 0.003 260);
-  --gospel-surface-elevated: oklch(1 0.002 260);
-  --gospel-surface-overlay: oklch(0.945 0.004 260);
-  --gospel-surface-sunken: oklch(0.93 0.004 260);
-  --gospel-surface-line: oklch(0.18 0.01 260 / 0.075);
+  --gospel-surface-base: #fffdf6;
+  --gospel-surface-elevated: #f8f5eb;
+  --gospel-surface-overlay: #eae5d6;
+  --gospel-surface-sunken: #f2efe5;
+  --gospel-surface-line: #d9d2bf;
+  --surface-selected: #f4e5bc;
+  --surface-prompt: #fbf1d5;
+  --prompt-line: #bb9545;
+  --inline-code: #f4efdf;
   --gospel-scrim: oklch(0.1 0 260 / 0.35);
 
-  --gospel-text-primary: oklch(0.18 0.01 260);
-  --gospel-text-secondary: oklch(0.35 0.01 260);
-  --gospel-text-muted: oklch(0.48 0.008 260);
+  --gospel-text-primary: #26231c;
+  --gospel-text-secondary: #504a3c;
+  --gospel-text-muted: #68604e;
+  --gospel-text-inverse: #fffdf6;
 
   --gospel-status-success: #28734c;
   --gospel-status-error: #b74139;
   --gospel-status-warning: #8d601f;
-  --gospel-accent-action: #6258b7;
+  --gospel-accent-action: #805800;
   --gospel-accent-signal: #8d601f;
-  --gospel-accent-structure: #51479c;
+  --gospel-accent-structure: #704b00;
   --gospel-agent-cyan: oklch(0.48 0.11 195);
-  --code-block-background: oklch(0.97 0.003 260);
+  --code-block-background: var(--gospel-surface-sunken);
   --shadow-dialog: 0 16px 48px rgba(0, 0, 0, 0.12);
   --shadow-floating: 0 8px 24px rgba(0, 0, 0, 0.08);
 }
