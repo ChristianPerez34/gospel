@@ -1,6 +1,6 @@
 # Gospel | Step 0: decisions and risks
 
-**Paused for scope review.** 2026-12-13, audit only. No wave selected or started. The [hotspot inventory](hotspot-inventory.md) contains the evidence and dispositions. Ranks are proposals, not observed incidents.
+**2026-12-20: keep the campaign open.** All nine original ranks have been addressed. The [residual-risk audit](#residual-risk-audit-after-follow-up-wave-10) found two remaining paths to lost work and a mismatched skill score. The sizing decisions below are historical.
 
 **Snapshot.** `audit/architecture-sizing`, isolated sibling worktree `gospel-architecture-sizing`, based on `dev` at `1981cb6bb21ebad33e728462c3a91ec27a76f12f`. The original checkout had untracked `audit/` and `cook/`; neither was copied nor changed. The skill dispatcher did not list `harden-architecture`, so I used its installed `SKILL.md` Step 0 directly. `find-implicit-state-machines` was unavailable; the map is manual. `software-systems-bootstrap` ran in audit mode.
 
@@ -477,3 +477,33 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Limits.** Ordering is per mounted hook. A stalled Sync delays later availability reads. The UI has one guarded forced-refresh entry point. No ordinary desktop path was found that aborts a Rust fetch leader or launches multiple simultaneous forced requests from that hook. Those separate audit probes do not justify changing Rust cache or cancellation behavior.
 
 **Review and verification.** Independent behavior and standards reviews found no blockers; clarified the provider fixture name. Both the Settings regression and rejection recovery test passed. 70 targeted tests, 589 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models, commit and push gates, build and React Doctor changed-file checks passed. No modeled action or field changed.
+
+## Residual-risk audit after follow-up wave 10
+
+2026-12-20 · `dev` at `9dd9efe` (#384 merged) · `audit/hardening-closeout`
+
+**Decision: keep open for two focused fixes.** The original nine ranks are covered by waves 1–5, verification notes (#376), workspace snapshots (#377) and quality gates (#375). The remaining work below meets the original lost-work cutoff. Reassess closure after both fixes; do not expand either into a general subsystem rewrite.
+
+### 1. Skill optimization results (D7)
+
+**Lost rejection history.** In AppShell, open the command palette → Optimize skill, enter a skill with a hold-out task and click Optimize. Leave the command pending, close the panel, reopen it and optimize the same skill. Two `optimize_skill_from_sessions` calls were pending before either was released. `useStagedSkills` owns `optimizing` only for the life of the panel. The Rust command runs asynchronously and both runs can reach `skill_opt.rs::conclude_optimization`.
+
+For each of 32 distinct skill names in a temporary workspace, release two threads at a barrier. Each calls `record_rejected_edits` with a distinct append edit, current score 1 and candidate score 0. Join both successful calls and read back with `load_rejected_edits`. **32/32 trials retained only one of two records.** Each rename is atomic, but both writers can read the same prior array. The barrier synchronized starts, not the individual reads and writes. This does not measure frequency during real model calls.
+
+**Wrong score beside an adoptable candidate.** No concurrency required. Call `conclude_optimization` for one skill with means 0.5 → 1.0, then for a different candidate with 0.5 → 0.0. The staged file still matched the accepted candidate byte for byte. `list_staged_skills` returned `staged=true`, `has_rejected=true` and `candidate_mean=0.0`. Both branches write the same report; `SkillOptPanel` places the latest scores beside the earlier staged diff and Adopt button. The gate itself rejected the second candidate correctly.
+
+**Acceptance.** Preserve both successful rejection records for the same workspace and skill. Verify the score shown with an adoptable diff belongs to that candidate or is absent, including after a later rejection. Retain explicit adoption and the strict gate in ADR 0011. A panel-only busy flag cannot protect the stored artifacts.
+
+### 2. Manual MCP server drafts (D6)
+
+**Newer draft discarded.** In `McpSettingsPanel`, add a URL and click Add and connect. Let creation and trust succeed, hold `set_mcp_server_enabled` pending, then click Add and paste a second URL. The second value was present before the first request resolved. After success the editor was gone. `saveDraft` clears the current draft and editing ID unconditionally after awaiting its own operation. The native enable command awaits `McpRuntime::connect_and_report`, so no out-of-order IPC delivery is required.
+
+**Acceptance.** A completed save must not erase later input or another server's edit. Cover creation and editing, failure with retry, and the normal unchanged-draft success case. This probe showed unsaved input loss, not deletion of a saved server or a rollback failure in the separate import transaction.
+
+### Remaining dispositions and evidence limits
+
+- **D1–2:** #332 is closed as completed, but `lib.rs` still installs `store: None` on session-store initialization failure. Do not infer an in-memory fallback from issue status. Keep storage policy and portable agent identity as product decisions. `ArchivedSessionExportItem` still omits the workspace-local agent binding.
+- **D3–5, D8–9:** Retain the prior limits: model/variant rollback beyond the tested case, discovery cancellation and multiple forced fetches, cross-process credential writes, a live completion during first-page loading, and native policy response reversal. No new reproduction for those schedules. The earlier reload/run recovery and workspace-write limitations remain recorded in waves 2–3.
+- **D10:** [#384 CI](https://github.com/ChristianPerez34/gospel/actions/runs/50684153066) spent 7m39s of 9m14s in push checks. One aggregate timing cannot attribute a bottleneck to the two 1.1s waits or justify sharding. X1–4 remain outside this audit.
+- **Method:** Four temporary probes on the merged base. `bun run test` exercised AppShell and the MCP panel with mocked IPC; `cargo test --lib` exercised the real skill artifact functions on disk. The two layers were tested separately, without a live optimizer or MCP endpoint. The probes were removed after recording the failures. No runtime or protocol changes in this audit.
+- **Verification:** Independent evidence and standards reviews found no blockers. After removing the probes, the build and push checks passed: 589 frontend tests, 935 Rust unit tests plus one integration test, and 8/8 Spock models. These passing suites do not cover the new failures.
