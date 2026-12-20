@@ -6,7 +6,7 @@ use crate::llm::{
     self, LlmError, ReasoningPayload, ReasoningPhase, StreamCompletionResult, StreamEvent,
 };
 use crate::models::ModelRegistry;
-use crate::session_store::SessionNote;
+use crate::session_store::{SessionNote, VerificationNoteAction};
 use crate::skills::{self, RunSkillScriptTool, Skill};
 use crate::subagent::{SubagentKind, SubagentStep};
 use crate::trace;
@@ -1254,72 +1254,43 @@ pub fn verification_job_request(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerificationNoteAction {
-    Create { note_type: String, content: String },
-    Resolve { note_id: String },
-}
-
 pub fn verification_note_actions(
     result: &VerificationResult,
     unresolved_notes: &[SessionNote],
 ) -> Vec<VerificationNoteAction> {
-    match result.status {
-        VerificationStatus::Concerns => {
-            let unresolved_concerns: std::collections::HashSet<&str> = unresolved_notes
-                .iter()
-                .filter(|n| n.note_type == "verification_concern")
-                .map(|n| n.content.as_str())
-                .collect();
-            let mut actions = Vec::new();
-            for concern in &result.concerns {
-                if !unresolved_concerns.contains(concern.as_str()) {
-                    actions.push(VerificationNoteAction::Create {
-                        note_type: "verification_concern".to_string(),
-                        content: concern.clone(),
-                    });
-                }
-            }
-            for note in unresolved_notes {
-                if note.note_type == "verification_concern"
-                    && !result.concerns.iter().any(|c| c == &note.content)
-                {
-                    actions.push(VerificationNoteAction::Resolve {
-                        note_id: note.id.clone(),
-                    });
-                }
-            }
-            actions
+    let (kind, desired): (&str, &[String]) = match result.status {
+        VerificationStatus::Concerns => ("verification_concern", &result.concerns),
+        VerificationStatus::Fail => ("verification_fail", std::slice::from_ref(&result.summary)),
+        VerificationStatus::Pass => ("", &[]),
+        VerificationStatus::Unavailable => return Vec::new(),
+    };
+    // Consume each desired entry once, preserving existing IDs and provider order.
+    let mut missing: std::collections::HashSet<_> = desired.iter().collect();
+    let mut actions = Vec::new();
+    for note in unresolved_notes {
+        if note.note_type == kind && missing.remove(&note.content) {
+            continue;
         }
-        VerificationStatus::Fail => {
-            let has_fail = unresolved_notes
-                .iter()
-                .any(|n| n.note_type == "verification_fail");
-            let mut actions = Vec::new();
-            if !has_fail {
-                actions.push(VerificationNoteAction::Create {
-                    note_type: "verification_fail".to_string(),
-                    content: result.summary.clone(),
-                });
-            }
-            for note in unresolved_notes {
-                if note.note_type == "verification_concern" {
-                    actions.push(VerificationNoteAction::Resolve {
-                        note_id: note.id.clone(),
-                    });
-                }
-            }
-            actions
-        }
-        VerificationStatus::Pass => unresolved_notes
-            .iter()
-            .filter(|note| note.note_type.starts_with("verification_"))
-            .map(|note| VerificationNoteAction::Resolve {
+        if matches!(
+            note.note_type.as_str(),
+            "verification_concern" | "verification_fail"
+        ) || (result.status == VerificationStatus::Pass
+            && note.note_type.starts_with("verification_"))
+        {
+            actions.push(VerificationNoteAction::Resolve {
                 note_id: note.id.clone(),
-            })
-            .collect(),
-        VerificationStatus::Unavailable => Vec::new(),
+            });
+        }
     }
+    for content in desired {
+        if missing.remove(content) {
+            actions.push(VerificationNoteAction::Create {
+                note_type: kind.into(),
+                content: content.clone(),
+            });
+        }
+    }
+    actions
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2902,6 +2873,53 @@ mod tests {
     }
 
     #[test]
+    fn verification_notes_follow_schedule_order_not_completion_order() {
+        let store = crate::session_store::SessionStore::in_memory_for_test().unwrap();
+        let pass = VerificationResult {
+            status: VerificationStatus::Pass,
+            ..Default::default()
+        };
+        let concern = VerificationResult {
+            status: VerificationStatus::Concerns,
+            concerns: vec!["New concern".into(), "New concern".into()],
+            ..Default::default()
+        };
+        for newest_first in [true, false] {
+            let sid = store
+                .create_session("test", "openai", "model", None)
+                .unwrap()
+                .id;
+            store.create_note(&sid, "user", "Keep this", None).unwrap();
+            let old = store.begin_verification(&sid);
+            let new = store.begin_verification(&sid);
+            let mut jobs = [(old, &pass), (new, &concern)];
+            if newest_first {
+                jobs.reverse();
+            }
+            for (ticket, result) in jobs {
+                store
+                    .finish_verification(ticket, |notes| verification_note_actions(result, notes))
+                    .unwrap();
+            }
+            let notes = store.list_unresolved_notes(&sid).unwrap();
+            assert_eq!(notes.len(), 2);
+            let prompt = append_unresolved_notes("next".into(), &notes);
+            assert!(prompt.contains("New concern"), "{prompt}");
+            assert!(prompt.contains("Keep this"), "{prompt}");
+            // Unavailable preserves the last committed context; it cannot revive a stale pass.
+            let late = store.begin_verification(&sid);
+            let latest = store.begin_verification(&sid);
+            for (ticket, result) in [(latest, &VerificationResult::default()), (late, &pass)] {
+                store
+                    .finish_verification(ticket, |notes| verification_note_actions(result, notes))
+                    .unwrap();
+            }
+            let after = store.list_unresolved_notes(&sid).unwrap();
+            assert_eq!(append_unresolved_notes("next".into(), &after), prompt);
+        }
+    }
+
+    #[test]
     fn verification_note_actions_preserve_existing_outcomes() {
         let concerns = VerificationResult {
             status: VerificationStatus::Concerns,
@@ -2945,6 +2963,17 @@ mod tests {
             concerns: vec![],
             summary: "unsafe".to_string(),
         };
+        let stale = note("old", "verification_fail", "previous failure");
+        for result in [&fail, &concerns] {
+            let changes = verification_note_actions(result, std::slice::from_ref(&stale));
+            assert_eq!(
+                changes[0],
+                VerificationNoteAction::Resolve {
+                    note_id: "old".into()
+                }
+            );
+            assert_eq!(changes[1..], verification_note_actions(result, &[]));
+        }
         assert_eq!(
             verification_note_actions(&fail, &[]),
             vec![VerificationNoteAction::Create {

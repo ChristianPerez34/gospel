@@ -350,3 +350,17 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Environmental note:** verification was interrupted by a 100%-full disk (145 GiB main-checkout target cache); resolved with user approval by cleaning merged waves' worktree build artifacts (~47 GiB reclaimed).
 
 **Stop:** Wave 5 closed. Next by rank: #6 (verification note ordering) or #7 (workspace switching/snapshot ownership).
+
+## Follow-up wave 1 — verification note ordering (#6)
+
+2026-12-19 · base `71eb0d0` (quality gates #375 merged) · `harden/verification-notes`
+
+**Confirmed bug.** Two eligible responses schedule background checks. With the original note loop extracted unchanged, `verification_notes_follow_schedule_order_not_completion_order` failed: B created a concern, then A's pass resolved it. The next prompt contained only the unrelated user note. Existing streaming adapter tests exercise scheduling for eligible responses and successful source edits. No live provider was invoked.
+
+**Ownership.** Register before spawning. A new verification replaces the previous ticket for that session. Only a matching ticket can reconcile notes. The store holds the registration lock through a single SQLite read/plan/write transaction. No database lock spans the provider call. Per-run UI events remain independent. Shared note readers and inserters now accept a connection so they also work inside the transaction.
+
+**Independent review.** The first design allowed a failed database registration to leave a stale worker eligible. Replaced it with process-local tickets, tested with SQLite in query-only mode. Archive, deletion and draft cleanup invalidate tickets. The planner now uses a set instead of quadratic comparisons, deduplicates concerns, replaces outdated failure summaries and clears failures on a newer concerns verdict. No schema change or backfill. Code and tests: +240/−75 (net +165).
+
+**Decisions for review.** Latest scheduled check wins, not latest actionable result or every message. A timeout preserves committed context without reviving superseded checks. This can discard an older, still-pending concern; the original message still receives its verdict. Tests pin this choice. Ordering covers one desktop SessionStore, not independent processes sharing a database. A worker dropped without completion can leave one inert entry per affected session until replacement, removal or restart.
+
+**Evidence.** `cargo test --locked --manifest-path src-tauri/Cargo.toml verification`: 12 passed including both completion orders, prompt content, session isolation, archive/restore and injected second-write failure. `bun run check:commit`, `bun run check:push`, `bun run build` passed: 567 frontend tests, 931 Rust unit tests plus one integration test, 8/8 Spock models, version and agent contracts. Existing models do not cover note reconciliation; the SQLite tests enforce this invariant.

@@ -205,6 +205,19 @@ pub struct SessionNote {
 
 pub struct SessionStore {
     conn: Mutex<Connection>,
+    // Background jobs live only in this process. When both locks are needed, take conn first.
+    pending_verifications: Mutex<HashMap<String, Uuid>>,
+}
+
+pub struct VerificationTicket {
+    session_id: String,
+    token: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationNoteAction {
+    Create { note_type: String, content: String },
+    Resolve { note_id: String },
 }
 
 pub struct SessionStoreState {
@@ -319,6 +332,7 @@ impl SessionStore {
         // survive reopening the store. Do not delete them on startup.
         Ok(Self {
             conn: Mutex::new(conn),
+            pending_verifications: Mutex::default(),
         })
     }
 
@@ -872,6 +886,7 @@ impl SessionStore {
         if rows == 0 {
             return Err(SessionStoreError::NotFound(id.to_string()));
         }
+        self.pending_verifications.lock().unwrap().remove(id);
         Ok(())
     }
 
@@ -924,6 +939,7 @@ impl SessionStore {
             )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
             tx.commit()?;
+            self.pending_verifications.lock().unwrap().remove(id);
         }
 
         self.get_archived_session_record(id)?
@@ -1537,6 +1553,12 @@ impl SessionStore {
             deleted += tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
+        if deleted > 0 {
+            let mut pending = self.pending_verifications.lock().unwrap();
+            for id in ids {
+                pending.remove(&id);
+            }
+        }
         Ok(deleted)
     }
 
@@ -1608,6 +1630,49 @@ impl SessionStore {
         }
     }
 
+    pub fn begin_verification(&self, session_id: &str) -> VerificationTicket {
+        let ticket = VerificationTicket {
+            session_id: session_id.to_owned(),
+            token: Uuid::new_v4(),
+        };
+        self.pending_verifications
+            .lock()
+            .unwrap()
+            .insert(ticket.session_id.clone(), ticket.token);
+        ticket
+    }
+
+    pub fn finish_verification(
+        &self,
+        ticket: VerificationTicket,
+        plan: impl FnOnce(&[SessionNote]) -> Vec<VerificationNoteAction>,
+    ) -> Result<(), SessionStoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let mut pending = self.pending_verifications.lock().unwrap();
+        if pending.get(&ticket.session_id) != Some(&ticket.token) {
+            return Ok(());
+        }
+        // Keep registration ordered with commit, including on a failed note write.
+        pending.remove(&ticket.session_id);
+        let tx = conn.transaction()?;
+        let notes = Self::unresolved_notes(&tx, &ticket.session_id)?;
+        for action in plan(&notes) {
+            match action {
+                VerificationNoteAction::Create { note_type, content } => {
+                    Self::insert_note(&tx, &ticket.session_id, &note_type, &content, None)?;
+                }
+                VerificationNoteAction::Resolve { note_id } => {
+                    tx.execute(
+                        "UPDATE session_notes SET resolved = 1 WHERE session_id = ?1 AND id = ?2",
+                        params![ticket.session_id, note_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn create_note(
         &self,
         session_id: &str,
@@ -1615,8 +1680,18 @@ impl SessionStore {
         content: &str,
         source_message_id: Option<&str>,
     ) -> Result<SessionNote, SessionStoreError> {
-        let id = Uuid::new_v4().to_string();
         let conn = self.conn.lock().unwrap();
+        Self::insert_note(&conn, session_id, note_type, content, source_message_id)
+    }
+
+    fn insert_note(
+        conn: &Connection,
+        session_id: &str,
+        note_type: &str,
+        content: &str,
+        source_message_id: Option<&str>,
+    ) -> Result<SessionNote, SessionStoreError> {
+        let id = Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO session_notes (id, session_id, note_type, content, source_message_id)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1638,6 +1713,13 @@ impl SessionStore {
         session_id: &str,
     ) -> Result<Vec<SessionNote>, SessionStoreError> {
         let conn = self.conn.lock().unwrap();
+        Self::unresolved_notes(&conn, session_id)
+    }
+
+    fn unresolved_notes(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<SessionNote>, SessionStoreError> {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, note_type, content, source_message_id, resolved, created_at
              FROM session_notes
@@ -2168,6 +2250,63 @@ mod tests {
             .unwrap();
         store.delete_session(&s.id).unwrap();
         assert!(store.get_session(&s.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn verification_claims_are_session_scoped_and_rollback_partial_writes() {
+        let store = test_store();
+        let new_session = || {
+            store
+                .create_session("test", "openai", "model", None)
+                .unwrap()
+                .id
+        };
+        let a = new_session();
+        let b = new_session();
+        store.persist_turn(&b, "[]", None).unwrap();
+        let old = store.begin_verification(&a);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
+        let current = store.begin_verification(&a);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = OFF")
+            .unwrap();
+        let archived = store.begin_verification(&b);
+        store.archive_session(&b).unwrap();
+        store.restore_archived_session(&b).unwrap();
+        for ticket in [old, archived] {
+            store
+                .finish_verification(ticket, |_| panic!("stale job ran"))
+                .unwrap();
+        }
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_second BEFORE INSERT ON session_notes
+             WHEN NEW.content = 'second' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        let err = store
+            .finish_verification(current, |_| {
+                ["first", "second"]
+                    .map(|content| VerificationNoteAction::Create {
+                        note_type: "verification_concern".into(),
+                        content: content.into(),
+                    })
+                    .into()
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("injected failure"));
+        assert!(store.list_unresolved_notes(&a).unwrap().is_empty());
     }
 
     #[test]
