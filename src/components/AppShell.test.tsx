@@ -65,6 +65,7 @@ function handleCommonInvoke(
     return ctx?.getActiveWorkspace?.() ?? workspaces[0] ?? sampleWorkspace;
   }
   if (cmd === "get_model_availability") return sampleAvailability;
+  if (cmd === "get_model_preferences") return JSON.stringify({ favorites: [], hidden: [] });
   if (cmd === "get_archive_policy") {
     return { workspaceId: null, retentionDays: 30, autoArchiveHours: 24 };
   }
@@ -1939,6 +1940,108 @@ describe("AppShell task flow", () => {
         model: "gpt-4o",
         variant: null,
       });
+    });
+
+    const reviewer = {
+      name: "reviewer",
+      description: "Review",
+      source: "Workspace",
+      tools: [],
+      skills: [],
+      network: false,
+    };
+
+    it("keeps a confirmed agent clear when an older session list arrives late", async () => {
+      const record = {
+        id: "existing",
+        title: "Review task",
+        agent_id: "reviewer",
+        provider: "openai",
+        model: "gpt-4o",
+        workspace_id: sampleWorkspace.id,
+        status: "active",
+        updated_at: "2026-11-01 15:18:26",
+      };
+      let delayed = false;
+      let release!: () => void;
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "list_sessions") {
+          if (delayed)
+            return new Promise((resolve) => {
+              release = () => resolve([{ ...record, title: "Updated title" }]);
+            });
+          return [record];
+        }
+        if (cmd === "get_session")
+          return {
+            id: record.id,
+            display_transcript: "[]",
+            transcript_start: 0,
+            transcript_total: 0,
+            user_turn_total: 0,
+          };
+        if (cmd === "list_agents") return [reviewer];
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      const rail = within(screen.getByTestId("task-rail"));
+      fireEvent.click(await rail.findByText(record.title));
+      const select = (await screen.findByLabelText("Select agent")) as HTMLSelectElement;
+      await waitFor(() => expect(select.disabled).toBe(false));
+      expect(select.value).toBe("reviewer");
+      delayed = true;
+      await act(async () => triggerEvent("sessions-auto-archived", 1));
+      await act(async () => fireEvent.change(select, { target: { value: "" } }));
+      expect(invoke).toHaveBeenCalledWith("set_session_agent", {
+        sessionId: record.id,
+        agentId: null,
+      });
+      await act(async () => release());
+      await rail.findByText("Updated title");
+      expect(select.value).toBe("");
+    });
+
+    it("sends with the last saved agent after a rejected change", async () => {
+      let rejectChange!: () => void;
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "list_agents") return [reviewer];
+        if (cmd === "create_session") return { id: "agent-task" };
+        if (cmd === "set_session_agent" && (args as { agentId: string | null }).agentId === null) {
+          return new Promise((_, reject) => {
+            rejectChange = () => reject(new Error("write failed"));
+          });
+        }
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      const select = (await screen.findByLabelText("Select agent")) as HTMLSelectElement;
+      const input = screen.getByRole("textbox", { name: "Message input" }) as HTMLTextAreaElement;
+      await act(async () => fireEvent.change(select, { target: { value: "reviewer" } }));
+      expect(select.value).toBe("reviewer");
+      fireEvent.change(select, { target: { value: "" } });
+      const blocked = input.disabled;
+      await act(async () => rejectChange());
+      await screen.findByText(/Failed to save agent selection/);
+      fireEvent.change(input, { target: { value: "hello" } });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: "agent-task", agentId: "reviewer" })
+      );
+      expect(select.value).toBe("reviewer");
+      expect(blocked).toBe(true);
     });
 
     it("displays discovered agents when typing @ in chat and delegates on send", async () => {

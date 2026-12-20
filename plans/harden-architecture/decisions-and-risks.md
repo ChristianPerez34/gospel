@@ -418,3 +418,17 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Scope.** No migration or repair of damaged history. A persistent read error stays visible; an IPC call that never settles remains pending. The existing role/text heuristic for merging identical live replies is deferred. No Spock action changed: the histories model covers saved turn outcomes and slicing, not frontend read readiness.
 
 **Verification.** 139 targeted frontend and four targeted Rust tests passed. Commit and push gates, build and diff checks passed: 579 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models, agent contracts and version checks. React Doctor reported no changed-file issues. Code and tests +280/−99, net +181.
+
+## Follow-up wave 7 — model preferences and session agents (D3)
+
+2026-12-20 · base `b39f6dd` (transcript recovery #380 merged) · `harden/preference-consistency`
+
+**Evidence.** Four mocked IPC regressions failed before the fix. A read rejection or malformed stored value triggered migration over unknown preferences. A picker edit issued a whole-snapshot write before the first read resolved. After a rejected agent clear, the next send used General instead of the saved reviewer. The audit also forced reversed writes; this demonstrates a frontend ordering gap, not observed desktop IPC timing.
+
+**Ownership.** The picker applies choices immediately but orders reads, legacy migration and writes in one hook. Only a missing SQLite row permits migration. Failed reads block writes until a later edit retries the read. Failed writes roll back, with later choices reapplied to the last confirmed snapshot. Session rows supply the displayed agent, sends and retries. Persisted tasks publish changes only after success; pending saves disable actions for that task. A list already in flight cannot undo a confirmed change, including a clear.
+
+**Independent review.** Distinguished inaccessible local storage from missing legacy data and displayed the loaded preferences with pending edits before writes settle. Removed the redundant draft agent input and shared the reviewer fixture. Tests include delayed hydration, a queued edit after rejection, legacy recovery and stale list delivery.
+
+**Scope.** Ordering is per mounted desktop shell. Independent windows are not coordinated. A hung command can still delay later writes. Invalid saved data is preserved, not repaired. No schema or IPC contract change. Session model and variant rollback remain separate. No existing Spock model covers these frontend schedules.
+
+**Verification.** 164 targeted frontend tests passed. Commit and push gates, build and diff checks passed: 586 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models, agent contracts and version checks. React Doctor reported no changed-file issues. Code and tests +319/−96, net +223.

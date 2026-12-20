@@ -1082,6 +1082,7 @@ let activeState: DevDatasetState = createBreakUiDataset("demo");
 
 export function installBreakUiMockIPC(mode: BreakUiMode): void {
   activeState = createBreakUiDataset(mode);
+  let modelPreferences: string | null = null;
   mockWindows("main");
 
   mockIPC(
@@ -1090,6 +1091,11 @@ export function installBreakUiMockIPC(mode: BreakUiMode): void {
       const state = activeState;
 
       switch (cmd) {
+        case "get_model_preferences":
+          return modelPreferences;
+        case "set_model_preferences":
+          modelPreferences = String(args.value);
+          return null;
         case "plugin:app|version":
           return "0.1.0-alpha.2";
 
