@@ -453,3 +453,15 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Limits.** One host, one webview, synthetic interactions. The loading flag does not prove that a read had captured the old value at click time. These checks cover settled UI state, not transient renders, other platforms, failed IPC, or resolution of real approvals. The temporary harness was removed. No production, policy or model changes.
 
 **Review and verification.** Independent evidence and standards reviews found no blockers. The repository records the procedure and counts but does not include the temporary probes or raw logs for exact replay. The push gate (including 8/8 Spock models), frontend build and restored desktop debug build passed.
+
+## Follow-up wave 9 — restored transcripts (D8)
+
+2026-12-20 · base `c31924b` · `harden/transcript-reconciliation`
+
+**Confirmed display bug.** Open a saved task, send another question, return from the overview while it runs, receive the same answer again, then archive, restore and reopen. The AppShell regression with mocked IPC displayed two answers before archive and only one after restore on the base. A separate temporary SQLite `SessionStore` probe wrote the two successive transcripts and verified all four rows survived archive and restore under the original ID. The frontend reused its first read, hiding the entire second turn regardless of reply text.
+
+**Fix.** When synchronizing a nonempty focused transcript to the session list, `useSessionManager` evicts that session's cached first page. Background completions already evict theirs. Hover prefetch still serves the first selection. A restored task with no in-memory messages now reads the saved transcript.
+
+**Still deferred.** The earlier hook probe supplied a running task with its messages manually emptied. In AppShell, a session-list refresh during the run preserved the prompt and reselecting the task issued no second `get_session`. Sends are blocked during initial loading, and archive skips running tasks. No normal path tested put a first-page read in flight alongside a live completion for that task. The role/text overlap heuristic remains unverified; revisit with a trace showing both operations for the same ID.
+
+**Review and verification.** Independent spec review distinguished the metadata refresh from a transcript read. Standards review found no violations; the stateful archive fixture stays local. The regression passed with the fix. Commit and push gates, build and React Doctor changed-file checks passed: 587 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models. No modeled action or field changed.

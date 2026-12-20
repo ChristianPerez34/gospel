@@ -541,6 +541,9 @@ export function useSessionManager({
 
   useEffect(() => {
     if (!activeSessionId) return;
+    // Once the chat owns a transcript, a prefetched page can only go stale.
+    // Archive/restore reuses the session ID but drops the in-memory messages.
+    if (messages.length > 0) historyCacheRef.current.delete(activeSessionId);
     onSessionsChange((prev) =>
       prev.map((session) =>
         session.id === activeSessionId

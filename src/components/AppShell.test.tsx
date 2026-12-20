@@ -585,6 +585,83 @@ describe("AppShell task flow", () => {
     );
   });
 
+  it("shows both identical replies after archiving and restoring a completed task", async () => {
+    const record = {
+      id: "repeat",
+      title: "Repeated answers",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    const archivedRecord = { ...record, archived_at: "2026-11-01 16:18:26" };
+    const transcript = [
+      { role: "user", content: "First question" },
+      { role: "assistant", content: "Same answer" },
+    ];
+    let archived = false;
+    let runId: string | undefined;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "list_sessions") return archived ? [] : [record];
+      if (cmd === "list_archived_sessions") return archived ? [archivedRecord] : [];
+      if (cmd === "get_session")
+        return {
+          id: record.id,
+          display_transcript: JSON.stringify(transcript),
+          transcript_start: 0,
+          transcript_total: transcript.length,
+          user_turn_total: transcript.length / 2,
+        };
+      if (cmd === "complete_streaming") runId = (args as { runId: string }).runId;
+      if (cmd === "archive_sessions") {
+        archived = true;
+        return { archived: [archivedRecord], failed: [] };
+      }
+      if (cmd === "restore_archived_sessions") {
+        archived = false;
+        return { restored: [record], failed: [] };
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    fireEvent.click(await within(screen.getByTestId("task-rail")).findByText(record.title));
+    const chat = () => within(screen.getByRole("main"));
+    await chat().findByText("Same answer");
+    fireEvent.change(screen.getByRole("textbox", { name: "Message input" }), {
+      target: { value: "Second question" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(runId).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Gospel command center" }));
+    await act(async () => triggerEvent("sessions-auto-archived", 1));
+    fireEvent.click(within(screen.getByTestId("task-rail")).getByText(record.title));
+    expect(chat().getByText("Second question")).toBeDefined();
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "get_session")).toHaveLength(1);
+    transcript.push(
+      { role: "user", content: "Second question" },
+      { role: "assistant", content: "Same answer" }
+    );
+    await act(async () => triggerEvent("llm-done", { runId, response: "Same answer" }));
+    expect(chat().getAllByText("Same answer")).toHaveLength(2);
+
+    const drawer = openRecentSessionDrawer();
+    fireEvent.click(drawer.getByRole("button", { name: `Archive ${record.title}` }));
+    await waitFor(() => expect(drawer.queryByText(record.title)).toBeNull());
+    fireEvent.click(drawer.getByRole("button", { name: "Archived" }));
+    fireEvent.click(await drawer.findByRole("button", { name: `Restore ${record.title}` }));
+    await waitFor(() => expect(drawer.queryByText(record.title)).toBeNull());
+    fireEvent.click(drawer.getByRole("button", { name: "Recent" }));
+    fireEvent.click(await drawer.findByText(record.title));
+    await chat().findByText("First question");
+    expect(chat().getAllByText("Same answer")).toHaveLength(2);
+    expect(chat().getByText("Second question")).toBeDefined();
+  });
+
   it("keeps an unreadable task blocked until retry loads its transcript", async () => {
     let reads = 0;
     let listed = true;
