@@ -102,6 +102,31 @@ describe("useModelAvailability", () => {
     expect(result.current.providers[0]?.name).toBe("Local");
   });
 
+  it("reloads the latest provider settings once even when the active sync rejects", async () => {
+    vi.mocked(invoke).mockResolvedValue(modelAvailability(false));
+    const { result } = renderHook(() => useModelAvailability());
+    await waitFor(() => expect(result.current.providers[0]?.credentialed).toBe(false));
+    let fail!: () => void;
+    vi.mocked(invoke)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            fail = () => reject(new Error("Sync failed"));
+          })
+      )
+      .mockResolvedValue(modelAvailability(true));
+    await act(async () => {
+      const refresh = result.current.refreshModelAvailability;
+      const requests = [refresh(true), refresh(true), refresh(), refresh()];
+      expect(invoke).toHaveBeenCalledTimes(2);
+      fail();
+      await Promise.all(requests);
+    });
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(result.current.isRefreshingModels).toBe(false);
+    expect(result.current.selectedModel?.model).toBe("glm-5.3");
+  });
+
   it("does not let an older startup snapshot undo a saved provider", async () => {
     const pending: Array<(snapshot: ModelAvailabilitySnapshot) => void> = [];
     vi.mocked(invoke).mockImplementation((command: string) => {

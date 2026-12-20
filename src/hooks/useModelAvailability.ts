@@ -177,7 +177,7 @@ export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilit
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
   const [availableModels, setAvailableModels] = useState<AvailableModel[]>([]);
   const [selectedModel, setSelectedModel] = useState<SelectedModel | null>(null);
-  const isRefreshingModelsRef = useRef(false);
+  const pendingSync = useRef<Promise<ModelAvailabilitySnapshot> | null>(null);
   const availabilityRequestIdRef = useRef(0);
   const onErrorRef = useRef(onError);
   const onSuccessRef = useRef(onSuccess);
@@ -185,17 +185,24 @@ export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilit
   onSuccessRef.current = onSuccess;
 
   const refreshModelAvailability = useCallback(async (forceRefresh = false) => {
-    if (forceRefresh && isRefreshingModelsRef.current) return;
+    if (forceRefresh && pendingSync.current) return;
     const requestId = ++availabilityRequestIdRef.current;
     const isStaleRequest = () => requestId !== availabilityRequestIdRef.current;
-    if (forceRefresh) {
-      setIsRefreshingModels(true);
-      isRefreshingModelsRef.current = true;
+    if (pendingSync.current) {
+      // Sync captured the old provider settings. Read again after its cache
+      // writes settle, even if sync failed, using only the latest settings.
+      await pendingSync.current.catch(() => undefined);
+      if (isStaleRequest()) return;
     }
     try {
-      const snapshot = await invoke<ModelAvailabilitySnapshot>("get_model_availability", {
+      const request = invoke<ModelAvailabilitySnapshot>("get_model_availability", {
         forceRefresh,
       });
+      if (forceRefresh) {
+        pendingSync.current = request;
+        setIsRefreshingModels(true);
+      }
+      const snapshot = await request;
       if (isStaleRequest()) return;
       setAvailabilitySnapshot(snapshot);
       setAvailableModels(snapshot.available_models);
@@ -229,7 +236,7 @@ export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilit
     } finally {
       if (forceRefresh) {
         setIsRefreshingModels(false);
-        isRefreshingModelsRef.current = false;
+        pendingSync.current = null;
       }
     }
   }, []);

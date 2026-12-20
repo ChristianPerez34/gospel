@@ -137,6 +137,57 @@ describe("AppShell task flow", () => {
     vi.clearAllMocks();
   });
 
+  it("keeps newly synced models when another provider is hidden during sync", async () => {
+    const anthropicProvider = {
+      ...sampleAvailability.providers[0],
+      provider: "anthropic",
+      display_name: "Anthropic",
+    };
+    let hidden = false;
+    let synced = false;
+    let finish!: () => void;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "set_provider_visibility") hidden = !(args as { visible: boolean }).visible;
+      if (cmd === "list_custom_providers") return [];
+      if (cmd !== "get_model_availability") return handleCommonInvoke(cmd, args);
+      // Discovery snapshots visibility before fetching. Ordinary reads can
+      // reuse the old OpenAI cache until the forced fetch finishes.
+      const visible = !hidden;
+      if ((args as { forceRefresh: boolean }).forceRefresh) {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        synced = true;
+      }
+      return {
+        ...sampleAvailability,
+        providers: [
+          { ...sampleAvailability.providers[0], model_count: synced ? 2 : 1 },
+          { ...anthropicProvider, visible, model_count: visible ? 1 : 0 },
+        ],
+        available_models: [
+          ...sampleAvailability.available_models,
+          ...(synced ? [{ provider: "openai", model: "new-model" }] : []),
+          ...(visible ? [{ provider: "anthropic", model: "claude" }] : []),
+        ],
+      };
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Providers & Credentials/i }));
+    const hide = await screen.findByRole("button", { name: "Hide Anthropic from model picker" });
+    fireEvent.click(screen.getByRole("button", { name: "Sync providers" }));
+    await act(async () => fireEvent.click(hide));
+    expect(hidden).toBe(true);
+    await act(async () => finish());
+    expect(screen.getByRole("button", { name: "Show Anthropic in model picker" })).toBeDefined();
+    expect(screen.getByText("2 models")).toBeDefined();
+  });
+
   it("blocks cleanup after an unconfirmed switch and offers recovery in the picker", async () => {
     let fail = false;
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {

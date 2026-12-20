@@ -465,3 +465,15 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Still deferred.** The earlier hook probe supplied a running task with its messages manually emptied. In AppShell, a session-list refresh during the run preserved the prompt and reselecting the task issued no second `get_session`. Sends are blocked during initial loading, and archive skips running tasks. No normal path tested put a first-page read in flight alongside a live completion for that task. The role/text overlap heuristic remains unverified; revisit with a trace showing both operations for the same ID.
 
 **Review and verification.** Independent spec review distinguished the metadata refresh from a transcript read. Standards review found no violations; the stateful archive fixture stays local. The regression passed with the fix. Commit and push gates, build and React Doctor changed-file checks passed: 587 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models. No modeled action or field changed.
+
+## Follow-up wave 10 — model discovery (D4)
+
+2026-12-20 · base `e6b34bb` · `harden/model-discovery`
+
+**Confirmed race.** With two configured providers, click Sync and hide Anthropic before OpenAI finishes fetching. The visibility change starts an ordinary availability read. It can return the previous OpenAI list from a still-valid cache. That newer request supersedes Sync, so the UI keeps one OpenAI model even after Sync discovers a second. A temporary Rust `ModelRegistry::get_or_fetch` probe returned `old` during a forced fetch of `new`. The AppShell regression used real Settings controls with mocked IPC matching that schedule and failed on the base.
+
+**Fix.** `useModelAvailability` tracks the active Sync promise. A provider change supersedes the old settings snapshot immediately but waits for Sync to settle before reading availability. Only the latest waiting request reads again, including after a rejection. A second Sync click remains a no-op. Waiting at the snapshot boundary also covers providers that have not yet started fetching.
+
+**Limits.** Ordering is per mounted hook. A stalled Sync delays later availability reads. The UI has one guarded forced-refresh entry point. No ordinary desktop path was found that aborts a Rust fetch leader or launches multiple simultaneous forced requests from that hook. Those separate audit probes do not justify changing Rust cache or cancellation behavior.
+
+**Review and verification.** Independent behavior and standards reviews found no blockers; clarified the provider fixture name. Both the Settings regression and rejection recovery test passed. 70 targeted tests, 589 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models, commit and push gates, build and React Doctor changed-file checks passed. No modeled action or field changed.
