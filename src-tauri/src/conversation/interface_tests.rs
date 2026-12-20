@@ -199,6 +199,23 @@ fn fork_copies_through_the_selected_response_and_leaves_the_source_untouched() {
 }
 
 #[test]
+fn transcript_page_distinguishes_empty_from_unreadable_history() {
+    let (store, id) = store_and_conversation();
+    let conversation = conv(&store, &id);
+    assert_eq!(
+        conversation.transcript_page(Some(40), None).unwrap(),
+        ("[]".into(), 0, 0, 0)
+    );
+    for raw in ["not json", "{}"] {
+        store.persist_turn(&id, raw, None).unwrap();
+        assert!(matches!(
+            conversation.transcript_page(Some(40), None),
+            Err(ConversationError::InvalidDisplayTranscript(_))
+        ));
+    }
+}
+
+#[test]
 fn transcript_page_windows_entries() {
     let (store, id) = store_and_conversation();
     seed_two_turns(&store, &id);

@@ -31,6 +31,7 @@ interface ChatViewProps extends MessageActionCallbacks {
   onResolveApproval?: (id: string, decision: ApprovalDecision) => Promise<void>;
   /** First transcript page still loading; the feed shows skeleton rows. */
   historyLoading?: boolean;
+  onRetryHistory?: () => void;
   /** Older transcript pages exist; a top sentinel loads them on scroll-up. */
   hasMoreHistory?: boolean;
   earlierHistoryLoading?: boolean;
@@ -419,6 +420,7 @@ export function ChatView({
   onFork,
   actionsDisabled,
   historyLoading = false,
+  onRetryHistory,
   hasMoreHistory,
   earlierHistoryLoading = false,
   onLoadEarlier,
@@ -495,7 +497,7 @@ export function ChatView({
     scrollToBottom();
   }, [visibleTurns, scrollToBottom]);
 
-  if (isEmpty) {
+  if (isEmpty && !onRetryHistory) {
     return (
       <main className="chat-view chat-empty-state flex-1 overflow-y-auto overflow-x-hidden flex flex-col items-center justify-center">
         <div className="flex flex-col items-center gap-2">
@@ -522,7 +524,15 @@ export function ChatView({
       onScroll={updateShouldFollow}
     >
       <div className="chat-feed flex-1 flex flex-col gap-5 py-5 px-8 max-w-full">
-        {hasMoreHistory && (
+        {onRetryHistory && (
+          <>
+            <ErrorBlock message="Could not load messages for this task." />
+            <button type="button" className="chat-earlier" onClick={onRetryHistory}>
+              Retry loading messages
+            </button>
+          </>
+        )}
+        {hasMoreHistory && !historyLoading && !onRetryHistory && (
           <EarlierHistorySentinel loading={earlierHistoryLoading} onVisible={onLoadEarlier} />
         )}
         {historyLoading && <HistorySkeleton />}

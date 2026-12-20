@@ -1037,6 +1037,14 @@ function AppShellContent() {
   }, [currentMeta, runExclusiveArchiveBatch, showError, showSuccess]);
 
   const activeSession = session.sessions.find((s) => s.id === session.activeSessionId);
+  const failedHistory = session.failedHistorySession;
+  const actionsDisabled =
+    workspacesLoading ||
+    workspaceLoadFailed ||
+    session.isStreaming ||
+    session.messageActionsPending ||
+    session.historyLoading ||
+    Boolean(failedHistory);
   const activeSessionId = activeSession?.id;
   const activeSessionProvider = activeSession?.provider;
   const activeSessionModel = activeSession?.model;
@@ -1487,14 +1495,11 @@ function AppShellContent() {
                 onResolveApproval={handleResolveApproval}
                 onRetry={session.retryMessage}
                 onFork={session.forkMessage}
-                actionsDisabled={
-                  workspacesLoading ||
-                  workspaceLoadFailed ||
-                  session.isStreaming ||
-                  session.messageActionsPending ||
-                  session.historyLoading
-                }
+                actionsDisabled={actionsDisabled}
                 historyLoading={session.historyLoading}
+                onRetryHistory={
+                  failedHistory ? () => selectTask(activeSession ?? failedHistory) : undefined
+                }
                 hasMoreHistory={session.hasMoreHistory}
                 earlierHistoryLoading={session.earlierHistoryLoading}
                 onLoadEarlier={session.loadEarlierMessages}
@@ -1518,14 +1523,7 @@ function AppShellContent() {
                 }}
                 onCancelStream={() => void session.cancelStream()}
                 isStreaming={session.isStreaming}
-                disabled={
-                  workspacesLoading ||
-                  workspaceLoadFailed ||
-                  session.isStreaming ||
-                  session.messageActionsPending ||
-                  session.historyLoading ||
-                  models.length === 0
-                }
+                disabled={actionsDisabled || models.length === 0}
                 unavailableMessage={models.length === 0 ? noModels.title : "Connecting..."}
                 unavailableDetail={noModels.detail}
                 unavailableActionLabel={noModels.actionLabel}
