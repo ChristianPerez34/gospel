@@ -392,3 +392,15 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Scope.** The unit is one preview application. Existing skip/overwrite choices stand. A lost response after commit requires a reload; replay cannot duplicate that import. Existing partial imports are not repaired. Import does not write external credentials or launch servers. The frontend already retains the preview on an apply error. No existing Spock model covers this SQLite transaction.
 
 **Verification.** `cargo test --locked --manifest-path src-tauri/Cargo.toml import` passed 14 tests. `bun run check:commit`, `bun run check:push`, `bun run build` and `git diff --check origin/dev` passed. 576 frontend tests, 933 Rust unit tests plus one integration test, 8/8 Spock models, agent contracts and version checks passed. React Doctor flagged two lifecycle warnings: deactivation intentionally discards the preview and the loading reset is guarded inside `finally` so stale requests cannot clear a newer request. Code and tests +250/−38, net +212.
+
+## Follow-up wave 5 — credential writes (D5)
+
+2026-12-20 · base `2b569a2` (MCP import #378 merged) · `harden/credential-writes`
+
+**Evidence.** Wave 4 showed Settings can invoke `save_custom_provider` while `set_api_key` is pending (mocked IPC). With fake keys in an isolated config directory, the Rust built-in/custom save pair lost one key in 32/32 simultaneous trials and 0/32 serial controls. Both saves reported success. The mixed save/delete regression also failed before the fix. Replaying the pair after the fix lost 0/32 in each schedule. These are synchronized trials, not estimates of desktop incidence.
+
+**Ownership.** `keychain::update_credential` holds one process-wide mutex from before reading the map through atomic replacement. Provider keys and namespaced secrets share that map, so their saves and deletions must share the lock. UI guards cannot coordinate the two panels. Readers see a complete snapshot. Same-key mutations follow lock acquisition order. External writers and separate processes are outside this guarantee. No format change or recovery of previously lost keys.
+
+**Independent review.** No blocking findings. Named the lock consistently with the MCP store and expanded the test to include a registered custom provider alongside a built-in provider, both deletion paths and an unrelated retained key. Four isolated rounds reduce scheduling sensitivity; the barrier synchronizes starts, not file reads.
+
+**Verification.** 20 targeted Rust tests passed. Commit and push gates, build and diff checks passed: 576 frontend tests, 934 Rust unit tests plus one integration test, 8/8 Spock models, agent contracts and version checks. No existing model covers credential file writes. Code and tests +67/−21, net +46.
