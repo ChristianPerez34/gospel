@@ -206,7 +206,7 @@ pub struct McpApplyImportResult {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CustomMcpServerRecord {
     pub id: String,
     pub display_name: String,

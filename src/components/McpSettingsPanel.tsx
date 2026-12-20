@@ -307,6 +307,7 @@ function ImportSection({
 
   async function preview(path: string) {
     setSelectedOverrides(null);
+    setOverwriteExisting(false);
     setLastImportSummary(null);
     await previewImport(path);
   }
@@ -355,7 +356,12 @@ function ImportSection({
           <input
             className={`${monoInputClass} flex-1`}
             value={importPath}
-            onChange={(event) => setImportPath(event.target.value)}
+            disabled={loading}
+            onChange={(event) => {
+              setImportPreview(null);
+              setLastImportSummary(null);
+              setImportPath(event.target.value);
+            }}
             placeholder="/path/to/mcp-config.json"
             aria-label="MCP config import path"
             autoCapitalize="none"
@@ -390,7 +396,7 @@ function ImportSection({
           </div>
         )}
 
-        {importPreview && (
+        {importPreview && importPreview.sourcePath === importPath.trim() && (
           <div className="grid grid-cols-[minmax(0,1fr)] gap-2 rounded-md border border-surface-overlay p-3">
             {importPreview.warnings.map((warning) => (
               <div
