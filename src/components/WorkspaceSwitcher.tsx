@@ -15,6 +15,7 @@ interface WorkspaceSwitcherProps {
   onRemove: (id: string) => void;
   onClose: () => void;
   loading?: boolean;
+  onRetry?: () => void;
   trapPaused?: boolean;
 }
 export function WorkspaceSwitcher({
@@ -25,6 +26,7 @@ export function WorkspaceSwitcher({
   onRemove,
   onClose,
   loading,
+  onRetry,
   trapPaused = false,
 }: WorkspaceSwitcherProps) {
   const [search, setSearch] = useState("");
@@ -86,10 +88,15 @@ export function WorkspaceSwitcher({
           />
         </div>
         <div className="workspace-switcher-list">
+          {onRetry && (
+            <Button variant="outline" disabled={loading} onClick={onRetry}>
+              Retry loading workspaces
+            </Button>
+          )}
           {loading && workspaces.length === 0 && (
             <p className="workspace-switcher-empty">Loading workspaces…</p>
           )}
-          {!loading && filtered.length === 0 && (
+          {!loading && !onRetry && filtered.length === 0 && (
             <p className="workspace-switcher-empty">
               {workspaces.length === 0
                 ? "Add a project folder to get started."

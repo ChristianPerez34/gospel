@@ -136,6 +136,72 @@ describe("AppShell task flow", () => {
     vi.clearAllMocks();
   });
 
+  it("blocks cleanup after an unconfirmed switch and offers recovery in the picker", async () => {
+    let fail = false;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "set_active_workspace") fail = true;
+      if (cmd === "get_active_workspace" && fail) throw new Error("read failed");
+      return handleCommonInvoke(cmd, args, { workspaces: [sampleWorkspace, otherWorkspace] });
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    const switcher = screen.getByRole("button", { name: "Switch workspace" });
+    await waitFor(() => expect(switcher.textContent).toContain(sampleWorkspace.name));
+    fireEvent.click(switcher);
+    fireEvent.click(await screen.findByRole("button", { name: /^Other Workspace/ }));
+    await screen.findByText("Could not confirm the active workspace.");
+    fireEvent.click(switcher);
+    expect(await screen.findByRole("button", { name: "Retry loading workspaces" })).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Close workspace picker" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Storage & Retention/i }));
+    const cleanup = await screen.findByRole("button", { name: "Run Cleanup" });
+    expect((cleanup as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(cleanup);
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "run_archive_maintenance")).toBe(
+      false
+    );
+  });
+
+  it("ignores expired counts returned late for the previous workspace", async () => {
+    let active = sampleWorkspace;
+    let release!: () => void;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_archive_stats") {
+        const id = (args as { workspaceId: string }).workspaceId;
+        if (id === sampleWorkspace.id) {
+          return new Promise((resolve) => {
+            release = () => resolve({ archived_count: 7, expired_count: 7 });
+          });
+        }
+        if (id === otherWorkspace.id) return { archived_count: 2, expired_count: 0 };
+      }
+      return handleCommonInvoke(cmd, args, {
+        workspaces: [sampleWorkspace, otherWorkspace],
+        getActiveWorkspace: () => active,
+        setActiveWorkspace: () => {
+          active = otherWorkspace;
+        },
+      });
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    await waitFor(() => expect(release).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Other Workspace/ }));
+    fireEvent.click(screen.getByRole("button", { name: "History & archive" }));
+    const drawer = within(screen.getByRole("dialog", { name: "Session history" }));
+    expect(await drawer.findByText(/2 archived .* 0 expired/)).toBeDefined();
+    await act(async () => release());
+    expect(drawer.getByText(/2 archived .* 0 expired/)).toBeDefined();
+  });
+
   it("loads archived history across workspaces and refreshes it after restoring a session", async () => {
     let activeWorkspace = sampleWorkspace;
     let restored = false;
@@ -189,7 +255,10 @@ describe("AppShell task flow", () => {
     expect(await drawer.findByText(record.title)).toBeDefined();
   });
 
-  it("completes a cross-workspace archive batch in both workspace directions", async () => {
+  it.each([
+    false,
+    true,
+  ])("rechecks the workspace for the next archive group (readback failure: %s)", async (failRead) => {
     let activeWorkspace = sampleWorkspace;
     const workspaces = [sampleWorkspace, otherWorkspace];
     const alpha = {
@@ -214,6 +283,9 @@ describe("AppShell task flow", () => {
     const archivedIds = new Set<string>();
     const archiveCalls: string[][] = [];
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (failRead && cmd === "get_active_workspace" && activeWorkspace === otherWorkspace) {
+        throw new Error("readback failed");
+      }
       const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
       if (cmd === "list_sessions") {
         return records.filter(
@@ -256,12 +328,20 @@ describe("AppShell task flow", () => {
     fireEvent.click(drawer.getByRole("button", { name: `Select ${alpha.title}` }));
     fireEvent.click(drawer.getByRole("button", { name: "Archive selected" }));
 
-    await waitFor(() => expect(archiveCalls).toEqual([[beta.id], [alpha.id]]));
+    await waitFor(() =>
+      expect(archiveCalls).toEqual(failRead ? [[alpha.id]] : [[beta.id], [alpha.id]])
+    );
     const switchIds = vi
       .mocked(invoke)
       .mock.calls.filter(([cmd]) => cmd === "set_active_workspace")
       .map(([, args]) => (args as { id: string }).id);
     expect(switchIds.slice(-2)).toEqual([otherWorkspace.id, sampleWorkspace.id]);
+    if (failRead) {
+      expect(
+        await screen.findByText(/Archived 1 of 2 sessions.*could not switch workspace/)
+      ).toBeDefined();
+      return;
+    }
     await waitFor(() => {
       expect(drawer.queryByText(alpha.title)).toBeNull();
       expect(drawer.queryByText(beta.title)).toBeNull();

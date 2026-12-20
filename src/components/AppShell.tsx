@@ -319,8 +319,18 @@ function AppShellContent() {
     removeWorkspace,
     switchWorkspace,
     loading: workspacesLoading,
+    loadFailed: workspaceLoadFailed,
+    refresh: refreshWorkspaces,
   } = useWorkspaces();
   const { toasts, dismissToast, showError, showSuccess } = useToasts();
+  useEffect(() => {
+    if (workspaceLoadFailed && !workspacesLoading) {
+      showError("Could not confirm the active workspace.", {
+        label: "Retry",
+        onClick: () => void refreshWorkspaces(),
+      });
+    }
+  }, [workspaceLoadFailed, workspacesLoading, refreshWorkspaces, showError]);
   const { agents, reload: reloadAgents } = useAgents(activeWorkspace?.path);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const {
@@ -349,9 +359,19 @@ function AppShellContent() {
   const sessionLoadGenerationRef = useRef(0);
   const [archivedSessions, setArchivedSessions] = useState<Session[]>([]);
   const [showArchivedSessions, setShowArchivedSessions] = useState(false);
-  const [archivePolicy, setArchivePolicy] = useState<ArchivePolicy | null>(null);
-  const [workspaceArchivePolicy, setWorkspaceArchivePolicy] = useState<ArchivePolicy | null>(null);
-  const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
+  const historyRequest = useRef(0);
+  const historyScope = useRef<{ workspaces: Workspace[]; workspaceId?: string } | null>(null);
+  const [archiveMeta, setArchiveMeta] = useState<{
+    workspaceId?: string;
+    globalPolicy: ArchivePolicy;
+    scopedPolicy: ArchivePolicy | null;
+    stats: ArchiveStats;
+  } | null>(null);
+  const currentMeta =
+    !workspacesLoading && !workspaceLoadFailed && archiveMeta?.workspaceId === activeWorkspace?.id
+      ? archiveMeta
+      : null;
+  const archiveStats = currentMeta?.stats ?? null;
   const [archivePolicySaving, setArchivePolicySaving] = useState(false);
   const [archiveBatchInFlight, setArchiveBatchInFlight] = useState(false);
   const archiveBatchInFlightRef = useRef(false);
@@ -381,6 +401,7 @@ function AppShellContent() {
     sessions,
     onSessionsChange: setSessions,
     activeWorkspaceId: activeWorkspace?.id,
+    workspaceChanging: workspacesLoading,
     agentId: selectedAgentId,
     onSwitchWorkspace: switchWorkspace,
     onError: showError,
@@ -426,7 +447,7 @@ function AppShellContent() {
   );
 
   const selectTask = (target: Session) => {
-    if (creatingTaskRef.current) return;
+    if (creatingTaskRef.current || archiveBatchInFlightRef.current) return;
     if (target.provider && target.model) {
       const targetSelection = {
         provider: target.provider,
@@ -459,7 +480,7 @@ function AppShellContent() {
   };
 
   const startTask = async (workspaceId: string) => {
-    if (creatingTaskRef.current) return;
+    if (creatingTaskRef.current || archiveBatchInFlightRef.current) return;
     if (!workspaces.some((workspace) => workspace.id === workspaceId)) {
       setTaskCreationError("Choose an available workspace.");
       return;
@@ -494,7 +515,7 @@ function AppShellContent() {
   const handleAddWorkspace = async (): Promise<Workspace | null> => {
     try {
       const path = await invoke<string | null>("pick_workspace_directory");
-      if (!path) return null;
+      if (!path || creatingTaskRef.current || archiveBatchInFlightRef.current) return null;
       const result = await addWorkspace(path);
       if (!result)
         showError("Failed to add workspace. It may already exist or the path is invalid.");
@@ -548,19 +569,6 @@ function AppShellContent() {
     []
   );
 
-  const loadArchiveMeta = useCallback(async (workspaceId?: string) => {
-    const [globalPolicy, scopedPolicy, stats] = await Promise.all([
-      invoke<ArchivePolicy>("get_archive_policy", { workspaceId: null }),
-      workspaceId
-        ? invoke<ArchivePolicy>("get_archive_policy", { workspaceId })
-        : Promise.resolve(null),
-      invoke<ArchiveStats>("get_archive_stats", { workspaceId: workspaceId ?? null }),
-    ]);
-    setArchivePolicy(globalPolicy);
-    setWorkspaceArchivePolicy(scopedPolicy);
-    setArchiveStats(stats);
-  }, []);
-
   const clearArchivedActiveSessionRef = useRef<() => void>(() => {});
   useEffect(() => {
     clearArchivedActiveSessionRef.current = () => {
@@ -605,72 +613,53 @@ function AppShellContent() {
     [mapBackendArchivedSessions, mapBackendSessions, showError]
   );
 
-  useEffect(() => {
-    let cancelled = false;
-
-    const loadWorkspaceSessions = async () => {
-      const generation = sessionLoadGenerationRef.current;
-      const ids = workspaces.map((item) => item.id);
-      if (ids.length === 0) {
-        if (!cancelled) {
-          setSessions((prev) => prev.filter((item) => !item.backendCreated));
-          setArchivedSessions([]);
-          await loadArchiveMeta();
-        }
-        return;
-      }
-
-      const history = await fetchSessionHistory(ids);
-
-      if (cancelled) return;
-
-      // A refresh started before chat creation must not remove the new draft.
-      applySessionHistory(
-        history,
-        () => !creatingTaskRef.current && generation === sessionLoadGenerationRef.current
-      );
-      if (activeWorkspace?.id) {
-        await loadArchiveMeta(activeWorkspace.id);
-      } else {
-        await loadArchiveMeta();
-      }
-    };
-
-    void loadWorkspaceSessions()
-      .catch((error) => {
-        if (!cancelled) showError(`Failed to load session history: ${error}`);
-      })
-      .finally(() => {
-        if (!cancelled && !workspacesLoading) setSessionsLoaded(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    activeWorkspace?.id,
-    applySessionHistory,
-    loadArchiveMeta,
-    showError,
-    workspaces,
-    workspacesLoading,
-  ]);
-
+  // Automatic, event-driven and post-mutation reloads share one commit guard.
   const reloadArchiveData = useCallback(async () => {
+    const scope = historyScope.current;
+    if (!scope) return;
+    const request = ++historyRequest.current;
+    setArchiveMeta(null);
+    const { workspaceId } = scope;
+    const current = () => request === historyRequest.current && scope === historyScope.current;
     const generation = sessionLoadGenerationRef.current;
-    const ids = workspaces.map((item) => item.id);
-    if (ids.length === 0) {
-      setArchivedSessions([]);
-      await loadArchiveMeta();
-      return;
+    const ids = scope.workspaces.map((item) => item.id);
+    try {
+      if (ids.length) {
+        const history = await fetchSessionHistory(ids);
+        if (!current()) return;
+        applySessionHistory(
+          history,
+          () => !creatingTaskRef.current && generation === sessionLoadGenerationRef.current
+        );
+      } else {
+        setSessions((prev) => prev.filter((item) => !item.backendCreated));
+        setArchivedSessions([]);
+      }
+      const [globalPolicy, scopedPolicy, stats] = await Promise.all([
+        invoke<ArchivePolicy>("get_archive_policy", { workspaceId: null }),
+        workspaceId ? invoke<ArchivePolicy>("get_archive_policy", { workspaceId }) : null,
+        invoke<ArchiveStats>("get_archive_stats", { workspaceId: workspaceId ?? null }),
+      ]);
+      if (current()) setArchiveMeta({ workspaceId, globalPolicy, scopedPolicy, stats });
+    } catch (error) {
+      if (current()) {
+        setArchiveMeta(null);
+        showError(`Failed to load session history: ${error}`);
+      }
+    } finally {
+      if (current()) setSessionsLoaded(true);
     }
+  }, [applySessionHistory, showError]);
 
-    applySessionHistory(
-      await fetchSessionHistory(ids),
-      () => !creatingTaskRef.current && generation === sessionLoadGenerationRef.current
-    );
-    await loadArchiveMeta(activeWorkspaceIdRef.current);
-  }, [applySessionHistory, loadArchiveMeta, workspaces]);
+  useEffect(() => {
+    setArchiveMeta(null);
+    if (workspacesLoading || workspaceLoadFailed) return;
+    historyScope.current = { workspaces, workspaceId: activeWorkspace?.id };
+    void reloadArchiveData();
+    return () => {
+      historyScope.current = null;
+    };
+  }, [reloadArchiveData, workspaces, activeWorkspace?.id, workspacesLoading, workspaceLoadFailed]);
 
   useEffect(() => {
     let cancelled = false;
@@ -720,13 +709,15 @@ function AppShellContent() {
 
   const handleSwitchWorkspace = useCallback(
     (ws: Workspace) => {
-      if (creatingTaskRef.current) return false;
+      if (creatingTaskRef.current || archiveBatchInFlightRef.current) return false;
       // Control plane: workspace switches never block on streams. In-flight
       // turns keep running against their captured workspace context.
-      void switchWorkspace(ws.id);
+      void switchWorkspace(ws.id).then((ok) => {
+        if (!ok) showError("Unable to switch workspace.");
+      });
       return true;
     },
-    [switchWorkspace]
+    [switchWorkspace, showError]
   );
 
   const ensureSessionWorkspaceActive = useCallback(
@@ -755,6 +746,7 @@ function AppShellContent() {
         const first = group[0];
         if (!first) continue;
         if (!(await ensureSessionWorkspaceActive(first, currentWorkspaceId))) {
+          currentWorkspaceId = null;
           for (const item of group) {
             outcome.failures.push({ id: item.id, reason: "could not switch workspace" });
           }
@@ -777,7 +769,13 @@ function AppShellContent() {
 
   const runExclusiveArchiveBatch = useCallback(
     async (operation: () => Promise<void>) => {
-      if (archiveBatchInFlightRef.current) return;
+      if (
+        archiveBatchInFlightRef.current ||
+        creatingTaskRef.current ||
+        workspacesLoading ||
+        workspaceLoadFailed
+      )
+        return;
       archiveBatchInFlightRef.current = true;
       setArchiveBatchInFlight(true);
       try {
@@ -785,16 +783,12 @@ function AppShellContent() {
       } catch (error) {
         showError(`Archive action failed: ${batchErrorReason(error)}`);
       } finally {
-        try {
-          await reloadArchiveData();
-        } catch (error) {
-          showError(`Failed to refresh session history: ${batchErrorReason(error)}`);
-        }
+        await reloadArchiveData();
         archiveBatchInFlightRef.current = false;
         setArchiveBatchInFlight(false);
       }
     },
-    [reloadArchiveData, showError]
+    [reloadArchiveData, showError, workspacesLoading, workspaceLoadFailed]
   );
 
   const handleArchiveSessions = useCallback(
@@ -1024,12 +1018,13 @@ function AppShellContent() {
   }, [activeWorkspace?.id, reloadArchiveData, showError, showSuccess]);
 
   const handleRunArchiveMaintenance = useCallback(async () => {
+    if (!currentMeta) return;
     setArchivePolicySaving(true);
     try {
       await runExclusiveArchiveBatch(async () => {
         try {
           await invoke("run_archive_maintenance", {
-            workspaceId: activeWorkspace?.id ?? null,
+            workspaceId: currentMeta.workspaceId ?? null,
           });
           showSuccess("Archive cleanup complete.");
         } catch (e) {
@@ -1039,7 +1034,7 @@ function AppShellContent() {
     } finally {
       setArchivePolicySaving(false);
     }
-  }, [activeWorkspace?.id, runExclusiveArchiveBatch, showError, showSuccess]);
+  }, [currentMeta, runExclusiveArchiveBatch, showError, showSuccess]);
 
   const activeSession = session.sessions.find((s) => s.id === session.activeSessionId);
   const activeSessionId = activeSession?.id;
@@ -1465,7 +1460,7 @@ function AppShellContent() {
                 activityBySession={activityBySession}
                 liveTurnsBySession={liveTurns}
                 workspaces={workspaces}
-                loading={workspacesLoading || !sessionsLoaded}
+                loading={workspacesLoading || (!sessionsLoaded && !workspaceLoadFailed)}
                 onSelect={selectTask}
                 onPrefetchSession={session.prefetchSession}
                 onNewTask={newTask}
@@ -1493,7 +1488,11 @@ function AppShellContent() {
                 onRetry={session.retryMessage}
                 onFork={session.forkMessage}
                 actionsDisabled={
-                  session.isStreaming || session.messageActionsPending || session.historyLoading
+                  workspacesLoading ||
+                  workspaceLoadFailed ||
+                  session.isStreaming ||
+                  session.messageActionsPending ||
+                  session.historyLoading
                 }
                 historyLoading={session.historyLoading}
                 hasMoreHistory={session.hasMoreHistory}
@@ -1520,6 +1519,8 @@ function AppShellContent() {
                 onCancelStream={() => void session.cancelStream()}
                 isStreaming={session.isStreaming}
                 disabled={
+                  workspacesLoading ||
+                  workspaceLoadFailed ||
                   session.isStreaming ||
                   session.messageActionsPending ||
                   session.historyLoading ||
@@ -1580,7 +1581,7 @@ function AppShellContent() {
         onDeleteExpiredArchivedSessions={() => {
           void handleDeleteExpiredArchivedSessions();
         }}
-        archiveActionsDisabled={archiveBatchInFlight}
+        archiveActionsDisabled={archiveBatchInFlight || workspacesLoading || workspaceLoadFailed}
         onNewSession={() => {
           newTask();
           closeSessionDrawer();
@@ -1594,17 +1595,19 @@ function AppShellContent() {
         <WorkspaceSwitcher
           workspaces={workspaces}
           activeWorkspaceId={activeWorkspace?.id ?? ""}
-          onSelect={(ws) => {
-            void switchWorkspace(ws.id);
-          }}
+          onSelect={handleSwitchWorkspace}
           onAdd={() => {
             void handleAddWorkspace();
           }}
           onRemove={(id) => {
-            void removeWorkspace(id);
+            if (creatingTaskRef.current || archiveBatchInFlightRef.current) return;
+            void removeWorkspace(id).then((ok) => {
+              if (!ok) showError("Unable to remove workspace.");
+            });
           }}
           onClose={() => setWorkspaceSwitcherOpen(false)}
           loading={workspacesLoading}
+          onRetry={workspaceLoadFailed ? refreshWorkspaces : undefined}
           trapPaused={commandPaletteOpen || settingsOpen}
         />
       )}
@@ -1618,13 +1621,15 @@ function AppShellContent() {
         initialTab={settingsInitialTab}
         themePreference={themePreference}
         onThemePreferenceChange={setThemePreference}
-        archivePolicy={archivePolicy}
-        workspaceArchivePolicy={workspaceArchivePolicy}
+        archivePolicy={currentMeta?.globalPolicy ?? null}
+        workspaceArchivePolicy={currentMeta?.scopedPolicy ?? null}
         archiveStats={archiveStats}
         activeWorkspaceName={activeWorkspace?.name}
         onArchivePolicyChange={handleArchivePolicyChange}
         onClearWorkspaceArchivePolicy={handleClearWorkspaceArchivePolicy}
-        onRunArchiveMaintenance={handleRunArchiveMaintenance}
+        onRunArchiveMaintenance={
+          currentMeta && !archiveBatchInFlight ? handleRunArchiveMaintenance : undefined
+        }
         archivePolicySaving={archivePolicySaving}
       />
       <CommandPalette

@@ -53,6 +53,7 @@ export interface UseSessionManagerParams {
   sessions: Session[];
   onSessionsChange: Dispatch<SetStateAction<Session[]>>;
   activeWorkspaceId?: string;
+  workspaceChanging?: boolean;
   agentId?: string | null;
   onSwitchWorkspace?: (workspaceId: string) => Promise<boolean>;
   onError?: (message: string, action?: SessionManagerErrorAction) => void;
@@ -280,6 +281,7 @@ export function useSessionManager({
   sessions,
   onSessionsChange,
   activeWorkspaceId,
+  workspaceChanging,
   agentId,
   onSwitchWorkspace,
   onError,
@@ -809,13 +811,13 @@ export function useSessionManager({
     (workspaceId: string): Promise<boolean> | null => {
       const pending = pendingWorkspaceSwitchPromiseRef.current;
       const currentWorkspace = pendingWorkspaceSwitchRef.current ?? activeWorkspaceId;
-      if (workspaceId === currentWorkspace) return pending;
+      // A picker or archive write may already be leaving the rendered workspace.
+      if (workspaceId === currentWorkspace && !workspaceChanging) return pending;
       if (!onSwitchWorkspace) return Promise.resolve(false);
       pendingWorkspaceSwitchRef.current = workspaceId;
       skipNextWorkspaceResetRef.current = workspaceId;
-      const request = pending
-        ? pending.catch(() => false).then(() => onSwitchWorkspace(workspaceId))
-        : onSwitchWorkspace(workspaceId);
+      // Submit immediately. The provider orders these with picker and archive requests.
+      const request = onSwitchWorkspace(workspaceId);
       const tracked = request.finally(() => {
         if (pendingWorkspaceSwitchPromiseRef.current === tracked) {
           pendingWorkspaceSwitchRef.current = null;
@@ -825,14 +827,17 @@ export function useSessionManager({
       pendingWorkspaceSwitchPromiseRef.current = tracked;
       return tracked;
     },
-    [activeWorkspaceId, onSwitchWorkspace]
+    [activeWorkspaceId, onSwitchWorkspace, workspaceChanging]
   );
 
   const handleSessionSelect = useCallback(
     async (session: Session) => {
       const selectionId = session.id;
       latestSelectedSessionRef.current = selectionId;
-      const previousSessionId = activeSessionIdRef.current;
+      // A prior optimistic selection is not a confirmed rollback target.
+      const previousSessionId = pendingWorkspaceSwitchRef.current
+        ? null
+        : activeSessionIdRef.current;
 
       // Selection applies in the same frame: the rail highlight and the chat
       // pane respond before any history loads.
@@ -866,6 +871,7 @@ export function useSessionManager({
             skipNextWorkspaceResetRef.current = null;
             // Roll back the optimistic selection.
             const previous = sessionsRef.current.find((item) => item.id === previousSessionId);
+            latestSelectedSessionRef.current = previousSessionId;
             setActiveSessionId(previousSessionId);
             activeSessionIdRef.current = previousSessionId;
             setMessages(previous?.messages ?? []);

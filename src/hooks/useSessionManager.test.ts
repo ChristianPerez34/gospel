@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message, ModelOption, Session } from "../types";
 import { setFrameSchedulerForTest } from "./useChatStream";
 import { type UseSessionManagerParams, useSessionManager } from "./useSessionManager";
+import { useWorkspaces, WorkspacesProvider } from "./useWorkspaces";
 
 type ListenerCallback = (event: { payload: unknown }) => void;
 
@@ -77,6 +78,48 @@ function renderSessionManager(options: RenderSessionManagerOptions = {}) {
       ...rest,
     });
   });
+}
+
+// Exercise the actual ordering boundary, including requests from outside session selection.
+function renderWorkspaceManager(setActive: (id: string) => Promise<boolean>, onError = vi.fn()) {
+  let active = "ws-active";
+  const list = ["ws-active", "ws-other", "ws-third", "picker"].map((id) => ({ id }));
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "list_workspaces") return list;
+    if (cmd === "get_active_workspace") return { id: active };
+    if (cmd === "set_active_workspace") {
+      const { id } = args as { id: string };
+      if (await setActive(id)) active = id;
+    }
+    if (cmd === "get_session") {
+      const id = (args as { sessionId: string }).sessionId;
+      if (id === "second" && active !== "ws-third") throw new Error("Wrong workspace");
+      return {
+        id,
+        display_transcript: JSON.stringify([{ role: "user", content: id }]),
+        transcript_start: 0,
+        transcript_total: 1,
+      };
+    }
+  });
+  return renderHook(
+    () => {
+      const workspace = useWorkspaces();
+      const [sessions, onSessionsChange] = useState<Session[]>([]);
+      const manager = useSessionManager({
+        sessions,
+        onSessionsChange,
+        models: SAMPLE_MODELS,
+        selectedModel: { provider: "openai", model: "gpt-4o" },
+        activeWorkspaceId: workspace.activeWorkspace?.id,
+        workspaceChanging: workspace.loading,
+        onSwitchWorkspace: workspace.switchWorkspace,
+        onError,
+      });
+      return { ...manager, workspace };
+    },
+    { wrapper: WorkspacesProvider }
+  );
 }
 
 describe("useSessionManager", () => {
@@ -1022,21 +1065,8 @@ describe("useSessionManager", () => {
             };
           })
       );
-      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-        if (cmd !== "get_session") return undefined;
-        const id = (args as { sessionId: string }).sessionId;
-        if (id === "second" && backendWorkspace !== "ws-third") throw new Error("Wrong workspace");
-        return {
-          id,
-          display_transcript: JSON.stringify([{ role: "user", content: id }]),
-          transcript_start: 0,
-          transcript_total: 1,
-        };
-      });
-      const { result } = renderSessionManager({
-        activeWorkspaceId: "ws-active",
-        onSwitchWorkspace,
-      });
+      const { result } = renderWorkspaceManager(onSwitchWorkspace);
+      await act(async () => {});
       const first = makeSession({
         id: "first",
         workspaceId: "ws-other",
@@ -1068,6 +1098,35 @@ describe("useSessionManager", () => {
       expect(result.current.messages.map((message) => message.content)).toEqual(["second"]);
     });
 
+    it("keeps a later picker choice ahead of both pending session selections", async () => {
+      let release!: (value: boolean) => void;
+      const setActive = vi.fn(async (id: string) => {
+        if (id === "ws-other")
+          return new Promise<boolean>((resolve) => {
+            release = resolve;
+          });
+        return true;
+      });
+      const { result } = renderWorkspaceManager(setActive);
+      await act(async () => {});
+      await act(async () => {
+        const first = result.current.handleSessionSelect(
+          makeSession({ id: "first", workspaceId: "ws-other" })
+        );
+        const second = result.current.handleSessionSelect(
+          makeSession({ id: "second", workspaceId: "ws-third", backendCreated: true, messages: [] })
+        );
+        const picker = result.current.workspace.switchWorkspace("picker");
+        release(true);
+        await Promise.all([first, second, picker]);
+      });
+      expect(setActive.mock.calls.flat()).toEqual(["ws-other", "ws-third", "picker"]);
+      expect(result.current.workspace.activeWorkspace?.id).toBe("picker");
+      expect(result.current.activeSessionId).toBeNull();
+      expect(result.current.historyLoading).toBe(false);
+      expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "get_session")).toBe(false);
+    });
+
     it("rechecks the pending workspace before skipping a switch", async () => {
       let resolveFirstSwitch: ((value: boolean) => void) | undefined;
       const onSwitchWorkspace = vi.fn().mockImplementation((targetId: string) => {
@@ -1080,11 +1139,8 @@ describe("useSessionManager", () => {
       });
       const onError = vi.fn();
 
-      const { result } = renderSessionManager({
-        activeWorkspaceId: "ws-active",
-        onSwitchWorkspace,
-        onError,
-      });
+      const { result } = renderWorkspaceManager(onSwitchWorkspace, onError);
+      await act(async () => {});
 
       const sessionOther = makeSession({
         id: "s-other",
