@@ -3,8 +3,10 @@
 use crate::harness_profile::ActiveWorkspaceContext;
 use crate::skills::SkillFrontmatter;
 use crate::verification::VerificationStatus;
+use crate::workspace_tools::workspace_write_lock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -496,7 +498,7 @@ fn load_rejected_edits(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(SkillOptIoError::Io(error.to_string())),
     };
-    Ok(serde_json::from_str(&raw).unwrap_or_default())
+    serde_json::from_str(&raw).map_err(|e| SkillOptIoError::Io(e.to_string()))
 }
 
 pub struct VerificationAgentVerifier {
@@ -539,13 +541,25 @@ pub fn conclude_optimization(
     candidate_scores: &[f64],
 ) -> Result<OptimizationConclusion, SkillOptIoError> {
     let verdict = evaluate_selection_gate(current_scores, candidate_scores);
+    // Serialize publication, not the model calls. A rejection must not replace
+    // the report between another run's stage and report writes.
+    validate_skill_name(name)?;
+    let stage = validate_workspace_path(workspace, &staged_skill_path(workspace, name))?;
+    let publication = workspace_write_lock(&stage);
+    let _guard = publication.lock();
     match verdict {
         GateVerdict::Accept {
             current_mean,
             candidate_mean,
         } => {
             let staged = stage_skill(workspace, name, candidate_skill_md)?;
-            write_report(workspace, name, current_mean, candidate_mean)?;
+            write_report(
+                workspace,
+                name,
+                current_mean,
+                candidate_mean,
+                Some(candidate_skill_md),
+            )?;
             Ok(OptimizationConclusion {
                 verdict,
                 staged_path: Some(staged.display().to_string()),
@@ -559,7 +573,12 @@ pub fn conclude_optimization(
         } => {
             let rejected =
                 record_rejected_edits(workspace, name, edits, current_mean, candidate_mean)?;
-            write_report(workspace, name, current_mean, candidate_mean)?;
+            if !stage
+                .try_exists()
+                .map_err(|e| SkillOptIoError::Io(e.to_string()))?
+            {
+                write_report(workspace, name, current_mean, candidate_mean, None)?;
+            }
             Ok(OptimizationConclusion {
                 verdict,
                 staged_path: None,
@@ -737,6 +756,11 @@ pub struct StagedSkillSummary {
 struct OptimizationReport {
     current_mean: f64,
     candidate_mean: f64,
+    staged_digest: Option<[u8; 32]>,
+}
+
+fn staged_digest(md: &str) -> [u8; 32] {
+    Sha256::digest(md.as_bytes()).into()
 }
 
 fn write_report(
@@ -744,6 +768,7 @@ fn write_report(
     name: &str,
     current_mean: f64,
     candidate_mean: f64,
+    staged_md: Option<&str>,
 ) -> Result<(), SkillOptIoError> {
     validate_skill_name(name)?;
     let path = workspace
@@ -758,6 +783,7 @@ fn write_report(
     let payload = serde_json::to_string_pretty(&OptimizationReport {
         current_mean,
         candidate_mean,
+        staged_digest: staged_md.map(staged_digest),
     })
     .map_err(|e| SkillOptIoError::Io(e.to_string()))?;
     atomic_write(&validated, payload.as_bytes())
@@ -858,7 +884,6 @@ pub fn list_staged_skills(workspace: &Path) -> Result<Vec<StagedSkillSummary>, S
         let staged = staged_path.as_ref().is_some_and(|p| p.is_file());
         let has_rejected = rejected_path.as_ref().is_some_and(|p| p.is_file());
         if staged || has_rejected {
-            let report = read_report(workspace, &entry.path());
             let staged_md = staged
                 .then(|| {
                     staged_path
@@ -866,6 +891,12 @@ pub fn list_staged_skills(workspace: &Path) -> Result<Vec<StagedSkillSummary>, S
                         .and_then(|p| fs::read_to_string(p).ok())
                 })
                 .flatten();
+            // Legacy reports and interrupted or manual replacements can lack
+            // a matching score. Check the exact bytes used for the preview.
+            let report = read_report(workspace, &entry.path()).filter(|report| {
+                staged == staged_md.is_some()
+                    && report.staged_digest == staged_md.as_deref().map(staged_digest)
+            });
             let preview = staged_md.as_deref().map(preview_skill_md);
             let diff = staged_md.as_deref().and_then(|candidate| {
                 current_skill_document(workspace, &name)
@@ -981,10 +1012,10 @@ pub fn record_rejected_edits(
     if let Some(parent) = validated.parent() {
         fs::create_dir_all(parent).map_err(|e| SkillOptIoError::Io(e.to_string()))?;
     }
-    let mut records: Vec<RejectedEditRecord> = fs::read_to_string(&validated)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    // Direct rejection commands also append outside conclude_optimization.
+    let write_lock = workspace_write_lock(&validated);
+    let _guard = write_lock.lock();
+    let mut records = load_rejected_edits(workspace, name)?;
     records.push(RejectedEditRecord {
         edits: edits.to_vec(),
         current_mean,
@@ -1444,6 +1475,38 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_rejections_preserve_both_edits() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let start = std::sync::Barrier::new(2);
+        for i in 0..32 {
+            let name = format!("skill-{i}");
+            std::thread::scope(|scope| {
+                let reject = |text: &str| {
+                    let edits = [SkillEdit::Append { text: text.into() }];
+                    start.wait();
+                    record_rejected_edits(root, &name, &edits, 1.0, 0.0).unwrap();
+                };
+                scope.spawn(move || reject("first"));
+                reject("second");
+            });
+            let records = load_rejected_edits(root, &name).unwrap();
+            assert_eq!(records.len(), 2);
+            assert_ne!(records[0].edits, records[1].edits);
+        }
+    }
+
+    #[test]
+    fn malformed_rejection_history_is_not_overwritten() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let path = record_rejected_edits(root, "tdd", &[], 1.0, 0.0).unwrap();
+        fs::write(&path, "[{").unwrap();
+        assert!(record_rejected_edits(root, "tdd", &[], 1.0, 0.0).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "[{");
+    }
+
+    #[test]
     fn rejected_edits_are_recorded_without_adopting_a_skill() {
         let workspace = tempfile::tempdir().unwrap();
         let edits = vec![SkillEdit::Append {
@@ -1524,13 +1587,21 @@ mod tests {
         let rejected = conclude_optimization(
             workspace.path(),
             "tdd",
-            &candidate,
-            &edits,
+            &sample_skill(),
+            &[],
             &[1.0, 1.0],
             &[0.0, 1.0],
         )
         .unwrap();
         assert!(matches!(rejected.verdict, GateVerdict::Reject { .. }));
+        let listed = list_staged_skills(workspace.path()).unwrap();
+        assert_eq!(listed[0].current_mean, Some(0.5));
+        assert_eq!(listed[0].candidate_mean, Some(1.0));
+        assert!(listed[0]
+            .preview
+            .as_ref()
+            .unwrap()
+            .contains("Always watch it fail."));
         assert!(workspace
             .path()
             .join(".gospel/skill-opt/tdd/rejected.json")
@@ -1582,6 +1653,28 @@ mod tests {
     }
 
     #[test]
+    fn rejection_scores_are_only_shown_without_a_stage() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        conclude_optimization(root, "tdd", &sample_skill(), &[], &[1.0], &[0.5]).unwrap();
+        let listed = list_staged_skills(root).unwrap();
+        assert!(!listed[0].staged);
+        assert_eq!(listed[0].candidate_mean, Some(0.5));
+
+        // A legacy report cannot establish which skill text was scored.
+        let staged = stage_skill(root, "tdd", &sample_skill()).unwrap();
+        fs::write(
+            staged.with_file_name("report.json"),
+            r#"{"current_mean":0.5,"candidate_mean":1.0}"#,
+        )
+        .unwrap();
+        let listed = list_staged_skills(root).unwrap();
+        assert!(listed[0].preview.is_some());
+        assert_eq!(listed[0].candidate_mean, None);
+        assert_eq!(listed[0].current_mean, None);
+    }
+
+    #[test]
     fn list_staged_skills_includes_gate_scores_and_preview_after_accept() {
         let workspace = tempfile::tempdir().unwrap();
         let candidate = apply_edits(
@@ -1614,6 +1707,13 @@ mod tests {
             .unwrap()
             .contains("Always watch it fail."));
         assert!(listed[0].diff.is_none());
+
+        // A direct stage or interrupted replacement has no matching score.
+        stage_skill(workspace.path(), "tdd", &sample_skill()).unwrap();
+        let listed = list_staged_skills(workspace.path()).unwrap();
+        assert!(listed[0].staged);
+        assert_eq!(listed[0].current_mean, None);
+        assert_eq!(listed[0].candidate_mean, None);
     }
 
     #[test]
