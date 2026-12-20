@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { McpServer } from "../types";
 import { McpSettingsPanel } from "./McpSettingsPanel";
@@ -42,6 +42,35 @@ describe("McpSettingsPanel", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("cannot apply the previous file after changing paths or failing a new preview", async () => {
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "list_mcp_servers") return [];
+      if (cmd === "preview_import_mcp_servers") {
+        const { sourcePath } = args as { sourcePath: string };
+        if (sourcePath === "broken.json") throw new Error("bad config");
+        return {
+          sourcePath,
+          token: "first",
+          warnings: [],
+          servers: [
+            { name: "docs", externalId: "docs", proposed: {}, fieldDiffs: [], warnings: [] },
+          ],
+        };
+      }
+    });
+    render(<McpSettingsPanel />);
+    const path = screen.getByLabelText("MCP config import path");
+    await waitFor(() => expect((path as HTMLInputElement).disabled).toBe(false));
+    fireEvent.change(path, { target: { value: "first.json" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByLabelText("Select docs"));
+    fireEvent.change(path, { target: { value: "broken.json" } });
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByText(/bad config/);
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
   });
 
   it("does not duplicate 'sign-in required' when server needs authentication", async () => {

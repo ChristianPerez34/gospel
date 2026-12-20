@@ -20,6 +20,7 @@ export function useMcpServers(active: boolean) {
   const [importPreview, setImportPreview] = useState<McpImportPreview | null>(null);
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
+  const previewRequest = useRef(0);
 
   const canCommit = useCallback((generation: number) => {
     return mountedRef.current && generationRef.current === generation;
@@ -52,6 +53,7 @@ export function useMcpServers(active: boolean) {
   useEffect(() => {
     if (!active) {
       generationRef.current += 1;
+      setImportPreview(null);
       setLoading(false);
       return;
     }
@@ -201,20 +203,27 @@ export function useMcpServers(active: boolean) {
     }
   }, []);
 
-  const previewImport = useCallback(async (sourcePath: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const preview = await invoke<McpImportPreview>("preview_import_mcp_servers", {
-        sourcePath,
-      });
-      setImportPreview(preview);
-    } catch (e) {
-      setError(`Failed to preview MCP import: ${e}`);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const previewImport = useCallback(
+    async (sourcePath: string) => {
+      const generation = generationRef.current;
+      const request = ++previewRequest.current;
+      const current = () => canCommit(generation) && request === previewRequest.current;
+      setImportPreview(null);
+      setLoading(true);
+      setError(null);
+      try {
+        const preview = await invoke<McpImportPreview>("preview_import_mcp_servers", {
+          sourcePath,
+        });
+        if (current()) setImportPreview(preview);
+      } catch (e) {
+        if (current()) setError(`Failed to preview MCP import: ${e}`);
+      } finally {
+        if (current()) setLoading(false);
+      }
+    },
+    [canCommit]
+  );
 
   const applyImport = useCallback(
     async (
