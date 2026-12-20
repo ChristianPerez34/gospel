@@ -432,3 +432,24 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Scope.** Ordering is per mounted desktop shell. Independent windows are not coordinated. A hung command can still delay later writes. Invalid saved data is preserved, not repaired. No schema or IPC contract change. Session model and variant rollback remain separate. No existing Spock model covers these frontend schedules.
 
 **Verification.** 164 targeted frontend tests passed. Commit and push gates, build and diff checks passed: 586 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models, agent contracts and version checks. React Doctor reported no changed-file issues. Code and tests +319/−96, net +223.
+
+## Follow-up wave 8 — autonomy policy snapshots (D9)
+
+2026-12-20 · base `2789429` (preference consistency #381 merged) · `harden/autonomy-snapshots`
+
+**Decision: defer.** The follow-up wave 4 audit forced an old Ask response to arrive after a successful Auto update in mocked IPC. The hook accepted that stale response. The corresponding native tests below found no settled disagreement. This does not establish an ordering guarantee. Keep the broker authoritative and revisit if a desktop trace shows a mismatch or the IPC transport or command execution model changes.
+
+**Setup.** Temporary macOS 26.3 debug harness with Tauri 2.12.6 and Wry 0.57.2. A separate app identifier and a fresh in-memory `ApprovalBroker` replaced normal startup. The webview mounted the real React provider under Strict Mode and used the production policy commands. No provider sessions, shell commands or pending approvals were involved. No IPC delays or response reordering were injected.
+
+| Schedule | Trials | Result |
+|---|---:|---|
+| After initial load, call refresh then set mode without awaiting the first call | 100 | No reversed completions or stale snapshots |
+| Set opposite modes back to back | 100 | No reversed completions; final mode matched the second request |
+| Set mode and add/remove a fixture deny rule, in both orders | 100 per order | No reversed completions or stale snapshots |
+| Reset broker to Ask, remount provider, click the real TopBar toggle on the next timer task | 200 | Provider reported loading at every click; broker and display settled on Auto every time |
+
+**Measurement.** For the paired calls, alternate the target mode each trial, record promise completion order, await both, read the broker again and compare the full policy with the rendered hook state after 5 ms. For the TopBar runs, use AppShell's toggle expression, await the mode update, read the broker again and compare the mode and button text after 10 ms. Neither series needed a delayed recheck. The separate control run passed 62 tests across the policy hook, AppShell, TopBar and SettingsStudio.
+
+**Limits.** One host, one webview, synthetic interactions. The loading flag does not prove that a read had captured the old value at click time. These checks cover settled UI state, not transient renders, other platforms, failed IPC, or resolution of real approvals. The temporary harness was removed. No production, policy or model changes.
+
+**Review and verification.** Independent evidence and standards reviews found no blockers. The repository records the procedure and counts but does not include the temporary probes or raw logs for exact replay. The push gate (including 8/8 Spock models), frontend build and restored desktop debug build passed.
