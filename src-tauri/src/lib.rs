@@ -1698,6 +1698,12 @@ impl session_turn::SessionTurnEvents for TauriSessionTurnAdapters<'_> {
 impl session_turn::SessionTurnVerification for TauriSessionTurnAdapters<'_> {
     fn schedule_verification(&self, job: session_turn::VerificationJobRequest) {
         let app = self.app.clone();
+        // Register before spawning: worker start and completion order are both arbitrary.
+        let ticket = job
+            .session_id
+            .as_deref()
+            .zip(self.session_store_state.store.as_ref())
+            .map(|(sid, store)| store.begin_verification(sid));
         tauri::async_runtime::spawn(async move {
             let emit_step = |step: subagent::SubagentStep| {
                 let mut ui_event = session_turn::subagent_ui_event_payload(
@@ -1724,22 +1730,13 @@ impl session_turn::SessionTurnVerification for TauriSessionTurnAdapters<'_> {
             )
             .await;
 
-            if let Some(ref sid) = job.session_id {
+            if let Some(ticket) = ticket {
                 let session_store_state = app.state::<SessionStoreState>();
                 if let Some(ref session_store) = session_store_state.store {
-                    let unresolved_notes =
-                        session_store.list_unresolved_notes(sid).unwrap_or_default();
-                    for action in
-                        session_turn::verification_note_actions(&result, &unresolved_notes)
-                    {
-                        match action {
-                            session_turn::VerificationNoteAction::Create { note_type, content } => {
-                                let _ = session_store.create_note(sid, &note_type, &content, None);
-                            }
-                            session_turn::VerificationNoteAction::Resolve { note_id } => {
-                                let _ = session_store.resolve_note(&note_id);
-                            }
-                        }
+                    if let Err(e) = session_store.finish_verification(ticket, |notes| {
+                        session_turn::verification_note_actions(&result, notes)
+                    }) {
+                        tracing::warn!("Failed to update verification notes: {e}");
                     }
                 }
             }
