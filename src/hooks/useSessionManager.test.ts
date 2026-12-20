@@ -1282,6 +1282,80 @@ describe("useSessionManager", () => {
     const coldSession = (id: string) =>
       makeSession({ id, title: `Session ${id}`, messages: [], backendCreated: true });
 
+    it("blocks direct sends and discards failed or malformed first pages before retry", async () => {
+      const target = coldSession("recover");
+      const page = {
+        id: target.id,
+        display_transcript: "[]",
+        transcript_start: 0,
+        transcript_total: 0,
+      };
+      const read = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValueOnce({ ...page, display_transcript: "broken" })
+        .mockResolvedValueOnce({ ...page, display_transcript: "[{}]", transcript_total: 1 })
+        .mockResolvedValueOnce({ ...page, id: "wrong" })
+        .mockResolvedValueOnce({ ...page, transcript_total: 1 })
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(page);
+      vi.mocked(invoke).mockImplementation(async (cmd) =>
+        cmd === "get_session" ? read() : undefined
+      );
+      const { result } = renderSessionManager({ initialSessions: [target] });
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await act(async () => {
+          await result.current.handleSessionSelect(target);
+        });
+        await act(async () => {
+          await result.current.handleSend("blocked");
+        });
+        expect(invoke).not.toHaveBeenCalledWith("complete_streaming", expect.anything());
+        expect(result.current.historyLoading).toBe(false);
+        expect(result.current.failedHistorySession?.id).toBe(target.id);
+      }
+      await act(async () => {
+        await result.current.handleSessionSelect(target);
+      });
+      await act(async () => {
+        await result.current.handleSend("ready");
+      });
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: target.id, prompt: "ready" })
+      );
+    });
+
+    it("ignores a late failure after another task has opened", async () => {
+      const first = coldSession("first");
+      const second = makeSession({ id: "second" });
+      let reject!: () => void;
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session") {
+          return new Promise((_, fail) => {
+            reject = () => fail(new Error("offline"));
+          });
+        }
+      });
+      const { result } = renderSessionManager({ initialSessions: [first, second] });
+      act(() => {
+        void result.current.handleSessionSelect(first);
+      });
+      await act(async () => {
+        await result.current.handleSessionSelect(second);
+        reject();
+      });
+      expect(result.current.failedHistorySession).toBeNull();
+      expect(result.current.messages).toEqual(second.messages);
+      await act(async () => {
+        await result.current.handleSend("still ready");
+      });
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: second.id })
+      );
+    });
+
     it("blocks sending until a session switch and its initial history finish loading", async () => {
       let finishSwitch: ((value: boolean) => void) | undefined;
       let finishPage: ((value: unknown) => void) | undefined;

@@ -82,6 +82,8 @@ export interface UseSessionManagerResult {
   runStartedAtBySession: Record<string, number>;
   /** The focused session's first transcript page is still loading. */
   historyLoading: boolean;
+  /** Keep the retry target even if a concurrent list refresh drops its row. */
+  failedHistorySession: Session | null;
   /** An earlier-history page is being prepended to the focused session. */
   earlierHistoryLoading: boolean;
   /** Whether the focused session has older transcript pages to load.
@@ -119,6 +121,7 @@ function isRunningStatus(status: AgentStatus): boolean {
 /** Transcript entries loaded per fetch; older pages prepend on scroll-up. */
 const HISTORY_PAGE_SIZE = 40;
 const HISTORY_CACHE_LIMIT = 25;
+type HistoryState = "ready" | "loading" | { failed: Session };
 
 interface SessionTranscriptPage {
   id: string;
@@ -147,6 +150,13 @@ function transcriptPageToMessages(
     prompt_in_model_history?: boolean;
   }>;
   return transcript.map((msg, i) => {
+    if (
+      !["user", "assistant", "agent"].includes(msg.role) ||
+      typeof msg.content !== "string" ||
+      (msg.blocks != null && !Array.isArray(msg.blocks))
+    ) {
+      throw new Error("Invalid transcript message");
+    }
     const role = msg.role === "user" ? ("user" as const) : ("agent" as const);
     const terminalFailure = msg.error === true || msg.controlled_stop === true;
     // Legacy assistant entries without `blocks` synthesize a single text
@@ -307,22 +317,26 @@ export function useSessionManager({
   useEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
-  const latestSelectedSessionRef = useRef<string | null>(null);
+  const selectionVersion = useRef(0);
   const skipNextWorkspaceResetRef = useRef<string | null>(null);
   const pendingWorkspaceSwitchRef = useRef<string | null>(null);
   const pendingWorkspaceSwitchPromiseRef = useRef<Promise<boolean> | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const historyLoadingRef = useRef(false);
-  const setHistoryPending = useCallback((pending: boolean) => {
-    historyLoadingRef.current = pending;
-    setHistoryLoading(pending);
+  const [historyState, setHistoryState] = useState<HistoryState>("ready");
+  const historyBlocked = useRef(false);
+  const setHistory = useCallback((state: HistoryState) => {
+    historyBlocked.current = state !== "ready";
+    setHistoryState(state);
   }, []);
+  // A live reply alone cannot replace a first page that never loaded.
+  const incompleteHistory = useRef(new Set<string>());
   const [earlierHistoryLoading, setEarlierHistoryLoading] = useState(false);
   const earlierLoadingRef = useRef(false);
   /** In-flight/resolved first transcript pages, keyed by session. Lets hover
    * prefetch feed the same promise a later click awaits. */
-  const historyCacheRef = useRef(new Map<string, Promise<SessionTranscriptPage>>());
+  const historyCacheRef = useRef(
+    new Map<string, Promise<{ page: SessionTranscriptPage; messages: Message[] }>>()
+  );
   const [historyCursors, setHistoryCursors] = useState<Record<string, number>>({});
   const historyCursorsRef = useRef(historyCursors);
   historyCursorsRef.current = historyCursors;
@@ -361,13 +375,13 @@ export function useSessionManager({
     }
 
     skipNextWorkspaceResetRef.current = null;
-    latestSelectedSessionRef.current = null;
+    selectionVersion.current++;
     setActiveSessionId(null);
     activeSessionIdRef.current = null;
     setMessages([]);
-    setHistoryPending(false);
+    setHistory("ready");
     setStatus(draftStatus);
-  }, [activeWorkspaceId, setHistoryPending]);
+  }, [activeWorkspaceId, setHistory]);
 
   const handleModelVariantWarning = useCallback(
     (warning: ModelVariantWarningPayload) => {
@@ -550,7 +564,7 @@ export function useSessionManager({
     ) => {
       if (
         messageActionPendingRef.current ||
-        historyLoadingRef.current ||
+        historyBlocked.current ||
         pendingWorkspaceSwitchRef.current
       )
         return;
@@ -714,14 +728,14 @@ export function useSessionManager({
     ]
   );
 
-  /** Fetches (or reuses a prefetched) first transcript page. Records history
-   * metadata so "load earlier" knows whether more pages exist. */
+  /** Only the selection that accepts this page can publish its cursor and totals. */
   const requestFirstPage = useCallback((session: Session) => {
-    const cached = historyCacheRef.current.get(session.id);
+    const cache = historyCacheRef.current;
+    const cached = cache.get(session.id);
     if (cached) {
       // Re-insert to refresh recency for LRU eviction
-      historyCacheRef.current.delete(session.id);
-      historyCacheRef.current.set(session.id, cached);
+      cache.delete(session.id);
+      cache.set(session.id, cached);
       return cached;
     }
     const pending = invoke<SessionTranscriptPage>("get_session", {
@@ -729,21 +743,22 @@ export function useSessionManager({
       tail: HISTORY_PAGE_SIZE,
     })
       .then((page) => {
-        if (!page) return page;
-        transcriptSnapshotsRef.current[session.id] = {
-          entryTotal: page.transcript_total,
-          userTurnTotal: page.user_turn_total,
-        };
-        setHistoryCursors((prev) =>
-          prev[session.id] !== undefined ? prev : { ...prev, [session.id]: page.transcript_start }
-        );
-        return page;
+        if (page?.id !== session.id) throw new Error("Unexpected transcript page");
+        const messages = transcriptPageToMessages(session.id, new Date(session.timestamp), page);
+        if (
+          !Number.isSafeInteger(page.transcript_start) ||
+          page.transcript_start < 0 ||
+          (messages.length === 0 && page.transcript_total !== 0) ||
+          page.transcript_start + messages.length !== page.transcript_total
+        ) {
+          throw new Error("Incomplete transcript page");
+        }
+        return { page, messages };
       })
       .catch((error) => {
-        historyCacheRef.current.delete(session.id);
+        if (cache.get(session.id) === pending) cache.delete(session.id);
         throw error;
       });
-    const cache = historyCacheRef.current;
     cache.set(session.id, pending);
     // Bound the cache; Map iteration order is insertion order.
     while (cache.size > HISTORY_CACHE_LIMIT) {
@@ -770,7 +785,7 @@ export function useSessionManager({
 
   const loadEarlierMessages = useCallback(async () => {
     const sessionId = activeSessionIdRef.current;
-    if (!sessionId || earlierLoadingRef.current) return;
+    if (!sessionId || historyBlocked.current || earlierLoadingRef.current) return;
     const nextBefore = historyCursorsRef.current[sessionId];
     if (nextBefore === undefined || nextBefore <= 0) return;
     earlierLoadingRef.current = true;
@@ -833,11 +848,12 @@ export function useSessionManager({
   const handleSessionSelect = useCallback(
     async (session: Session) => {
       const selectionId = session.id;
-      latestSelectedSessionRef.current = selectionId;
+      const version = ++selectionVersion.current;
       // A prior optimistic selection is not a confirmed rollback target.
-      const previousSessionId = pendingWorkspaceSwitchRef.current
-        ? null
-        : activeSessionIdRef.current;
+      const previousSessionId =
+        pendingWorkspaceSwitchRef.current || historyBlocked.current
+          ? null
+          : activeSessionIdRef.current;
 
       // Selection applies in the same frame: the rail highlight and the chat
       // pane respond before any history loads.
@@ -857,43 +873,45 @@ export function useSessionManager({
         return current;
       });
 
-      const needsTranscript = Boolean(session.backendCreated && session.messages.length === 0);
+      const needsTranscript =
+        session.backendCreated &&
+        (session.messages.length === 0 || incompleteHistory.current.has(selectionId));
       try {
         const switchPromise =
           session.workspaceId && onSwitchWorkspace
             ? switchToWorkspace(session.workspaceId)
             : pendingWorkspaceSwitchPromiseRef.current;
-        setHistoryPending(needsTranscript || Boolean(switchPromise));
+        setHistory(needsTranscript || switchPromise ? "loading" : "ready");
         if (switchPromise) {
           const switched = await switchPromise;
-          if (latestSelectedSessionRef.current !== selectionId) return;
+          if (selectionVersion.current !== version) return;
           if (!switched) {
             skipNextWorkspaceResetRef.current = null;
             // Roll back the optimistic selection.
             const previous = sessionsRef.current.find((item) => item.id === previousSessionId);
-            latestSelectedSessionRef.current = previousSessionId;
             setActiveSessionId(previousSessionId);
             activeSessionIdRef.current = previousSessionId;
             setMessages(previous?.messages ?? []);
-            setHistoryPending(false);
+            setHistory("ready");
             onError?.("Unable to switch workspace for this session.");
             return;
           }
         }
 
         if (!needsTranscript) {
-          if (latestSelectedSessionRef.current === selectionId) setHistoryPending(false);
+          setHistory("ready");
           return;
         }
 
+        incompleteHistory.current.add(selectionId);
         try {
-          const page = await requestFirstPage(session);
-          if (latestSelectedSessionRef.current !== selectionId || !page) return;
-          const loadedMessages = transcriptPageToMessages(
-            selectionId,
-            new Date(session.timestamp),
-            page
-          );
+          const { page, messages: loadedMessages } = await requestFirstPage(session);
+          if (selectionVersion.current !== version) return;
+          transcriptSnapshotsRef.current[selectionId] = {
+            entryTotal: page.transcript_total,
+            userTurnTotal: page.user_turn_total,
+          };
+          setHistoryCursors((prev) => ({ ...prev, [selectionId]: page.transcript_start }));
           // A background turn may have finished while the page was in flight;
           // streamed-in messages are newer than the fetched snapshot.
           const freshest = sessionsRef.current.find((item) => item.id === selectionId);
@@ -928,15 +946,15 @@ export function useSessionManager({
                 : item
             );
           });
-        } catch (e) {
-          if (latestSelectedSessionRef.current !== selectionId) return;
-          console.warn("Failed to load session detail from backend:", e);
-        } finally {
-          if (latestSelectedSessionRef.current === selectionId) setHistoryPending(false);
+          incompleteHistory.current.delete(selectionId);
+          setHistory("ready");
+        } catch {
+          if (selectionVersion.current !== version) return;
+          setHistory({ failed: session });
         }
       } catch (e) {
-        if (latestSelectedSessionRef.current !== selectionId) return;
-        setHistoryPending(false);
+        if (selectionVersion.current !== version) return;
+        setHistory({ failed: session });
         onError?.(`Unable to open session: ${e}`);
       }
     },
@@ -945,7 +963,7 @@ export function useSessionManager({
       onSessionsChange,
       onSwitchWorkspace,
       requestFirstPage,
-      setHistoryPending,
+      setHistory,
       statusBySession,
       switchToWorkspace,
     ]
@@ -955,7 +973,7 @@ export function useSessionManager({
     async (messageId: string, fork: boolean) => {
       if (
         messageActionPendingRef.current ||
-        historyLoadingRef.current ||
+        historyBlocked.current ||
         pendingWorkspaceSwitchRef.current ||
         isRunningStatus(statusRef.current)
       )
@@ -1069,7 +1087,7 @@ export function useSessionManager({
           if (activeSessionIdRef.current === source.id) {
             setActiveSessionId(task.id);
             activeSessionIdRef.current = task.id;
-            latestSelectedSessionRef.current = task.id;
+            selectionVersion.current++;
             setMessages(task.messages);
             setStatus("connected");
           }
@@ -1154,16 +1172,16 @@ export function useSessionManager({
 
   const handleNewSession = useCallback(() => {
     const leavingRun = isRunningStatus(statusRef.current);
-    latestSelectedSessionRef.current = null;
+    selectionVersion.current++;
     setActiveSessionId(null);
     activeSessionIdRef.current = null;
     setMessages([]);
-    setHistoryPending(false);
+    setHistory("ready");
     setStatus(draftStatus);
     // A running session keeps going in the background: the stream hook stashes
     // its live turn when focus moves to the draft. Resetting here would drop it.
     if (!leavingRun) resetStream();
-  }, [resetStream, setHistoryPending]);
+  }, [resetStream, setHistory]);
 
   const createTask = useCallback(
     async (title: string, workspaceId: string, modelOverride?: SelectedModel): Promise<Session> => {
@@ -1202,15 +1220,15 @@ export function useSessionManager({
       };
       saveWorkspaceLastModel(workspaceId, candidate);
       onSessionsChange((previous) => [task, ...previous]);
-      latestSelectedSessionRef.current = task.id;
+      selectionVersion.current++;
       setActiveSessionId(task.id);
       activeSessionIdRef.current = task.id;
       setMessages([]);
-      setHistoryPending(false);
+      setHistory("ready");
       setStatus("connected");
       return task;
     },
-    [agentId, models, onSessionsChange, selectedModel, setHistoryPending, switchToWorkspace]
+    [agentId, models, onSessionsChange, selectedModel, setHistory, switchToWorkspace]
   );
 
   const cursor = activeSessionId ? historyCursors[activeSessionId] : undefined;
@@ -1229,7 +1247,8 @@ export function useSessionManager({
     liveTurnsBySession,
     statusBySession,
     runStartedAtBySession,
-    historyLoading,
+    historyLoading: historyState === "loading",
+    failedHistorySession: typeof historyState === "object" ? historyState.failed : null,
     earlierHistoryLoading,
     hasMoreHistory,
     loadEarlierMessages,

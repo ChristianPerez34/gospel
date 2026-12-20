@@ -584,6 +584,65 @@ describe("AppShell task flow", () => {
     );
   });
 
+  it("keeps an unreadable task blocked until retry loads its transcript", async () => {
+    let reads = 0;
+    let listed = true;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "list_sessions") {
+        if (!listed) return [];
+        return [
+          {
+            id: "existing",
+            title: "Existing task",
+            provider: "openai",
+            model: "gpt-4o",
+            status: "active",
+            workspace_id: sampleWorkspace.id,
+            updated_at: "2026-11-01 15:18:26",
+          },
+        ];
+      }
+      if (cmd === "get_session") {
+        if (++reads === 1) throw new Error("read failed");
+        return {
+          id: "existing",
+          display_transcript: JSON.stringify([{ role: "user", content: "Prior question" }]),
+          transcript_start: 0,
+          transcript_total: 1,
+          user_turn_total: 1,
+        };
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    const rail = screen.getByTestId("task-rail");
+    fireEvent.click(await within(rail).findByText("Existing task"));
+    const input = (await screen.findByRole("textbox", {
+      name: "Message input",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(reads).toBe(1));
+    listed = false;
+    await act(async () => triggerEvent("sessions-auto-archived", 1));
+    await waitFor(() => expect(within(rail).queryByText("Existing task")).toBeNull());
+    expect(screen.queryByText("What can I help you with?")).toBeNull();
+    expect(input.disabled).toBe(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry loading messages" }));
+    await screen.findByText("Prior question");
+    expect(input.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: "follow up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: "existing", prompt: "follow up" })
+      )
+    );
+  });
+
   it("refreshes history and closes an open session when sessions-auto-archived fires", async () => {
     let archived = false;
     const staleRecord = {

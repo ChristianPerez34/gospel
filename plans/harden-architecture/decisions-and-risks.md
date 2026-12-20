@@ -404,3 +404,17 @@ The review independently verified: exclusion handoff race-free, delete cascades 
 **Independent review.** No blocking findings. Named the lock consistently with the MCP store and expanded the test to include a registered custom provider alongside a built-in provider, both deletion paths and an unrelated retained key. Four isolated rounds reduce scheduling sensitivity; the barrier synchronizes starts, not file reads.
 
 **Verification.** 20 targeted Rust tests passed. Commit and push gates, build and diff checks passed: 576 frontend tests, 934 Rust unit tests plus one integration test, 8/8 Spock models, agent contracts and version checks. No existing model covers credential file writes. Code and tests +67/−21, net +46.
+
+## Follow-up wave 6 — transcript recovery (D8)
+
+2026-12-20 · base `95c5965` (credential writes #379 merged) · `harden/transcript-recovery`
+
+**Evidence.** Three regressions failed before the fix. A rejected `get_session` showed the new-chat greeting in AppShell and allowed the hook to invoke `complete_streaming` for the existing task. A malformed transcript in SQLite produced a successful empty page. The frontend tests mock IPC; the Rust test uses the in-memory store.
+
+**Ownership.** Conversation parses the stored array once for paging and returns its existing transcript error on invalid JSON or a non-array. Export projections retain their fallback. The session manager validates first pages, evicts failed requests by identity and publishes cursors and totals only for the current selection. Failed or pending history blocks send, retry, fork and loading earlier pages. The inline retry reopens the same task. A valid empty page unlocks the composer. A background reply cannot substitute for an incomplete first read.
+
+**Independent review.** Retained the retry target across session-list refreshes, rejected malformed message rows, and made the 84- and 240-message development fixtures return real pages matching their totals. Shared the UI action guard and cache failure handling. Tests cover a disappearing list row, same-task recovery, malformed and missing responses, and a late failure after selecting another task.
+
+**Scope.** No migration or repair of damaged history. A persistent read error stays visible; an IPC call that never settles remains pending. The existing role/text heuristic for merging identical live replies is deferred. No Spock action changed: the histories model covers saved turn outcomes and slicing, not frontend read readiness.
+
+**Verification.** 139 targeted frontend and four targeted Rust tests passed. Commit and push gates, build and diff checks passed: 579 frontend tests, 935 Rust unit tests plus one integration test, 8/8 Spock models, agent contracts and version checks. React Doctor reported no changed-file issues. Code and tests +280/−99, net +181.

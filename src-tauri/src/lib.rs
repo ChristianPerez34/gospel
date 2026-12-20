@@ -4895,37 +4895,37 @@ mod session_export {
 
     #[test]
     fn slice_display_transcript_returns_tail_and_earlier_pages() {
-        let raw = serde_json::json!([
+        let entries = serde_json::json!([
             {"role": "user", "content": "e0"},
             {"role": "assistant", "content": "e1"},
             {"role": "user", "content": "e2"},
             {"role": "assistant", "content": "e3"},
             {"role": "user", "content": "e4"},
-        ])
-        .to_string();
+        ]);
+        let transcript_entries = entries.as_array().unwrap();
 
         // First page: the last two entries.
-        let (page, start, total) = slice_display_transcript(&raw, Some(2), None);
+        let (page, start, total) = slice_display_transcript(transcript_entries, Some(2), None);
         assert_eq!((start, total), (3, 5));
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries[0]["content"], "e3");
         assert_eq!(entries[1]["content"], "e4");
 
         // Earlier page: the two entries before index 3.
-        let (page, start, total) = slice_display_transcript(&raw, Some(2), Some(3));
+        let (page, start, total) = slice_display_transcript(transcript_entries, Some(2), Some(3));
         assert_eq!((start, total), (1, 5));
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries[0]["content"], "e1");
         assert_eq!(entries[1]["content"], "e2");
 
         // Tail larger than the range clamps to the start of the transcript.
-        let (page, start, _) = slice_display_transcript(&raw, Some(50), Some(1));
+        let (page, start, _) = slice_display_transcript(transcript_entries, Some(50), Some(1));
         assert_eq!(start, 0);
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries.len(), 1);
 
         // No paging returns everything.
-        let (page, start, total) = slice_display_transcript(&raw, None, None);
+        let (page, start, total) = slice_display_transcript(transcript_entries, None, None);
         assert_eq!((start, total), (0, 5));
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries.len(), 5);

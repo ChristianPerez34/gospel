@@ -364,12 +364,14 @@ impl<'store> Conversation<'store> {
         before: Option<u32>,
     ) -> Result<(String, usize, usize, usize), ConversationError> {
         let detail = self.detail()?.ok_or(ConversationError::NotFound)?;
-        let user_turn_total = projection::parse_display_transcript(&detail.display_transcript)
+        // Unlike a best-effort export, an unreadable page must not look like a new chat.
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&detail.display_transcript)
+            .map_err(|error| ConversationError::InvalidDisplayTranscript(error.to_string()))?;
+        let user_turn_total = entries
             .iter()
             .filter(|entry| entry.get("role").and_then(|role| role.as_str()) == Some("user"))
             .count();
-        let (page, start, total) =
-            projection::slice_display_transcript(&detail.display_transcript, tail, before);
+        let (page, start, total) = projection::slice_display_transcript(&entries, tail, before);
         Ok((page, start, total, user_turn_total))
     }
 
