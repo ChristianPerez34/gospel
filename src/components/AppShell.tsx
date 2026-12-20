@@ -332,7 +332,8 @@ function AppShellContent() {
     }
   }, [workspaceLoadFailed, workspacesLoading, refreshWorkspaces, showError]);
   const { agents, reload: reloadAgents } = useAgents(activeWorkspace?.path);
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [savingAgents, setSavingAgents] = useState<ReadonlySet<string>>(new Set());
+  const agentChangesDuringLoad = useRef(new Map<string, string | null>());
   const {
     models,
     providers,
@@ -346,7 +347,7 @@ function AppShellContent() {
     onError: showError,
     onSuccess: showSuccess,
   });
-  const modelPreferences = useModelPreferences();
+  const modelPreferences = useModelPreferences(showError);
   const {
     mode: autonomyMode,
     setMode: setAutonomyMode,
@@ -402,7 +403,6 @@ function AppShellContent() {
     onSessionsChange: setSessions,
     activeWorkspaceId: activeWorkspace?.id,
     workspaceChanging: workspacesLoading,
-    agentId: selectedAgentId,
     onSwitchWorkspace: switchWorkspace,
     onError: showError,
     onSuccess: showSuccess,
@@ -420,27 +420,32 @@ function AppShellContent() {
     [refreshAutonomyPolicy, session]
   );
 
-  useEffect(() => {
-    const active = sessions.find((item) => item.id === session.activeSessionId);
-    setSelectedAgentId(active?.agentId ?? null);
-  }, [session.activeSessionId, sessions]);
-
   const handleAgentChange = useCallback(
-    (agentId: string | null) => {
-      setSelectedAgentId(agentId);
-      const sessionId = session.activeSessionId;
-      if (!sessionId) return;
-      const active = sessions.find((item) => item.id === sessionId);
+    async (agentId: string | null) => {
+      const active = activeSessionRef.current;
+      if (!active || savingAgents.has(active.id)) return;
+      const sessionId = active.id;
+      if (active.backendCreated !== false) {
+        setSavingAgents((prev) => new Set(prev).add(sessionId));
+        try {
+          await invoke("set_session_agent", { sessionId, agentId });
+          agentChangesDuringLoad.current.set(sessionId, agentId);
+        } catch (error) {
+          showError(`Failed to save agent selection: ${error}`);
+          return;
+        } finally {
+          setSavingAgents((prev) => {
+            const next = new Set(prev);
+            next.delete(sessionId);
+            return next;
+          });
+        }
+      }
       setSessions((previous) =>
         previous.map((item) => (item.id === sessionId ? { ...item, agentId } : item))
       );
-      if (active?.backendCreated !== false) {
-        void invoke("set_session_agent", { sessionId, agentId }).catch((error) => {
-          showError(`Failed to save agent selection: ${error}`);
-        });
-      }
     },
-    [session.activeSessionId, sessions, showError]
+    [savingAgents, showError]
   );
   const gitContext = useWorkspaceGitContext(
     overviewOpen || !session.activeSessionId ? undefined : activeWorkspace?.id
@@ -581,6 +586,11 @@ function AppShellContent() {
     (history: SessionHistory, canMergeSessions: () => boolean = () => true) => {
       const { failedWorkspaceIds } = history;
       const loaded = mapBackendSessions(history.sessions);
+      // A list requested before a successful agent save can still contain the old binding.
+      for (const item of loaded) {
+        const saved = agentChangesDuringLoad.current.get(item.id);
+        if (saved !== undefined) item.agentId = saved;
+      }
       const loadedArchived = mapBackendArchivedSessions(history.archivedSessions);
       const loadedArchivedIds = new Set(loadedArchived.map((item) => item.id));
       const shouldMerge = canMergeSessions();
@@ -625,6 +635,7 @@ function AppShellContent() {
     const ids = scope.workspaces.map((item) => item.id);
     try {
       if (ids.length) {
+        agentChangesDuringLoad.current.clear();
         const history = await fetchSessionHistory(ids);
         if (!current()) return;
         applySessionHistory(
@@ -1042,6 +1053,7 @@ function AppShellContent() {
     workspacesLoading ||
     workspaceLoadFailed ||
     session.isStreaming ||
+    Boolean(activeSession && savingAgents.has(activeSession.id)) ||
     session.messageActionsPending ||
     session.historyLoading ||
     Boolean(failedHistory);
@@ -1514,7 +1526,7 @@ function AppShellContent() {
                 onModelChange={applyModelSelection}
                 onVariantChange={applyVariantSelection}
                 agents={agents}
-                selectedAgentId={selectedAgentId}
+                selectedAgentId={activeSession?.agentId}
                 onAgentChange={handleAgentChange}
                 onReloadAgents={reloadAgents}
                 onSend={(message, skill, delegatedAgent) => {

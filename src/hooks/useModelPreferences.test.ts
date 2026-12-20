@@ -43,6 +43,7 @@ describe("useModelPreferences", () => {
 
   beforeEach(() => {
     store = stubLocalStorage();
+    mockPreferences(null);
   });
 
   it("starts with empty favorites and hidden sets", () => {
@@ -72,16 +73,97 @@ describe("useModelPreferences", () => {
     expect(result.current.hidden.has("openai::gpt-5.5")).toBe(false);
   });
 
-  it("persists preferences to the app config store", () => {
+  it("persists preferences to the app config store", async () => {
     const { result } = renderHook(() => useModelPreferences());
 
     act(() => result.current.onToggleFavorite("anthropic::claude-sonnet-4"));
     act(() => result.current.onToggleHidden("openai::gpt-5.5"));
 
-    expect(savedPreferences()).toEqual({
-      favorites: ["anthropic::claude-sonnet-4"],
-      hidden: ["openai::gpt-5.5"],
+    await waitFor(() =>
+      expect(savedPreferences()).toEqual({
+        favorites: ["anthropic::claude-sonnet-4"],
+        hidden: ["openai::gpt-5.5"],
+      })
+    );
+  });
+
+  it("does not migrate after a failed read and retries the read before an edit", async () => {
+    store.set(LEGACY_STORAGE_KEY, JSON.stringify({ favorites: ["legacy"], hidden: [] }));
+    mockPreferences(JSON.stringify({ favorites: ["saved"], hidden: [] }));
+    invokeMock.mockRejectedValueOnce(new Error("offline"));
+    const { result } = renderHook(() => useModelPreferences());
+    await act(async () => {});
+    expect(savedPreferences()).toBeUndefined();
+    await act(async () => result.current.onToggleHidden("new"));
+    expect(savedPreferences()).toEqual({ favorites: ["saved"], hidden: ["new"] });
+  });
+
+  it("merges early edits with the saved snapshot and waits for each write", async () => {
+    let load!: () => void;
+    let finish!: () => void;
+    const writes: string[] = [];
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "get_model_preferences")
+        return new Promise((resolve) => {
+          load = () => resolve(JSON.stringify({ favorites: ["saved"], hidden: [] }));
+        });
+      writes.push((args as { value: string }).value);
+      if (writes.length === 1)
+        return new Promise((resolve) => {
+          finish = () => resolve(undefined);
+        });
     });
+    const { result } = renderHook(() => useModelPreferences());
+    await act(async () => result.current.onToggleFavorite("new"));
+    expect(writes).toHaveLength(0);
+    await act(async () => load());
+    expect([...result.current.favorites]).toEqual(["saved", "new"]);
+    await act(async () => result.current.onToggleHidden("hide"));
+    expect(writes).toHaveLength(1);
+    await act(async () => finish());
+    expect(writes.map((raw) => JSON.parse(raw))).toEqual([
+      { favorites: ["saved", "new"], hidden: [] },
+      { favorites: ["saved", "new"], hidden: ["hide"] },
+    ]);
+    expect([...result.current.favorites]).toEqual(["saved", "new"]);
+  });
+
+  it("retries an inaccessible legacy store before writing an empty baseline", async () => {
+    store.set(LEGACY_STORAGE_KEY, JSON.stringify({ favorites: ["legacy"], hidden: [] }));
+    vi.spyOn(window.localStorage, "getItem").mockImplementationOnce(() => {
+      throw new Error("unavailable");
+    });
+    const onError = vi.fn();
+    const { result } = renderHook(() => useModelPreferences(onError));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith("Failed to load model preferences."));
+    expect(savedPreferences()).toBeUndefined();
+    await act(async () => result.current.onToggleHidden("new"));
+    expect(savedPreferences()).toEqual({ favorites: ["legacy"], hidden: ["new"] });
+  });
+
+  it("does not replace unreadable preferences with legacy data or a partial edit", async () => {
+    store.set(LEGACY_STORAGE_KEY, JSON.stringify({ favorites: ["legacy"], hidden: [] }));
+    mockPreferences("broken");
+    const { result } = renderHook(() => useModelPreferences());
+    await act(async () => result.current.onToggleFavorite("new"));
+    expect(savedPreferences()).toBeUndefined();
+    expect(result.current.favorites.size).toBe(0);
+  });
+
+  it("rebases a queued edit after a failed write without retrying the rejected change", async () => {
+    mockPreferences(JSON.stringify({ favorites: ["saved"], hidden: [] }));
+    const onError = vi.fn();
+    const { result } = renderHook(() => useModelPreferences(onError));
+    await waitFor(() => expect(result.current.favorites.has("saved")).toBe(true));
+    invokeMock.mockRejectedValueOnce(new Error("write failed"));
+    await act(async () => {
+      result.current.onToggleFavorite("rejected");
+      result.current.onToggleHidden("keep");
+    });
+    expect(onError).toHaveBeenCalledWith("Failed to save model preferences.");
+    expect(savedPreferences()).toEqual({ favorites: ["saved"], hidden: ["keep"] });
+    expect([...result.current.favorites]).toEqual(["saved"]);
+    expect([...result.current.hidden]).toEqual(["keep"]);
   });
 
   it("rehydrates preferences from the app config store", async () => {

@@ -54,7 +54,6 @@ export interface UseSessionManagerParams {
   onSessionsChange: Dispatch<SetStateAction<Session[]>>;
   activeWorkspaceId?: string;
   workspaceChanging?: boolean;
-  agentId?: string | null;
   onSwitchWorkspace?: (workspaceId: string) => Promise<boolean>;
   onError?: (message: string, action?: SessionManagerErrorAction) => void;
   onSuccess?: (message: string) => void;
@@ -292,7 +291,6 @@ export function useSessionManager({
   onSessionsChange,
   activeWorkspaceId,
   workspaceChanging,
-  agentId,
   onSwitchWorkspace,
   onError,
   onSuccess,
@@ -628,6 +626,7 @@ export function useSessionManager({
       resetStream();
 
       let effectiveSessionId = activeSessionId;
+      let turnAgentId: string | null = null;
       let streamSessionId: string | null = effectiveSessionId;
       let targetWorkspaceId = activeWorkspaceId;
       if (!activeSessionId) {
@@ -642,7 +641,7 @@ export function useSessionManager({
             model: selectedModel.model,
             variant: selectedModel.variant ?? null,
             workspaceId: activeWorkspaceId ?? null,
-            agentId: agentId ?? null,
+            agentId: null,
           });
         } catch (e) {
           console.warn("Backend session creation failed, using local session:", e);
@@ -659,7 +658,6 @@ export function useSessionManager({
           provider: selectedModel.provider,
           model: selectedModel.model,
           variant: selectedModel.variant ?? null,
-          agentId,
           timestamp: new Date(),
           messages: [userMsg],
           status: "active",
@@ -674,6 +672,7 @@ export function useSessionManager({
         streamSessionId = isLocalOnly ? null : sessionId;
       } else {
         const existing = sessions.find((session) => session.id === activeSessionId);
+        turnAgentId = existing?.agentId ?? null;
         const isLocalOnly = existing?.backendCreated === false;
         streamSessionId = isLocalOnly ? null : effectiveSessionId;
         targetWorkspaceId = existing?.workspaceId ?? activeWorkspaceId;
@@ -694,7 +693,7 @@ export function useSessionManager({
           // sessions (backend sessionId null) still get their own stream.
           runSessionId: effectiveSessionId,
           invokedSkill: invokedSkill ?? null,
-          agentId: agentId ?? null,
+          agentId: turnAgentId,
           delegatedAgent: delegatedAgent ?? null,
         });
       } catch (e) {
@@ -714,7 +713,6 @@ export function useSessionManager({
     [
       activeSessionId,
       activeWorkspaceId,
-      agentId,
       markSessionStatus,
       messages,
       onError,
@@ -1112,7 +1110,7 @@ export function useSessionManager({
           prompt: userMessage.content,
           sessionId: source.id,
           runSessionId: source.id,
-          agentId: source.agentId ?? agentId ?? null,
+          agentId: source.agentId ?? null,
         }).catch((error) => {
           // Structured backend failures are finalized by llm-error. Only
           // transport failures need this local retryable row and status.
@@ -1144,7 +1142,6 @@ export function useSessionManager({
     },
     [
       activeSessionId,
-      agentId,
       handleStatusForSession,
       handleMessagesForSession,
       markSessionStatus,
@@ -1201,7 +1198,7 @@ export function useSessionManager({
         provider: candidate.provider,
         model: candidate.model,
         variant: candidate.variant ?? null,
-        agentId: agentId ?? null,
+        agentId: null,
       });
       if (!record?.id) throw new Error("The task could not be saved. Try again.");
       transcriptSnapshotsRef.current[record.id] = { entryTotal: 0, userTurnTotal: 0 };
@@ -1212,7 +1209,6 @@ export function useSessionManager({
         provider: candidate.provider,
         model: candidate.model,
         variant: candidate.variant ?? null,
-        agentId,
         messages: [],
         timestamp: new Date(),
         status: "idle",
@@ -1228,7 +1224,7 @@ export function useSessionManager({
       setStatus("connected");
       return task;
     },
-    [agentId, models, onSessionsChange, selectedModel, setHistory, switchToWorkspace]
+    [models, onSessionsChange, selectedModel, setHistory, switchToWorkspace]
   );
 
   const cursor = activeSessionId ? historyCursors[activeSessionId] : undefined;
