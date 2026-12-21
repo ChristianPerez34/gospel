@@ -1,6 +1,6 @@
 # Gospel | Step 0: decisions and risks
 
-**2026-12-20: keep the campaign open.** All nine original ranks have been addressed. The [residual-risk audit](#residual-risk-audit-after-follow-up-wave-10) found two remaining paths to lost work and a mismatched skill score. The sizing decisions below are historical.
+**2026-12-20: keep the campaign open.** All nine original ranks have been addressed. [Wave 11](#follow-up-wave-11--skill-optimization-results-d7) addresses the skill results from the [residual-risk audit](#residual-risk-audit-after-follow-up-wave-10). Manual MCP draft loss remains open. The sizing decisions below are historical.
 
 **Snapshot.** `audit/architecture-sizing`, isolated sibling worktree `gospel-architecture-sizing`, based on `dev` at `1981cb6bb21ebad33e728462c3a91ec27a76f12f`. The original checkout had untracked `audit/` and `cook/`; neither was copied nor changed. The skill dispatcher did not list `harden-architecture`, so I used its installed `SKILL.md` Step 0 directly. `find-implicit-state-machines` was unavailable; the map is manual. `software-systems-bootstrap` ran in audit mode.
 
@@ -507,3 +507,15 @@ For each of 32 distinct skill names in a temporary workspace, release two thread
 - **D10:** [#384 CI](https://github.com/ChristianPerez34/gospel/actions/runs/50684153066) spent 7m39s of 9m14s in push checks. One aggregate timing cannot attribute a bottleneck to the two 1.1s waits or justify sharding. X1–4 remain outside this audit.
 - **Method:** Four temporary probes on the merged base. `bun run test` exercised AppShell and the MCP panel with mocked IPC; `cargo test --lib` exercised the real skill artifact functions on disk. The two layers were tested separately, without a live optimizer or MCP endpoint. The probes were removed after recording the failures. No runtime or protocol changes in this audit.
 - **Verification:** Independent evidence and standards reviews found no blockers. After removing the probes, the build and push checks passed: 589 frontend tests, 935 Rust unit tests plus one integration test, and 8/8 Spock models. These passing suites do not cover the new failures.
+
+## Follow-up wave 11 — skill optimization results (D7)
+
+2026-12-20 · base `6796066` (#385 merged) · `harden/skill-results`
+
+**Regression.** Four checks failed on the base: one of two concurrent rejections disappeared, malformed history was silently replaced, a rejection changed an accepted candidate's scores, and manual restaging inherited unrelated scores. The paired test now verifies two distinct records for each of 32 synchronized starts.
+
+**Fix.** Reuse the workspace path lock around the entire `rejected.json` read/append/replace operation, including direct commands. Only a missing file starts an empty buffer. Optimization conclusions serialize publication at the staged skill path after model calls finish. A rejection updates the report only when no candidate is staged. Accepted reports include a digest of the staged text; listing compares it with the bytes used for the preview. Missing, legacy or mismatched reports leave staged scores blank. No migration, automatic adoption or selection gate change.
+
+**Limits and review.** Independent review confirmed the one-process boundary: different desktop processes sharing a workspace can still race. The lock protects publication, not duplicate model work. Stage and report remain separate atomic replacements; an interruption can leave a candidate without a matching score. The standards review suggested sharing digest computation between writer and reader; implemented.
+
+**Verification.** 39 skill optimization tests passed, including rejection-only scores, legacy reports and existing adoption and path checks. Commit and push checks, build, 589 frontend tests, 938 Rust unit tests plus one integration test and 8/8 Spock models passed. No existing model covers skill artifacts.
