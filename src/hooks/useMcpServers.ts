@@ -124,28 +124,42 @@ export function useMcpServers(active: boolean) {
    * backend transition already handles connect/teardown, so enabling is the
    * step that performs the handshake. Returns the final server row.
    */
-  const addAndConnect = useCallback(async (request: CreateMcpServerRequest): Promise<McpServer> => {
-    setLoading(true);
-    setError(null);
-    try {
-      const created = await invoke<McpServer>("create_mcp_server", { request });
-      setServers((current) => [...current, created]);
-      const trusted = await invoke<McpServer>("trust_mcp_server", { id: created.id });
-      setServers((current) => replaceServer(current, trusted));
-      const enabled = await invoke<McpServer>("set_mcp_server_enabled", {
-        kind: trusted.kind,
-        id: trusted.id,
-        enabled: true,
-      });
-      setServers((current) => replaceServer(current, enabled));
-      return enabled;
-    } catch (e) {
-      setError(`Failed to add MCP server: ${e}`);
-      throw e;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const addAndConnect = useCallback(
+    async (
+      request: CreateMcpServerRequest,
+      options?: { retryId?: string; onCreated: (id: string) => void }
+    ): Promise<McpServer> => {
+      setLoading(true);
+      setError(null);
+      try {
+        let id = options?.retryId;
+        if (id) {
+          const updated = await invoke<McpServer>("update_mcp_server", { id, request });
+          setServers((current) => replaceServer(current, updated));
+        } else {
+          const created = await invoke<McpServer>("create_mcp_server", { request });
+          id = created.id;
+          options?.onCreated(id);
+          setServers((current) => [...current, created]);
+        }
+        const trusted = await invoke<McpServer>("trust_mcp_server", { id });
+        setServers((current) => replaceServer(current, trusted));
+        const enabled = await invoke<McpServer>("set_mcp_server_enabled", {
+          kind: trusted.kind,
+          id: trusted.id,
+          enabled: true,
+        });
+        setServers((current) => replaceServer(current, enabled));
+        return enabled;
+      } catch (e) {
+        setError(`Failed to add MCP server: ${e}`);
+        throw e;
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   /** Open the OAuth browser flow, wait for the callback, then connect. */
   const startOAuth = useCallback(async (server: McpServer) => {

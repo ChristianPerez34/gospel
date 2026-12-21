@@ -98,22 +98,45 @@ export function McpSettingsPanel() {
     previewImport,
     applyImport,
   } = useMcpServers(true);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<ServerDraft | null>(null);
+  const [editor, setEditor] = useState<{
+    draft: ServerDraft;
+    id?: string;
+    retryConnection?: boolean;
+    // Drafts are immutable. This reference identifies the submitted revision.
+    saving?: ServerDraft;
+  } | null>(null);
+  const draft = editor?.draft;
 
   const draftErrors = useMemo(() => (draft ? validationErrors(draft) : []), [draft]);
-  const canSaveDraft = draft !== null && draftErrors.length === 0;
+  const canSaveDraft = !!draft && draftErrors.length === 0;
 
   async function saveDraft() {
-    if (!draft || !canSaveDraft) return;
+    if (!editor || editor.saving || !draft || !canSaveDraft) return;
     const request = requestFromDraft(draft);
-    if (editingId) {
-      await update(editingId, request);
-    } else {
-      await addAndConnect(request);
+    setEditor({ ...editor, saving: draft });
+    let id = editor.id;
+    let saved = false;
+    try {
+      if (id && !editor.retryConnection) {
+        await update(id, request);
+      } else {
+        await addAndConnect(request, {
+          retryId: id,
+          onCreated: (createdId) => {
+            id = createdId;
+          },
+        });
+      }
+      saved = true;
+    } catch {
+      // The hook displays the failure. Creation may already have committed.
     }
-    setDraft(null);
-    setEditingId(null);
+    setEditor((current) => {
+      if (current?.saving !== draft) return current;
+      if (saved && current.draft === draft) return null;
+      const retryConnection = !saved && !!id && (!editor.id || editor.retryConnection);
+      return { draft: current.draft, id, retryConnection };
+    });
   }
 
   return (
@@ -163,28 +186,22 @@ export function McpSettingsPanel() {
             type="button"
             size="sm"
             variant="outline"
-            onClick={() => {
-              setEditingId(null);
-              setDraft(emptyDraft());
-            }}
+            onClick={() => setEditor({ draft: emptyDraft() })}
           >
             <Plus aria-hidden="true" />
             Add
           </Button>
         </div>
 
-        {draft && (
+        {editor && (
           <CustomServerEditor
-            draft={draft}
+            draft={editor.draft}
             errors={draftErrors}
-            editing={editingId !== null}
-            saving={loading || (editingId !== null && savingId === editingId)}
+            mode={editor.retryConnection ? "retry" : editor.id ? "edit" : "add"}
+            saving={loading || !!editor.saving || savingId === editor.id}
             canSave={canSaveDraft}
-            onChange={setDraft}
-            onCancel={() => {
-              setDraft(null);
-              setEditingId(null);
-            }}
+            onChange={(next) => setEditor((current) => current && { ...current, draft: next })}
+            onCancel={() => setEditor(null)}
             onSave={() => void saveDraft()}
           />
         )}
@@ -206,10 +223,7 @@ export function McpSettingsPanel() {
                 onRevokeTrust={() => void revokeTrust(server)}
                 onSignIn={() => void startOAuth(server)}
                 onSignOut={() => void logoutOAuth(server)}
-                onEdit={() => {
-                  setEditingId(server.id);
-                  setDraft(draftFromServer(server));
-                }}
+                onEdit={() => setEditor({ id: server.id, draft: draftFromServer(server) })}
                 onDelete={() => void remove(server)}
               />
             ))
@@ -921,10 +935,25 @@ function PairRows({
   );
 }
 
+const editorCopy = {
+  add: {
+    detail: "Adding approves and connects the server. Mutating tools ask before they run.",
+    action: "Add and connect",
+  },
+  edit: {
+    detail: "Changing the command or URL revokes approval and reconnects.",
+    action: "Save and reconnect",
+  },
+  retry: {
+    detail: "Server saved. Retry to save any changes, approve this configuration and connect.",
+    action: "Approve and connect",
+  },
+};
+
 function CustomServerEditor({
   draft,
   errors,
-  editing,
+  mode,
   saving,
   canSave,
   onChange,
@@ -933,7 +962,7 @@ function CustomServerEditor({
 }: {
   draft: ServerDraft;
   errors: string[];
-  editing: boolean;
+  mode: keyof typeof editorCopy;
   saving: boolean;
   canSave: boolean;
   onChange: (draft: ServerDraft) => void;
@@ -945,13 +974,9 @@ function CustomServerEditor({
       <div className="flex items-center justify-between gap-3">
         <div>
           <h4 className="m-0 text-body-sm font-medium text-text-primary">
-            {editing ? "Edit server" : "New server"}
+            {mode === "add" ? "New server" : "Edit server"}
           </h4>
-          <p className="m-0 text-caption text-text-muted">
-            {editing
-              ? "Changing the command or URL revokes approval and reconnects."
-              : "Adding approves and connects the server. Mutating tools ask before they run."}
-          </p>
+          <p className="m-0 text-caption text-text-muted">{editorCopy[mode].detail}</p>
         </div>
         <Button type="button" size="icon-xs" variant="ghost" onClick={onCancel} aria-label="Cancel">
           <X aria-hidden="true" />
@@ -1086,7 +1111,7 @@ function CustomServerEditor({
         </Button>
         <Button type="button" size="sm" disabled={!canSave || saving} onClick={onSave}>
           <Save aria-hidden="true" />
-          {saving ? "Working" : editing ? "Save and reconnect" : "Add and connect"}
+          {saving ? "Working" : editorCopy[mode].action}
         </Button>
       </div>
     </div>
