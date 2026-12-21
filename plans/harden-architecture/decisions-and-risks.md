@@ -1,6 +1,6 @@
 # Gospel | Step 0: decisions and risks
 
-**2026-12-20: keep the campaign open.** All nine original ranks have been addressed. [Wave 11](#follow-up-wave-11--skill-optimization-results-d7) addresses the skill results from the [residual-risk audit](#residual-risk-audit-after-follow-up-wave-10). Manual MCP draft loss remains open. The sizing decisions below are historical.
+**2026-12-20: recommend closure after Wave 12 merges.** All nine original ranks have been addressed. [Wave 11](#follow-up-wave-11--skill-optimization-results-d7) and [Wave 12](#follow-up-wave-12--manual-mcp-drafts-d6) cover the remaining defects from the [residual-risk audit](#residual-risk-audit-after-follow-up-wave-10). The sizing decisions below are historical.
 
 **Snapshot.** `audit/architecture-sizing`, isolated sibling worktree `gospel-architecture-sizing`, based on `dev` at `1981cb6bb21ebad33e728462c3a91ec27a76f12f`. The original checkout had untracked `audit/` and `cook/`; neither was copied nor changed. The skill dispatcher did not list `harden-architecture`, so I used its installed `SKILL.md` Step 0 directly. `find-implicit-state-machines` was unavailable; the map is manual. `software-systems-bootstrap` ran in audit mode.
 
@@ -519,3 +519,17 @@ For each of 32 distinct skill names in a temporary workspace, release two thread
 **Limits and review.** Independent review confirmed the one-process boundary: different desktop processes sharing a workspace can still race. The lock protects publication, not duplicate model work. Stage and report remain separate atomic replacements; an interruption can leave a candidate without a matching score. The standards review suggested sharing digest computation between writer and reader; implemented.
 
 **Verification.** 39 skill optimization tests passed, including rejection-only scores, legacy reports and existing adoption and path checks. Commit and push checks, build, 589 frontend tests, 938 Rust unit tests plus one integration test and 8/8 Spock models passed. No existing model covers skill artifacts.
+
+## Follow-up wave 12 — manual MCP drafts (D6)
+
+2026-12-20 · base `ea1b682` (#386 merged) · `harden/mcp-draft-preservation`
+
+**Regression.** With the enable command held pending, a new draft or further typing in the same draft disappeared when the original connection finished. A delayed update also closed a different server's editor. All three panel tests failed on the base.
+
+**Fix.** The editor tracks its submitted draft separately from current input. Only a successful save of the still-current revision closes it. A new editor owns its own save. If creation succeeds, later edits target the returned server ID. A failed update retains input for retry. Creation, trust and enable remain separate backend operations.
+
+**Review.** Independent review caught an incomplete recovery: updating a partially created row alone did not approve or enable it. After trust or enable fails, **Approve and connect** now saves the displayed configuration to that ID, then requests trust and enable. Tests verify both failure points, corrected input, command order and a single creation. Ordinary edits do not take this approval path. Re-review found no blockers. Split the draft scenarios and grouped editor copy by mode after standards and React Doctor feedback.
+
+**Verification and scope.** 38 targeted tests with mocked IPC, 595 frontend tests, 938 Rust unit tests plus one integration test, 8/8 Spock models, build, commit and push checks passed. React Doctor reported no changed-file issues. No modeled action changed. Recovery requires a returned creation ID and a mounted editor; this is not durable draft storage or a guarantee of remote endpoint health.
+
+**Closure assessment.** The audit's two lost-work paths now have regression coverage. After integration, close the campaign at the original cutoff. Keep the inventory's product decisions and unconfirmed schedules deferred until a policy decision or a new reproduction warrants work.

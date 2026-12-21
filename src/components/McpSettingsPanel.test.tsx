@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { McpServer } from "../types";
 import { McpSettingsPanel } from "./McpSettingsPanel";
@@ -42,6 +42,130 @@ describe("McpSettingsPanel", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  const sourceLabel = "Paste server URL, command, or JSON config";
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  const paste = (value: string) =>
+    fireEvent.change(screen.getByLabelText(sourceLabel), { target: { value } });
+
+  async function startConnection() {
+    let finish!: () => void;
+    const server = sampleServer();
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "list_mcp_servers") return [];
+      if (cmd === "create_mcp_server") return sampleServer({ enabled: false, trusted: false });
+      if (cmd === "trust_mcp_server") return sampleServer({ enabled: false });
+      if (cmd === "set_mcp_server_enabled") {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      }
+      return server;
+    });
+    await act(async () => render(<McpSettingsPanel />));
+    click("Add");
+    paste(server.url!);
+    await act(async () => click("Add and connect"));
+    return () => act(async () => finish());
+  }
+
+  it("closes an unchanged draft after connecting", async () => {
+    const finish = await startConnection();
+    await finish();
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
+  });
+
+  it("keeps a new draft when the previous connection finishes", async () => {
+    const finish = await startConnection();
+    click("Add");
+    const url = "https://next.example/mcp";
+    paste(url);
+    await finish();
+    expect((screen.getByLabelText(sourceLabel) as HTMLTextAreaElement).value).toBe(url);
+    expect(screen.getByRole("button", { name: "Add and connect" })).toBeDefined();
+  });
+
+  it("saves edits typed during connection against the created server", async () => {
+    const finish = await startConnection();
+    const url = "https://changed.example/mcp";
+    paste(url);
+    await finish();
+    await act(async () => click("Save and reconnect"));
+    expect(mockInvoke).toHaveBeenLastCalledWith("update_mcp_server", {
+      id: sampleServer().id,
+      request: expect.objectContaining({ url }),
+    });
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
+  });
+
+  it.each([
+    "trust_mcp_server",
+    "set_mcp_server_enabled",
+  ])("retries after %s fails without duplicating the server", async (failure) => {
+    const created = sampleServer({ enabled: false, trusted: false });
+    let failed = false;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "list_mcp_servers") return [];
+      if (cmd === failure && !failed) {
+        failed = true;
+        throw new Error("connection failed");
+      }
+      if (cmd === "trust_mcp_server") return sampleServer({ enabled: false });
+      if (cmd === "set_mcp_server_enabled") return sampleServer();
+      return created;
+    });
+    await act(async () => render(<McpSettingsPanel />));
+    click("Add");
+    paste(created.url!);
+    await act(async () => click("Add and connect"));
+    expect(screen.getByText(/connection failed/)).toBeDefined();
+    expect((screen.getByLabelText(sourceLabel) as HTMLTextAreaElement).value).toBe(created.url);
+    const url = "https://corrected.example/mcp";
+    paste(url);
+    await act(async () => click("Approve and connect"));
+    expect(mockInvoke.mock.calls.slice(-3)).toEqual([
+      ["update_mcp_server", { id: created.id, request: expect.objectContaining({ url }) }],
+      ["trust_mcp_server", { id: created.id }],
+      ["set_mcp_server_enabled", { id: created.id, kind: created.kind, enabled: true }],
+    ]);
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "create_mcp_server")).toHaveLength(1);
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
+  });
+
+  it("keeps another server's edit and retries a failed save against that server", async () => {
+    const first = sampleServer();
+    const second = sampleServer({ id: "second", displayName: "Docs" });
+    let finish!: () => void;
+    let attempts = 0;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "list_mcp_servers") return [first, second];
+      if (cmd !== "update_mcp_server") return;
+      if ((args as { id: string }).id === first.id) {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        return first;
+      }
+      if (++attempts === 1) throw new Error("save failed");
+      return second;
+    });
+    render(<McpSettingsPanel />);
+    fireEvent.click(await screen.findByLabelText(`Edit ${first.displayName}`));
+    click("Save and reconnect");
+    click("Edit Docs");
+    const url = "https://docs.example/mcp";
+    paste(url);
+    await act(async () => finish());
+    await act(async () => click("Save and reconnect"));
+    expect(screen.getByText(/save failed/)).toBeDefined();
+    expect((screen.getByLabelText(sourceLabel) as HTMLTextAreaElement).value).toBe(url);
+    await act(async () => click("Save and reconnect"));
+    expect(mockInvoke).toHaveBeenLastCalledWith("update_mcp_server", {
+      id: second.id,
+      request: expect.objectContaining({ url }),
+    });
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
   });
 
   it("cannot apply the previous file after changing paths or failing a new preview", async () => {
