@@ -1,0 +1,63 @@
+# Engineering workflow
+
+## Start or switch worktrees
+
+Refresh `origin/dev` with `git fetch origin dev` when current integration state
+matters. Use `git status -sb` to identify user changes. For a new isolated
+branch, start from the intended revision and run `bun install --frozen-lockfile`.
+Run `bun run doctor` in the active checkout. In older checkouts without the
+script, run `python3 /path/to/current/scripts/environment.py` from the older root.
+
+The doctor reads local refs only. A stale `dev`, missing tools, missing local
+binaries, or missing, non-executable or unverified custom hooks return nonzero.
+Feature-branch divergence is informational. Inspect custom chaining manually;
+preserve existing hooks. The doctor checks presence, not toolchain compatibility.
+
+## Fix and verify
+
+1. Reproduce the failure on the base. Record the user outcome, ordering and
+   failure point. For frontend races, use `deferred` from `src/test/deferred.ts`
+   and install `captureEvents()` from `src/test/events.ts` in `beforeEach` when
+   exercising mocked listeners. Confirm the operation actually started before
+   releasing it. Run `bun run test <test-file>` during iteration.
+2. Run relevant invariants and focused regressions after changes. For consequential
+   changes request independent behavior and [standards](../../CODING_STANDARDS.md)
+   review. Resolve blockers and recheck changed behavior. Evaluate introduced
+   warnings against the diff; an aggregate diagnostic score alone is advisory.
+3. Let commit and push hooks perform the full local checks. Run a complete gate
+   manually to investigate failures, changed gates or environment concerns.
+   Follow [failure handling](../../AGENTS.md#running-tests). CI also builds the
+   frontend. Check required CI and the reviewed head SHA before authorized merge.
+   For slow runs, compare `Gate:` lines in commit and push logs across several runs and
+   compare setup and build steps separately before changing the pipeline.
+
+## Long campaigns only
+
+Define a promotion threshold and intended outcomes up front. At handoff, update
+the active plan or use the existing [handoff skill](../../.agents/skills/handoff/SKILL.md):
+record **intent, active worktree, reviewed SHA, evidence links, unresolved
+decisions and next authorized action**. Recheck branch, PR, merge and CI state
+against Git and GitHub on resume.
+
+Keep confirmed regressions in tests. For an expensive deferred investigation,
+record the base, environment, preconditions, minimal replay steps or sanitized
+probe, results, limits and reopen trigger in its decision record. Temporary
+logs are not durable evidence.
+
+Close after one residual review of the integrated revision: account for every
+objective, verify promoted fixes and required gates, distinguish product
+decisions from unconfirmed schedules, and resolve any reproduced defect above
+the threshold. Reopen only on new evidence or an explicit scope change.
+
+## Worktree retirement
+
+Run `bun run worktrees:report` with the intended `CARGO_TARGET_DIR` environment.
+“Integrated” means HEAD is reachable from local `origin/dev`; squash merges
+may require manual confirmation. Counts use Git's normal untracked directory
+grouping. Ignored entries except top-level `node_modules/` and `dist/` exclude
+a worktree from candidacy. Before retiring a candidate, verify the PR and branch, check ignored
+files with `git status --ignored --short`, and check cache consumers including
+other shells and Cargo configuration. The report only detects the supplied
+target and conventional `src-tauri/target` directories. Preserve user files
+and obtain explicit approval before removal. Neither diagnostic changes refs,
+installs hooks or removes files.

@@ -1,19 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspacesProvider } from "../hooks/useWorkspaces";
+import { captureEvents } from "../test/events";
 import { AppShell } from "./AppShell";
 
-let capturedListeners: Record<string, ((event: { payload: unknown }) => void)[]> = {};
-
-function triggerEvent<T>(eventName: string, payload: T) {
-  const listeners = capturedListeners[eventName] ?? [];
-  for (const listener of listeners) {
-    listener({ payload });
-  }
-}
+let triggerEvent: ReturnType<typeof captureEvents>["triggerEvent"];
 
 const sampleWorkspace = {
   id: "ws-1",
@@ -115,17 +108,7 @@ function openRecentSessionDrawer() {
 
 describe("AppShell task flow", () => {
   beforeEach(() => {
-    capturedListeners = {};
-    vi.mocked(listen).mockImplementation(async (eventName, callback) => {
-      const handler = callback as (event: { payload: unknown }) => void;
-      capturedListeners[eventName] ??= [];
-      capturedListeners[eventName].push(handler);
-      return () => {
-        capturedListeners[eventName] = capturedListeners[eventName].filter(
-          (listener) => listener !== handler
-        );
-      };
-    });
+    ({ triggerEvent } = captureEvents());
 
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
       handleCommonInvoke(cmd, args)
@@ -826,9 +809,7 @@ describe("AppShell task flow", () => {
 
     archived = true;
     await act(async () => {
-      for (const listener of capturedListeners["sessions-auto-archived"] ?? []) {
-        listener({ payload: 1 });
-      }
+      triggerEvent("sessions-auto-archived", 1);
     });
 
     await waitFor(() => expect(within(rail).queryByText(staleRecord.title)).toBeNull());

@@ -1,18 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { act, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { captureEvents } from "../test/events";
 import type { Message, ModelOption, Session } from "../types";
 import { setFrameSchedulerForTest } from "./useChatStream";
 import { type UseSessionManagerParams, useSessionManager } from "./useSessionManager";
 import { useWorkspaces, WorkspacesProvider } from "./useWorkspaces";
-
-type ListenerCallback = (event: { payload: unknown }) => void;
-
-interface CapturedListeners {
-  [eventName: string]: ListenerCallback[];
-}
 
 const SAMPLE_MODELS: ModelOption[] = [
   { id: "openai::gpt-4o", name: "gpt-4o", provider: "openai", model: "gpt-4o", configured: true },
@@ -25,14 +19,7 @@ const SAMPLE_MODELS: ModelOption[] = [
   },
 ];
 
-let capturedListeners: CapturedListeners = {};
-
-function triggerEvent<T>(eventName: string, payload: T) {
-  const listeners = capturedListeners[eventName] ?? [];
-  for (const listener of listeners) {
-    listener({ payload });
-  }
-}
+let triggerEvent: ReturnType<typeof captureEvents>["triggerEvent"];
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -124,12 +111,7 @@ function renderWorkspaceManager(setActive: (id: string) => Promise<boolean>, onE
 
 describe("useSessionManager", () => {
   beforeEach(() => {
-    capturedListeners = {};
-    vi.mocked(listen).mockImplementation(async (eventName, callback) => {
-      if (!capturedListeners[eventName]) capturedListeners[eventName] = [];
-      capturedListeners[eventName].push(callback as ListenerCallback);
-      return () => {};
-    });
+    ({ triggerEvent } = captureEvents());
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "list_sessions") return [];
       if (cmd === "complete_streaming") return "run-active";

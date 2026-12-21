@@ -1,27 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { act, renderHook } from "@testing-library/react";
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { captureEvents } from "../test/events";
 import type { ApprovalRequest, CurrentTurn, Message, TurnBlock } from "../types";
 import { setFrameSchedulerForTest, useChatStream } from "./useChatStream";
 
-type ListenerCallback = (event: { payload: unknown }) => void;
-
-interface CapturedListeners {
-  [eventName: string]: ListenerCallback[];
-}
-
-let capturedListeners: CapturedListeners = {};
-let unlistenCalls = 0;
-let registeredUnlisteners: Array<() => void> = [];
-
-function triggerEvent<T>(eventName: string, payload: T) {
-  const listeners = capturedListeners[eventName] ?? [];
-  for (const listener of listeners) {
-    listener({ payload });
-  }
-}
+let triggerEvent: ReturnType<typeof captureEvents>["triggerEvent"];
+let unlisteners: ReturnType<typeof captureEvents>["unlisteners"];
 
 interface RenderChatStreamOptions {
   onMessages?: React.Dispatch<React.SetStateAction<Message[]>>;
@@ -104,18 +90,7 @@ function streamedRunIds(): string[] {
 
 describe("useChatStream", () => {
   beforeEach(() => {
-    capturedListeners = {};
-    unlistenCalls = 0;
-    registeredUnlisteners = [];
-    vi.mocked(listen).mockImplementation(async (eventName, callback) => {
-      if (!capturedListeners[eventName]) capturedListeners[eventName] = [];
-      capturedListeners[eventName].push(callback as ListenerCallback);
-      const unlisten = () => {
-        unlistenCalls += 1;
-      };
-      registeredUnlisteners.push(unlisten);
-      return unlisten;
-    });
+    ({ triggerEvent, unlisteners } = captureEvents());
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "complete_streaming") return "run-active";
       return undefined as unknown;
@@ -743,14 +718,13 @@ describe("useChatStream", () => {
       const { unmount } = renderChatStream();
       await act(async () => {});
 
-      const registeredCount = registeredUnlisteners.length;
-      expect(registeredCount).toBe(13);
+      expect(unlisteners).toHaveLength(13);
 
       act(() => {
         unmount();
       });
 
-      expect(unlistenCalls).toBe(registeredCount);
+      for (const unlisten of unlisteners) expect(unlisten).toHaveBeenCalledTimes(1);
     });
 
     it("accepts events for the active run before complete_streaming resolves", async () => {

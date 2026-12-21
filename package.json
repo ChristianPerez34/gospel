@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "prepare": "sh scripts/install-hooks.sh",
+    "doctor": "python3 scripts/environment.py",
+    "worktrees:report": "python3 scripts/environment.py --worktrees",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
@@ -24,8 +26,8 @@
     "clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings",
     "rustfmt": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check",
     "agent-contracts": "bun scripts/check-agent-contracts.mjs",
-    "check:commit": "biome check . && bun run typecheck && bun run rustfmt && bun run agent-contracts",
-    "check:push": "bun run clippy && bun run test && cargo test --locked --manifest-path src-tauri/Cargo.toml && spock spec/ && bun run version:check",
+    "check:commit": "sh scripts/check.sh commit",
+    "check:push": "sh scripts/check.sh push",
     "check": "bun run check:commit && bun run clippy"
   },
   "dependencies": {

@@ -2,6 +2,12 @@
 
 This project uses [Bun](https://bun.sh/) as its package manager (`bun.lock` is present at the repo root). Prefer `bun` over `npm` for installing dependencies, running scripts, and executing project commands.
 
+## Working in this checkout
+
+At checkout or worktree changes, read the active tree's `AGENTS.md` and run `bun run doctor` (compares with local `origin/dev`). For gate selection, investigations, campaign handoffs, closure and `bun run worktrees:report`, see [engineering workflow](docs/agents/engineering-workflow.md).
+
+For independent review, apply [CODING_STANDARDS.md](CODING_STANDARDS.md). Before revisiting concurrency, persistence or recovery risks, check the [hotspot inventory](plans/harden-architecture/hotspot-inventory.md) and its linked decisions.
+
 ## Running tests
 
 Run `bun install` to activate the repository hooks. On any commit or push
@@ -49,32 +55,6 @@ Single-context layout — one `CONTEXT.md` and `docs/adr/` at the repo root. See
 
 Gospel discovers user-authored skills from the workspace and global data directory. See `docs/agents/skills.md` for the system overview, matcher spec, slash command semantics, and skill optimization. See `docs/agents/skills-frontmatter.md` for the SKILL.md schema and parser rules. See `docs/agents/skills-scripts.md` for script execution rules. See ADR-0011 for staged optimization.
 
-## Shell, git, and GitHub CLI tools
+### Command execution
 
-Gospel exposes three agent-facing tools for workspace command execution:
-
-- `run_shell_command`: Run a program directly with arguments in the active workspace (without implicit shell parsing).
-- `run_git_command`: Run a git command in the active workspace.
-- `run_github_cli_command`: Run a `gh` command in the active workspace.
-
-### Safety model
-
-- Read-only commands run directly.
-- In Ask mode, mutating and destructive commands require one-time approval, and restricted commands fail without a prompt. Restricted commands are:
-  - Recursive root deletion (e.g., `rm -rf /`, `rm -rf /*`, or long-form `rm --recursive /`)
-  - Commands containing shell metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `<`, `>`, newline, carriage return, NUL) or secret-like path arguments
-  - Shell interpreters (`sh`, `bash`, `zsh`, `powershell`, etc.) and low-level disk tools (`dd`, `mkfs`, `fdisk`, `parted`) invoked through `run_shell_command`
-  - `git push --force`, `git reset --hard`, `git clean`
-  - `gh repo delete`, `gh auth token`
-- Ask mode can always-allow eligible workspace-scoped mutating commands. Workspace-escaping command calls require per-request approval.
-- Auto mode runs every command-tool and skill-script request without approval, including destructive, restricted, and workspace-escaping commands, and ignores the built-in reject patterns. Commands matching a user-saved deny rule ("Always deny") still prompt. See ADR-0014.
-- The mode is global. Switching to Auto approves every pending command request in every session except those matching a user deny rule; switching to Ask denies pending restricted commands.
-- External-path requests always require per-request approval, and MCP tools need explicit server/tool allow rules, in either mode.
-- Empty command invocations are blocked in either mode.
-
-### Implementation notes
-
-- Core logic lives in `src-tauri/src/shell_tools.rs`.
-- Approval is provided by the `CommandApproval` trait; the Tauri implementation uses `tauri_plugin_dialog`.
-- Tools are registered in `src-tauri/src/harness_profile.rs` and gated by the classifier in `CommandPolicy`.
-- Policy defaults are hard-coded for Phase 1; future phases may load per-project overrides from `.gospel/shell-policy.json`.
+For shell, Git, GitHub CLI, skill-script approvals, Ask/Auto policy, deny rules and workspace scope, read [command execution](docs/agents/command-execution.md) before changing behavior.
