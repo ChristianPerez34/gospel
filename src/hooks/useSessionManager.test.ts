@@ -2,9 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { act, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../test/deferred";
 import { captureEvents } from "../test/events";
 import type { Message, ModelOption, Session } from "../types";
 import { setFrameSchedulerForTest } from "./useChatStream";
+import { getWorkspaceLastModel, saveWorkspaceLastModel } from "./useModelAvailability";
 import { type UseSessionManagerParams, useSessionManager } from "./useSessionManager";
 import { useWorkspaces, WorkspacesProvider } from "./useWorkspaces";
 
@@ -120,6 +122,7 @@ describe("useSessionManager", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -561,15 +564,17 @@ describe("useSessionManager", () => {
       );
     });
 
-    it("does not rewind when there is no available model", async () => {
+    it("does not rewind when the Session model is unavailable, even with another model available", async () => {
       const source = conversation();
       const onError = vi.fn();
       const { result } = renderSessionManager({
         initialSessions: [source],
-        selectedModel: null,
+        models: SAMPLE_MODELS.slice(1),
+        selectedModel: { provider: "anthropic", model: "claude-3-5-sonnet" },
         onError,
       });
       await act(async () => result.current.handleSessionSelect(source));
+      expect(result.current.selection.selectedModel?.model).toBe(source.model);
       await act(async () => result.current.retryMessage("answer"));
       expect(
         vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "run_session_message_action")
@@ -579,6 +584,94 @@ describe("useSessionManager", () => {
         expect.stringContaining("available model"),
         expect.anything()
       );
+    });
+
+    it("serializes a variant then a parent change and keeps actions blocked through both failures", async () => {
+      const source = conversation();
+      const models = [
+        { ...SAMPLE_MODELS[0], variants: [{ id: "high", name: "High", description: "" }] },
+        SAMPLE_MODELS[1],
+      ];
+      const saves: ReturnType<typeof deferred<void>>[] = [];
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "update_session_model_selection") {
+          const save = deferred<void>();
+          saves.push(save);
+          return save.promise;
+        }
+      });
+      const { result } = renderSessionManager({ initialSessions: [source], models });
+      await act(async () => result.current.handleSessionSelect(source));
+      act(() => result.current.selection.selectVariant("high"));
+      act(() => result.current.selection.selectModel(models[1].id));
+      expect(saves).toHaveLength(1);
+      expect(result.current.selection.selectedModel).toMatchObject({
+        model: models[1].model,
+        variant: null,
+      });
+      await act(async () => saves[0].reject(new Error("save failed")));
+      expect(saves).toHaveLength(2);
+      expect(result.current.selection.selectedModel?.model).toBe(models[1].model);
+      await act(async () => {
+        await result.current.handleSend("wait");
+        await result.current.retryMessage("answer");
+        await result.current.forkMessage("answer");
+      });
+      expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain("complete_streaming");
+      expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain(
+        "run_session_message_action"
+      );
+      await act(async () => saves[1].reject(new Error("save failed")));
+      expect(result.current.selection.saving).toBe(false);
+      expect(result.current.selection.selectedModel).toEqual({
+        provider: "openai",
+        model: source.model,
+        variant: null,
+      });
+    });
+
+    it("inherits only confirmed preferences and ignores an older save from a different Session", async () => {
+      const store = new Map<string, string>();
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => store.set(key, value),
+      });
+      const workspaceId = "selection-order";
+      const source = { ...conversation(), workspaceId };
+      const original = { provider: "openai", model: source.model, variant: null };
+      saveWorkspaceLastModel(workspaceId, original);
+      const firstSave = deferred<void>();
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "create_session") return { id: "second" };
+        if (
+          cmd === "update_session_model_selection" &&
+          (args as { sessionId: string }).sessionId === source.id
+        ) {
+          return firstSave.promise;
+        }
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: workspaceId,
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+      act(() => result.current.selection.selectModel(SAMPLE_MODELS[1].id));
+      expect(invoke).toHaveBeenCalledWith(
+        "update_session_model_selection",
+        expect.objectContaining({ sessionId: source.id })
+      );
+      await act(async () => {
+        await result.current.createTask("New", workspaceId);
+      });
+      expect(result.current.selection.selectedModel).toEqual(original);
+      expect(result.current.selection.saving).toBe(false);
+      await act(async () => result.current.selection.selectModel(SAMPLE_MODELS[0].id));
+      await act(async () => firstSave.resolve());
+      expect(getWorkspaceLastModel(workspaceId)).toEqual(original);
+      expect(result.current.sessions.find((row) => row.id === source.id)?.model).toBe(
+        SAMPLE_MODELS[1].model
+      );
+      expect(result.current.selection.selectedModel).toEqual(original);
     });
 
     it("suppresses duplicate actions while saving and does not steal focus after navigation", async () => {
@@ -1033,6 +1126,36 @@ describe("useSessionManager", () => {
       expect(onError).toHaveBeenCalledWith("Unable to switch workspace for this session.");
       expect(result.current.activeSessionId).toBeNull();
       expect(result.current.messages).toEqual([]);
+    });
+
+    it("finishes queued model saves before a picker changes the active workspace", async () => {
+      const switchWorkspace = vi.fn(async () => true);
+      const { result } = renderWorkspaceManager(switchWorkspace);
+      await act(async () => {});
+      const source = makeSession({ workspaceId: "ws-active", backendCreated: true, messages: [] });
+      await act(async () => result.current.handleSessionSelect(source));
+      const first = deferred<void>();
+      const second = deferred<void>();
+      vi.mocked(invoke)
+        .mockImplementationOnce(() => first.promise)
+        .mockImplementationOnce(() => second.promise);
+      act(() => result.current.selection.selectModel(SAMPLE_MODELS[1].id));
+      act(() => result.current.selection.selectModel(SAMPLE_MODELS[0].id));
+      expect(result.current.selection.saving).toBe(true);
+      let switching!: Promise<boolean>;
+      act(() => {
+        switching = result.current.workspace.switchWorkspace("picker");
+      });
+      await act(async () => first.resolve());
+      expect(switchWorkspace).not.toHaveBeenCalled();
+      expect(
+        vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "update_session_model_selection")
+      ).toHaveLength(2);
+      await act(async () => {
+        second.resolve();
+        await switching;
+      });
+      expect(switchWorkspace).toHaveBeenCalledWith("picker");
     });
 
     it("keeps the latest selection when a prior workspace switch completes late", async () => {

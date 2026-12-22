@@ -272,6 +272,8 @@ export interface Session {
   status: "idle" | "active" | "error" | "archived";
   workspaceId?: string;
   backendCreated?: boolean;
+  /** Created locally and still omitted by list_sessions until the first Turn. */
+  isDraft?: boolean;
   archivedAt?: Date;
 }
 

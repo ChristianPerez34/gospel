@@ -21,6 +21,7 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import type { ModelPreferences } from "../hooks/useModelPreferences";
+import { variantChoices } from "../hooks/useModelSelection";
 import { useSkills } from "../hooks/useSkills";
 import { pluralizeCount } from "../lib/format";
 import type { AgentSummary, ModelOption } from "../types";
@@ -38,6 +39,7 @@ interface InputBarProps {
   models: ModelOption[];
   selectedModel: string;
   selectedVariant?: string | null;
+  selectionPending?: boolean;
   modelPreferences: ModelPreferences;
   onModelChange: (modelId: string) => void;
   onVariantChange: (variant: string | null) => void;
@@ -149,6 +151,7 @@ export function InputBar({
   models,
   selectedModel,
   selectedVariant = null,
+  selectionPending = false,
   modelPreferences,
   onModelChange,
   onVariantChange,
@@ -191,15 +194,22 @@ export function InputBar({
   const { skills, reloadSkills } = useSkills(workspacePath);
 
   const currentModel = models.find((m) => m.id === selectedModel);
-  const variants = currentModel?.variants?.filter((variant) => !variant.deprecated) ?? [];
-  const currentVariant = currentModel?.variants?.find((variant) => variant.id === selectedVariant);
+  const { variants, currentVariant } = variantChoices(currentModel, selectedVariant);
   const selectedModelFallbackLabel = selectedModel
     ? selectedModel.split("::").slice(1).join(" · ")
     : "";
   const noModels = models.length === 0;
-  const sendDisabled = disabled || noModels;
+  const sendDisabled =
+    disabled || !currentModel || currentModel.configured === false || selectionPending;
   const variantDisabled = disabled || currentModel?.configured === false;
   const currentModelConfigured = currentModel?.configured !== false;
+  const modelStatus = selectionPending
+    ? "Saving model…"
+    : !currentModel && !noModels
+      ? "Select an available model"
+      : currentModelConfigured
+        ? (currentModel?.providerLabel ?? currentModel?.provider)
+        : "Not configured";
 
   const sortedVisibleModels = useMemo(() => {
     const visible = models.filter((option) => !modelPreferences.hidden.has(option.id));
@@ -515,6 +525,7 @@ export function InputBar({
 
       if (e.key === "Escape" && unknownSkill) {
         e.preventDefault();
+        if (sendDisabled) return;
         onSend(value);
         setValue("");
         setUnknownSkill(null);
@@ -648,7 +659,7 @@ export function InputBar({
                   </span>
                   <ChevronDown className="size-3.5 shrink-0 text-text-muted" aria-hidden="true" />
                 </Button>
-                {modelOpen && (
+                {modelOpen && (!disabled || noModels) && (
                   <div className="model-menu absolute bottom-full start-0 mb-2 flex max-h-[320px] w-96 max-w-[calc(100vw-2rem)] origin-bottom-left rtl:origin-bottom-right flex-col overflow-hidden rounded-lg border border-surface-overlay bg-surface-elevated z-(--z-dropdowns)">
                     {models.length === 0 ? (
                       <div className="flex flex-col gap-1 overflow-y-auto overscroll-contain p-3 text-body-sm text-text-muted">
@@ -905,20 +916,13 @@ export function InputBar({
                     </span>
                     <ChevronDown className="size-3.5 shrink-0 text-text-muted" aria-hidden="true" />
                   </Button>
-                  {variantOpen && (
+                  {variantOpen && !variantDisabled && (
                     <div
                       className="model-menu variant-menu absolute overflow-y-auto rounded-lg border border-surface-overlay bg-surface-elevated z-(--z-dropdowns)"
                       style={variantMenuStyle}
                       role="listbox"
                     >
-                      {[
-                        {
-                          id: null,
-                          name: "Default",
-                          description: `Provider default${currentModel?.provider ? ` · ${currentModel.providerLabel ?? currentModel.provider}` : ""}`,
-                        },
-                        ...variants,
-                      ].map((variant) => {
+                      {variants.map((variant) => {
                         const isActive = selectedVariant === variant.id;
                         const isDisabled = currentModel?.configured === false;
                         const baseClass =
@@ -963,20 +967,29 @@ export function InputBar({
                 </div>
               )}
             </div>
-            {currentModel && (
-              <div className="hidden min-w-0 items-center gap-2 text-caption text-text-muted md:flex">
+            {!noModels && (
+              <span
+                role="status"
+                className={
+                  currentModel && !selectionPending
+                    ? "hidden min-w-0 items-center gap-2 text-caption text-text-muted md:flex"
+                    : `text-caption ${selectionPending ? "text-text-muted" : "text-status-warning"}`
+                }
+              >
+                {currentModel && !selectionPending && (
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      currentModelConfigured ? "bg-status-success" : "bg-status-warning"
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    currentModelConfigured ? "bg-status-success" : "bg-status-warning"
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="truncate font-mono">
-                  {currentModelConfigured
-                    ? (currentModel.providerLabel ?? currentModel.provider)
-                    : "Not configured"}
+                  className={currentModel && !selectionPending ? "truncate font-mono" : undefined}
+                >
+                  {modelStatus}
                 </span>
-              </div>
+              </span>
             )}
           </div>
           <div className="flex items-end gap-2 pt-2">
@@ -996,7 +1009,7 @@ export function InputBar({
               onClick={syncCaret}
               onKeyUp={handleKeyUp}
               onKeyDown={handleKeyDown}
-              disabled={sendDisabled}
+              disabled={disabled || noModels}
               rows={1}
               aria-label="Message input"
             />

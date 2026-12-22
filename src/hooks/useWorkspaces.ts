@@ -19,10 +19,15 @@ interface UseWorkspacesReturn {
   addWorkspace: (path: string) => Promise<Workspace | null>;
   removeWorkspace: (id: string) => Promise<boolean>;
   switchWorkspace: (id: string) => Promise<boolean>;
+  trackWorkspaceWrite: (write: Promise<void>) => void;
   refresh: () => Promise<void>;
 }
 
 const WorkspacesContext = createContext<UseWorkspacesReturn | null>(null);
+
+export function useTrackWorkspaceWrite() {
+  return useContext(WorkspacesContext)?.trackWorkspaceWrite;
+}
 
 async function withWorkspaceDeadline<T>(request: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -45,6 +50,12 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
   const [loadFailed, setLoadFailed] = useState(false);
   const generation = useRef(0);
   const pending = useRef<Promise<unknown> | null>(null);
+  const writes = useRef(new Set<Promise<void>>());
+  const trackWorkspaceWrite = useCallback((write: Promise<void>) => {
+    writes.current.add(write);
+    const forget = () => writes.current.delete(write);
+    void write.then(forget, forget);
+  }, []);
 
   const readSnapshot = useCallback(async (request: number) => {
     try {
@@ -94,6 +105,15 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
       const intent = ++generation.current;
       setLoading(true);
       const operation = async () => {
+        // Session writes validate the active workspace when they reach the backend.
+        if (writes.current.size) {
+          try {
+            await withWorkspaceDeadline(Promise.allSettled(writes.current));
+          } catch {
+            // Abort this intent. A late save must never trigger a workspace change.
+            return null;
+          }
+        }
         let id: string | undefined;
         const writing = write();
         try {
@@ -170,6 +190,7 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     addWorkspace,
     removeWorkspace,
     switchWorkspace,
+    trackWorkspaceWrite,
     refresh,
   };
 

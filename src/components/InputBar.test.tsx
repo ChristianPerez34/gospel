@@ -245,6 +245,24 @@ describe("InputBar", () => {
     expect(onModelChange).toHaveBeenCalledWith(manyModels[3].id);
   });
 
+  it.each([
+    { selectionPending: true },
+    { selectedModel: "openai::unavailable" },
+  ])("keeps the draft editable but blocks sending with %o", (props) => {
+    const onSend = vi.fn();
+    renderInputBar({ ...props, onSend });
+    const input = screen.getByRole("textbox", { name: "Message input" });
+    expect(input.hasAttribute("disabled")).toBe(false);
+    fireEvent.change(input, { target: { value: "still writing" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue("still writing")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Select model" }).hasAttribute("disabled")).toBe(
+      false
+    );
+  });
+
   it("hides the variant picker for models without variants", () => {
     renderInputBar({ selectedModel: modelOptionId("anthropic", "claude-sonnet-4") });
 

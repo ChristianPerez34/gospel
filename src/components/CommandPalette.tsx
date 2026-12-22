@@ -1,5 +1,6 @@
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { variantChoices } from "../hooks/useModelSelection";
 import { shortcutLabel } from "../hooks/useSessionShortcuts";
 import { formatCount, normalizeSingleLineText } from "../lib/format";
 import {
@@ -29,6 +30,7 @@ interface PaletteResult {
   detail?: string;
   shortcut?: string;
   keywords: string;
+  disabled?: boolean;
   action: () => void;
 }
 
@@ -41,6 +43,7 @@ interface CommandPaletteProps {
   hiddenModelIds?: ReadonlySet<string>;
   selectedModelId: string;
   selectedVariant?: string | null;
+  selectionLocked?: boolean;
   onClose: () => void;
   onSelectSession: (session: Session) => void;
   onNewSession: () => void;
@@ -93,6 +96,7 @@ export function CommandPalette({
   hiddenModelIds,
   selectedModelId,
   selectedVariant = null,
+  selectionLocked = false,
   onClose,
   onSelectSession,
   onNewSession,
@@ -216,25 +220,17 @@ export function CommandPalette({
     ];
 
     const currentModel = models.find((model) => model.id === selectedModelId);
-    const currentVariant = currentModel?.variants?.find(
-      (variant) => variant.id === selectedVariant
-    );
-    const variantOptions = currentModel?.variants?.filter((variant) => !variant.deprecated) ?? [];
-    const variantResults: PaletteResult[] =
-      variantOptions.length > 0
-        ? [
-            { id: null, name: "Default", description: currentModel?.provider ?? "" },
-            ...variantOptions,
-          ].map((variant) => ({
-            id: `variant-${variant.id ?? "default"}`,
-            group: "Variants" as const,
-            icon: selectedVariant === variant.id ? "A" : "V",
-            label: variant.name,
-            detail: variant.id ? variant.description : currentModel?.provider,
-            keywords: `variant model ${currentModel?.model ?? ""} ${variant.name} ${variant.id ?? "default"} ${variant.description}`,
-            action: closeAfter(() => onVariantChange(variant.id)),
-          }))
-        : [];
+    const { currentVariant, variants } = variantChoices(currentModel, selectedVariant);
+    const variantResults: PaletteResult[] = variants.map((variant) => ({
+      id: `variant-${variant.id ?? "default"}`,
+      group: "Variants" as const,
+      disabled: selectionLocked || currentModel?.configured === false,
+      icon: selectedVariant === variant.id ? "A" : "V",
+      label: variant.name,
+      detail: variant.id ? variant.description : currentModel?.provider,
+      keywords: `variant model ${currentModel?.model ?? ""} ${variant.name} ${variant.id ?? "default"} ${variant.description}`,
+      action: closeAfter(() => onVariantChange(variant.id)),
+    }));
 
     const modelResults: PaletteResult[] = models
       .filter((model) => !hiddenModelIds?.has(model.id))
@@ -243,11 +239,17 @@ export function CommandPalette({
         const activeVariant = isActive && currentVariant ? ` · ${currentVariant.name}` : "";
         return {
           id: `model-${model.id}`,
+          disabled: selectionLocked || model.configured === false,
           group: "Commands" as const,
           icon: isActive ? "A" : "M",
           label: `Use ${model.name}`,
           detail: `${model.provider}${activeVariant}`,
-          keywords: `model provider ${model.name} ${model.model} ${model.provider} ${model.variants?.map((variant) => `${variant.id} ${variant.name} ${variant.description}`).join(" ") ?? ""}`,
+          keywords: `model provider ${model.name} ${model.model} ${model.provider} ${
+            model.variants
+              ?.filter((variant) => !variant.deprecated)
+              .map((variant) => `${variant.id} ${variant.name} ${variant.description}`)
+              .join(" ") ?? ""
+          }`,
           action: closeAfter(() => onSelectModel(model.id)),
         };
       });
@@ -354,6 +356,7 @@ export function CommandPalette({
     recentWorkspaces,
     selectedModelId,
     selectedVariant,
+    selectionLocked,
     sessions,
     workspace,
     workspaceNames,
@@ -390,7 +393,7 @@ export function CommandPalette({
 
   const runActive = () => {
     const result = renderedResults[activeIndex];
-    if (!result) return;
+    if (!result || result.disabled) return;
     result.action();
   };
 
@@ -460,7 +463,8 @@ export function CommandPalette({
                     <button
                       key={result.id}
                       type="button"
-                      className={`command-palette-result ${isActive ? "is-active" : ""}`}
+                      disabled={result.disabled}
+                      className={`command-palette-result disabled:opacity-50 ${isActive ? "is-active" : ""}`}
                       onClick={result.action}
                       onMouseEnter={() => setActiveIndex(index)}
                       aria-current={isActive ? "true" : undefined}

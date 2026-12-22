@@ -170,13 +170,11 @@ interface UseModelAvailabilityOptions {
 }
 
 export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilityOptions = {}) {
-  const [models, setModels] = useState<ModelOption[]>([]);
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [availabilitySnapshot, setAvailabilitySnapshot] =
     useState<ModelAvailabilitySnapshot | null>(null);
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
   const [availableModels, setAvailableModels] = useState<AvailableModel[]>([]);
-  const [selectedModel, setSelectedModel] = useState<SelectedModel | null>(null);
   const pendingSync = useRef<Promise<ModelAvailabilitySnapshot> | null>(null);
   const availabilityRequestIdRef = useRef(0);
   const onErrorRef = useRef(onError);
@@ -245,41 +243,18 @@ export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilit
     void refreshModelAvailability();
   }, [refreshModelAvailability]);
 
-  useEffect(() => {
-    const nextModels = buildModelOptions(availableModels, providers);
-    setModels(nextModels);
-    if (nextModels.length === 0 || availableModels.length === 0) {
-      setSelectedModel(null);
-      return;
-    }
-    setSelectedModel((prev) => {
-      if (prev) {
-        const available = availableModels.find(
-          (m) => m.model === prev.model && m.provider.toLowerCase() === prev.provider.toLowerCase()
-        );
-        if (available) {
-          const variant =
-            prev.variant && available.variants?.some((v) => v.id === prev.variant)
-              ? prev.variant
-              : null;
-          return { provider: available.provider, model: available.model, variant };
-        }
-      }
-      const defaultModel = defaultStartupModel(availableModels);
-      return defaultModel
-        ? { provider: defaultModel.provider, model: defaultModel.model, variant: null }
-        : null;
-    });
-  }, [availableModels, providers]);
+  const models = buildModelOptions(availableModels, providers);
 
+  const startup = defaultStartupModel(models.filter((model) => model.configured !== false));
   return {
     models,
     providers,
     setProviders,
     availabilitySnapshot,
     isRefreshingModels,
-    selectedModel,
-    setSelectedModel,
+    selectedModel: startup
+      ? { provider: startup.provider, model: startup.model, variant: null }
+      : null,
     refreshModelAvailability,
   };
 }

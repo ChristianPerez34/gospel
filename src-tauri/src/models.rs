@@ -644,9 +644,9 @@ impl ModelRegistry {
     }
 
     pub fn variants_for_model(provider: &str, model: &str) -> Vec<ModelVariant> {
+        // Existing Sessions need deprecated labels. Only new choices exclude them.
         Self::variant_definitions(provider, model)
             .into_iter()
-            .filter(|variant| !variant.deprecated)
             .map(|variant| ModelVariant {
                 id: variant.id,
                 name: variant.name,
