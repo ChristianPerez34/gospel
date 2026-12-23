@@ -882,7 +882,7 @@ async fn logout_mcp_server_oauth(
     connect_custom_mcp_server(store, mcp_runtime_state.inner(), &id).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_import_mcp_servers(
     app_config: tauri::State<'_, AppConfigState>,
     source_path: String,
@@ -892,7 +892,7 @@ fn preview_import_mcp_servers(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_import_mcp_servers(
     app_config: tauri::State<'_, AppConfigState>,
     request: mcp::McpApplyImportRequest,
@@ -1349,6 +1349,7 @@ struct TauriSessionTurnAdapters<'a> {
     trace_state: &'a TraceState,
     skill_cache: &'a SkillCache,
     agent_cache: &'a AgentCache,
+    on_event: Arc<tauri::ipc::Channel<serde_json::Value>>,
 }
 
 impl session_turn::SessionTurnWorkspace for TauriSessionTurnAdapters<'_> {
@@ -1633,7 +1634,7 @@ impl session_turn::SessionTurnEvents for TauriSessionTurnAdapters<'_> {
         }
 
         let ui_event = session_turn::ui_event_payload(event, run_id);
-        let _ = self.app.emit(ui_event.name, ui_event.payload);
+        send_stream_event(&self.on_event, ui_event.name, ui_event.payload);
     }
 
     fn trace_done(
@@ -1681,7 +1682,7 @@ impl session_turn::SessionTurnEvents for TauriSessionTurnAdapters<'_> {
             "response_tokens": response_tokens,
             "tool_calls": tool_calls,
         });
-        let _ = self.app.emit("llm-done", payload);
+        send_stream_event(&self.on_event, "llm-done", payload);
     }
 
     fn emit_error(&self, run_id: &str, error: &LlmError) {
@@ -1691,7 +1692,7 @@ impl session_turn::SessionTurnEvents for TauriSessionTurnAdapters<'_> {
             "code": dto.code,
             "message": dto.message,
         });
-        let _ = self.app.emit("llm-error", payload);
+        send_stream_event(&self.on_event, "llm-error", payload);
     }
 }
 
@@ -1759,11 +1760,21 @@ fn llm_cancelled_event(run_id: &str) -> (&'static str, serde_json::Value) {
     ("llm-cancelled", serde_json::json!({ "runId": run_id }))
 }
 
-// Tauri's emitter needs a live AppHandle, so this thin adapter stays at the
-// command boundary; its event name and payload are unit-tested below.
-fn emit_cancelled_run(app: &tauri::AppHandle, run_id: &str) {
+// Streaming events travel on the complete_streaming invocation's Channel
+// (ordered, scoped to that invoke) instead of the global event bus. The
+// frontend bridges them into its listener dispatch. App-wide events that
+// outlive an invocation (approvals, verification) still use app.emit.
+fn send_stream_event(
+    channel: &tauri::ipc::Channel<serde_json::Value>,
+    name: &str,
+    payload: serde_json::Value,
+) {
+    let _ = channel.send(serde_json::json!({ "name": name, "payload": payload }));
+}
+
+fn send_cancelled_run(channel: &tauri::ipc::Channel<serde_json::Value>, run_id: &str) {
     let (event, payload) = llm_cancelled_event(run_id);
-    let _ = app.emit(event, payload);
+    send_stream_event(channel, event, payload);
 }
 
 /// Persist a user-cancelled turn as a Controlled Stop. The abort handle drops
@@ -1801,10 +1812,12 @@ async fn complete_streaming(
     agent_id: Option<String>,
     delegated_agent: Option<session_turn::DelegatedAgentRequest>,
     run_id: String,
+    on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<String, llm::LlmErrorDto> {
     let (delegate_provider, delegate_model, delegate_api_key) =
         resolve_delegate_completion_config(app_config.inner(), &provider, &model);
 
+    let on_event = Arc::new(on_event);
     let adapters = TauriSessionTurnAdapters {
         app: &app,
         app_config: app_config.inner(),
@@ -1812,6 +1825,7 @@ async fn complete_streaming(
         trace_state: trace_state.inner(),
         skill_cache: skill_cache.inner(),
         agent_cache: agent_cache.inner(),
+        on_event: Arc::clone(&on_event),
     };
 
     // Local-only turns register only their run id: no FIFO wait and no
@@ -1819,7 +1833,7 @@ async fn complete_streaming(
     let session_key = session_id.clone();
     let cancelled_run_id = run_id.clone();
     let registration_run_id = cancelled_run_id.clone();
-    let cancel_app = app.clone();
+    let cancel_on_event = Arc::clone(&on_event);
     let cancel_prompt = prompt.clone();
     let probe_provider = provider.clone();
     let memory = session_turn::NoOpMemory;
@@ -1877,7 +1891,7 @@ async fn complete_streaming(
             || {
                 // Abortable resolves at most once, and the UI finalizes from this
                 // run-keyed terminal event even when there is no session to persist.
-                emit_cancelled_run(&cancel_app, &cancelled_run_id);
+                send_cancelled_run(&cancel_on_event, &cancelled_run_id);
                 if let Some(sid) = &session_key {
                     acp_runs.cancel_session(sid);
                     if let Some(store) = session_store_state.store.as_ref() {
@@ -2416,7 +2430,7 @@ fn get_active_workspace(
     get_active_workspace_response(app_config.inner(), session_store.inner())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_workspace_git_context(
     app_config: tauri::State<'_, AppConfigState>,
     workspace_id: String,
@@ -2488,7 +2502,7 @@ fn read_harness_plan(
     Ok(plan)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_skills(
     app_config: tauri::State<'_, AppConfigState>,
     skill_cache: tauri::State<'_, SkillCache>,
@@ -2502,7 +2516,7 @@ fn list_skills(
     Ok(skills.iter().map(skills::SkillSummary::from).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reload_skills(
     app_config: tauri::State<'_, AppConfigState>,
     skill_cache: tauri::State<'_, SkillCache>,
@@ -2520,7 +2534,7 @@ fn reload_skills(
     Ok(skills.iter().map(skills::SkillSummary::from).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_agents(
     app_config: tauri::State<'_, AppConfigState>,
     agent_cache: tauri::State<'_, AgentCache>,
@@ -2534,7 +2548,7 @@ fn list_agents(
     Ok(agents.iter().map(agents::AgentSummary::from).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_bounty_findings(
     app_config: tauri::State<'_, AppConfigState>,
     run_id: Option<String>,
@@ -2610,7 +2624,7 @@ fn delete_bounty_secret(name: String) -> Result<(), String> {
     keychain::delete_bounty_secret(&name).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reload_agents(
     app_config: tauri::State<'_, AppConfigState>,
     agent_cache: tauri::State<'_, AgentCache>,
@@ -2698,7 +2712,7 @@ fn harvest_workspace_skill_tasks(
     Ok((PathBuf::from(workspace.path), train, selection))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn harvest_skill_optimization_tasks(
     app_config: tauri::State<'_, AppConfigState>,
     session_store: tauri::State<'_, SessionStoreState>,
@@ -3487,7 +3501,7 @@ fn get_archive_stats(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn run_archive_maintenance(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3627,7 +3641,7 @@ fn archive_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn archive_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3668,7 +3682,7 @@ fn restore_archived_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3707,7 +3721,7 @@ fn delete_archived_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3726,7 +3740,7 @@ fn delete_archived_sessions(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_expired_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3783,7 +3797,7 @@ fn cleanup_stale_drafts(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_session(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3837,7 +3851,7 @@ fn export_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3882,7 +3896,7 @@ fn import_archived_sessions_checked(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -4209,13 +4223,10 @@ pub fn run() {
     };
 
     let session_store_state = match session_store::SessionStore::new() {
-        Ok(store) => {
-            run_app_wide_auto_archive(&store, &app_config_state, &HashSet::new());
-            SessionStoreState {
-                store: Some(store),
-                init_warning: None,
-            }
-        }
+        Ok(store) => SessionStoreState {
+            store: Some(store),
+            init_warning: None,
+        },
         Err(e) => SessionStoreState {
             store: None,
             init_warning: Some(format!("Session store unavailable: {e}")),
@@ -4369,8 +4380,22 @@ pub fn run() {
 
             let sweep_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                // Initial pass runs here, off the main thread, instead of
+                // blocking Builder startup before the first window.
+                {
+                    let session_store = sweep_handle.state::<SessionStoreState>();
+                    if let Some(store) = session_store.store.as_ref() {
+                        let app_config = sweep_handle.state::<AppConfigState>();
+                        let archived_count =
+                            run_app_wide_auto_archive(store, app_config.inner(), &HashSet::new());
+                        if archived_count > 0 {
+                            let _ = sweep_handle.emit(SESSIONS_AUTO_ARCHIVED_EVENT, archived_count);
+                        }
+                    }
+                }
                 let mut interval = tokio::time::interval(AUTO_ARCHIVE_SWEEP_INTERVAL);
-                // Startup already ran an initial pass; wait a full interval first.
+                // The initial pass above replaces the startup pass; wait a
+                // full interval before the first periodic sweep.
                 interval.tick().await;
                 loop {
                     interval.tick().await;

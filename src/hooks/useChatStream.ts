@@ -1,5 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { emit, listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { RunLifecycle } from "../runLifecycle";
 import {
@@ -1106,6 +1106,14 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         clearPendingForSession(runSessionId);
         optionsRef.current.onLiveTurnForSession?.(runSessionId, null);
       }
+      // Stream events arrive on this invocation's Channel (ordered, scoped
+      // to the invoke) and are bridged into the listener dispatch below.
+      // ponytail: bridge via emit() into the global listeners; call the
+      // handlers directly once they move to a handler map.
+      const onEvent = new Channel<{ name: string; payload: unknown }>();
+      onEvent.onmessage = (message) => {
+        void emit(message.name, message.payload);
+      };
       try {
         await invoke<string>("complete_streaming", {
           provider: opts.provider,
@@ -1117,6 +1125,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           agentId: opts.agentId ?? null,
           delegatedAgent: opts.delegatedAgent ?? null,
           runId,
+          onEvent,
         });
       } catch (error) {
         // Transport failures produce no terminal event, so ownership must end
