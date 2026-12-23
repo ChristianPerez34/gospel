@@ -50,6 +50,9 @@ mod workspace_tools;
 mod model_fetch;
 
 #[cfg(test)]
+mod ipc_tests;
+
+#[cfg(test)]
 mod model_fetch {
     use crate::models::{ModelInfoWithFreshness, ModelRegistry};
 
@@ -371,11 +374,11 @@ impl ApprovalBrokerState {
 /// Tauri emitter that forwards broker events to the webview as
 /// `approval-requested` / `approval-resolved`. The broker is intentionally
 /// decoupled from Tauri; this adapter is the only place that knows about it.
-struct TauriApprovalEventEmitter {
-    app: tauri::AppHandle,
+struct TauriApprovalEventEmitter<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
 }
 
-impl ApprovalEventEmitter for TauriApprovalEventEmitter {
+impl<R: tauri::Runtime> ApprovalEventEmitter for TauriApprovalEventEmitter<R> {
     fn emit_requested(&self, request: &ApprovalRequest) {
         if let Err(err) = self
             .app
@@ -4166,6 +4169,20 @@ fn validate_note_access(
     validate_session_access(store, &session_id, app_config)
 }
 
+pub(crate) fn app_data_dir() -> PathBuf {
+    resolve_app_data_dir(std::env::var_os("GOSPEL_DATA_DIR"))
+}
+
+fn resolve_app_data_dir(override_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match override_dir.filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => dirs::data_local_dir()
+            .or_else(dirs::data_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("gospel"),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cli = Cli::parse();
@@ -4236,10 +4253,169 @@ pub fn run() {
     let mut trace_state = TraceState::new();
     trace_state.init();
 
-    tauri::Builder::default()
-        .manage(app_config_state)
-        .manage(session_store_state)
-        .manage(trace_state)
+    let states = AppStates {
+        app_config: app_config_state,
+        session_store: session_store_state,
+        trace: trace_state,
+    };
+
+    core_builder(tauri::Builder::default(), states)
+        .invoke_handler(dispatch_invoke(
+            core_invoke_handler(),
+            Some(wry_only_invoke_handler()),
+        ))
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+struct AppStates {
+    app_config: AppConfigState,
+    session_store: SessionStoreState,
+    trace: TraceState,
+}
+
+/// Commands whose signatures take a concrete Wry `AppHandle` (browser OAuth,
+/// native folder dialog, streaming turn adapters). Only callable in the real
+/// runtime; MockRuntime IPC tests cover `core_invoke_handler`.
+const WRY_ONLY_COMMANDS: [&str; 4] = [
+    "complete_streaming",
+    "start_provider_oauth",
+    "pick_workspace_directory",
+    "start_mcp_server_oauth",
+];
+
+type InvokeHandler<R> = Box<dyn Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static>;
+
+fn core_invoke_handler<R: tauri::Runtime>() -> InvokeHandler<R> {
+    Box::new(tauri::generate_handler![
+        set_api_key,
+        delete_api_key,
+        get_model_availability,
+        set_provider_visibility,
+        get_model_preferences,
+        set_model_preferences,
+        list_mcp_servers,
+        create_mcp_server,
+        update_mcp_server,
+        delete_mcp_server,
+        set_mcp_server_enabled,
+        trust_mcp_server,
+        revoke_trust_mcp_server,
+        refresh_mcp_server,
+        list_custom_providers,
+        save_custom_provider,
+        delete_custom_provider,
+        logout_mcp_server_oauth,
+        preview_import_mcp_servers,
+        apply_import_mcp_servers,
+        cancel_streaming,
+        is_provider_authenticated,
+        list_oauth_providers,
+        logout_provider_oauth,
+        resolve_approval_request,
+        get_approval_policy,
+        set_autonomy_mode,
+        add_approval_allow_rule,
+        add_approval_reject_rule,
+        remove_approval_rule,
+        clear_approval_rules,
+        list_workspaces,
+        add_workspace,
+        remove_workspace,
+        set_active_workspace,
+        get_active_workspace,
+        get_workspace_git_context,
+        list_skills,
+        reload_skills,
+        list_agents,
+        list_bounty_findings,
+        set_bounty_verdict,
+        approve_bounty_checkpoint,
+        store_bounty_secret,
+        delete_bounty_secret,
+        reload_agents,
+        harvest_skill_optimization_tasks,
+        run_skill_selection_replay,
+        optimize_skill_from_sessions,
+        apply_skill_edits,
+        evaluate_skill_selection_gate,
+        record_rejected_skill_edits,
+        stage_optimized_skill,
+        prepare_student_skill_turn,
+        conclude_skill_optimization,
+        score_skill_replay,
+        list_staged_skills,
+        adopt_staged_skill,
+        create_session,
+        update_session_model_selection,
+        update_session_title,
+        get_session_agent,
+        set_session_agent,
+        generate_session_title,
+        get_session,
+        run_session_message_action,
+        list_sessions,
+        list_archived_sessions,
+        get_archive_policy,
+        set_archive_policy,
+        clear_workspace_archive_policy,
+        get_archive_stats,
+        run_archive_maintenance,
+        archive_session,
+        archive_sessions,
+        restore_archived_session,
+        restore_archived_sessions,
+        delete_archived_session,
+        delete_archived_sessions,
+        delete_expired_archived_sessions,
+        delete_session_cmd,
+        cleanup_stale_drafts,
+        export_session,
+        export_archived_sessions,
+        import_archived_sessions,
+        get_workspace_session_count,
+        create_session_note,
+        list_session_notes,
+        resolve_session_note,
+        gospel_reject_review_comment,
+        gospel_record_review_outcome,
+        read_harness_plan,
+    ])
+}
+
+fn wry_only_invoke_handler() -> InvokeHandler<tauri::Wry> {
+    Box::new(tauri::generate_handler![
+        complete_streaming,
+        start_provider_oauth,
+        pick_workspace_directory,
+        start_mcp_server_oauth
+    ])
+}
+
+fn dispatch_invoke<R: tauri::Runtime>(
+    core: InvokeHandler<R>,
+    wry_only: Option<InvokeHandler<R>>,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if WRY_ONLY_COMMANDS.contains(&invoke.message.command()) {
+            match &wry_only {
+                Some(handler) => handler(invoke),
+                None => false,
+            }
+        } else {
+            core(invoke)
+        }
+    }
+}
+
+fn core_builder<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    states: AppStates,
+) -> tauri::Builder<R> {
+    let builder = builder
+        .manage(states.app_config)
+        .manage(states.session_store)
+        .manage(states.trace)
         .manage(SkillCache::new())
         .manage(AgentCache::new())
         .manage(ApprovalBrokerState::new())
@@ -4248,176 +4424,80 @@ pub fn run() {
         .manage(mcp_runtime::McpRuntime::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![
-            set_api_key,
-            delete_api_key,
-            get_model_availability,
-            set_provider_visibility,
-            get_model_preferences,
-            set_model_preferences,
-            list_mcp_servers,
-            create_mcp_server,
-            update_mcp_server,
-            delete_mcp_server,
-            set_mcp_server_enabled,
-            trust_mcp_server,
-            revoke_trust_mcp_server,
-            refresh_mcp_server,
-            list_custom_providers,
-            save_custom_provider,
-            delete_custom_provider,
-            start_mcp_server_oauth,
-            logout_mcp_server_oauth,
-            preview_import_mcp_servers,
-            apply_import_mcp_servers,
-            complete_streaming,
-            cancel_streaming,
-            start_provider_oauth,
-            is_provider_authenticated,
-            list_oauth_providers,
-            logout_provider_oauth,
-            pick_workspace_directory,
-            resolve_approval_request,
-            get_approval_policy,
-            set_autonomy_mode,
-            add_approval_allow_rule,
-            add_approval_reject_rule,
-            remove_approval_rule,
-            clear_approval_rules,
-            list_workspaces,
-            add_workspace,
-            remove_workspace,
-            set_active_workspace,
-            get_active_workspace,
-            get_workspace_git_context,
-            list_skills,
-            reload_skills,
-            list_agents,
-            list_bounty_findings,
-            set_bounty_verdict,
-            approve_bounty_checkpoint,
-            store_bounty_secret,
-            delete_bounty_secret,
-            reload_agents,
-            harvest_skill_optimization_tasks,
-            run_skill_selection_replay,
-            optimize_skill_from_sessions,
-            apply_skill_edits,
-            evaluate_skill_selection_gate,
-            record_rejected_skill_edits,
-            stage_optimized_skill,
-            prepare_student_skill_turn,
-            conclude_skill_optimization,
-            score_skill_replay,
-            list_staged_skills,
-            adopt_staged_skill,
-            create_session,
-            update_session_model_selection,
-            update_session_title,
-            get_session_agent,
-            set_session_agent,
-            generate_session_title,
-            get_session,
-            run_session_message_action,
-            list_sessions,
-            list_archived_sessions,
-            get_archive_policy,
-            set_archive_policy,
-            clear_workspace_archive_policy,
-            get_archive_stats,
-            run_archive_maintenance,
-            archive_session,
-            archive_sessions,
-            restore_archived_session,
-            restore_archived_sessions,
-            delete_archived_session,
-            delete_archived_sessions,
-            delete_expired_archived_sessions,
-            delete_session_cmd,
-            cleanup_stale_drafts,
-            export_session,
-            export_archived_sessions,
-            import_archived_sessions,
-            get_workspace_session_count,
-            create_session_note,
-            list_session_notes,
-            resolve_session_note,
-            gospel_reject_review_comment,
-            gospel_record_review_outcome,
-            read_harness_plan,
-        ])
-        .setup(|app| {
-            let emitter = Arc::new(TauriApprovalEventEmitter {
-                app: app.handle().clone(),
-            });
-            let broker = Arc::new(ApprovalBroker::new(emitter));
-            app.state::<ApprovalBrokerState>().install(broker);
+        .plugin(tauri_plugin_clipboard_manager::init());
+    #[cfg(feature = "e2e")]
+    let builder = builder
+        .plugin(tauri_plugin_wdio::init())
+        .plugin(tauri_plugin_wdio_webdriver::init());
 
-            // Reconnect previously enabled + approved custom MCP servers in
-            // the background; each connect updates its own diagnostics row.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let app_config = handle.state::<AppConfigState>();
-                let Some(store) = app_config.store.as_ref() else {
+    builder.setup(|app| {
+        let emitter = Arc::new(TauriApprovalEventEmitter {
+            app: app.handle().clone(),
+        });
+        let broker = Arc::new(ApprovalBroker::new(emitter));
+        app.state::<ApprovalBrokerState>().install(broker);
+
+        // Reconnect previously enabled + approved custom MCP servers in
+        // the background; each connect updates its own diagnostics row.
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            let app_config = handle.state::<AppConfigState>();
+            let Some(store) = app_config.store.as_ref() else {
+                return;
+            };
+            let servers = match store.list_mcp_servers() {
+                Ok(servers) => servers,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to list MCP servers on startup");
                     return;
-                };
-                let servers = match store.list_mcp_servers() {
-                    Ok(servers) => servers,
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to list MCP servers on startup");
-                        return;
-                    }
-                };
-                let runtime = handle.state::<mcp_runtime::McpRuntime>();
-                for server in servers {
-                    if server.kind != mcp::MCP_KIND_CUSTOM || !server.enabled || !server.trusted {
-                        continue;
-                    }
-                    let _ = runtime.connect_and_report(store, &server.id).await;
                 }
-            });
+            };
+            let runtime = handle.state::<mcp_runtime::McpRuntime>();
+            for server in servers {
+                if server.kind != mcp::MCP_KIND_CUSTOM || !server.enabled || !server.trusted {
+                    continue;
+                }
+                let _ = runtime.connect_and_report(store, &server.id).await;
+            }
+        });
 
-            let sweep_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                // Initial pass runs here, off the main thread, instead of
-                // blocking Builder startup before the first window.
-                {
-                    let session_store = sweep_handle.state::<SessionStoreState>();
-                    if let Some(store) = session_store.store.as_ref() {
-                        let app_config = sweep_handle.state::<AppConfigState>();
-                        let archived_count =
-                            run_app_wide_auto_archive(store, app_config.inner(), &HashSet::new());
-                        if archived_count > 0 {
-                            let _ = sweep_handle.emit(SESSIONS_AUTO_ARCHIVED_EVENT, archived_count);
-                        }
-                    }
-                }
-                let mut interval = tokio::time::interval(AUTO_ARCHIVE_SWEEP_INTERVAL);
-                // The initial pass above replaces the startup pass; wait a
-                // full interval before the first periodic sweep.
-                interval.tick().await;
-                loop {
-                    interval.tick().await;
-                    let session_store = sweep_handle.state::<SessionStoreState>();
-                    let Some(store) = session_store.store.as_ref() else {
-                        continue;
-                    };
+        let sweep_handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            // Initial pass runs here, off the main thread, instead of
+            // blocking Builder startup before the first window.
+            {
+                let session_store = sweep_handle.state::<SessionStoreState>();
+                if let Some(store) = session_store.store.as_ref() {
                     let app_config = sweep_handle.state::<AppConfigState>();
-                    let streaming_handles = sweep_handle.state::<StreamingRunHandles>();
                     let archived_count =
-                        streaming_handles.mutate_excluding_in_flight(|in_flight| {
-                            run_app_wide_auto_archive(store, app_config.inner(), in_flight)
-                        });
+                        run_app_wide_auto_archive(store, app_config.inner(), &HashSet::new());
                     if archived_count > 0 {
                         let _ = sweep_handle.emit(SESSIONS_AUTO_ARCHIVED_EVENT, archived_count);
                     }
                 }
-            });
-            Ok(())
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+            }
+            let mut interval = tokio::time::interval(AUTO_ARCHIVE_SWEEP_INTERVAL);
+            // The initial pass above replaces the startup pass; wait a
+            // full interval before the first periodic sweep.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let session_store = sweep_handle.state::<SessionStoreState>();
+                let Some(store) = session_store.store.as_ref() else {
+                    continue;
+                };
+                let app_config = sweep_handle.state::<AppConfigState>();
+                let streaming_handles = sweep_handle.state::<StreamingRunHandles>();
+                let archived_count = streaming_handles.mutate_excluding_in_flight(|in_flight| {
+                    run_app_wide_auto_archive(store, app_config.inner(), in_flight)
+                });
+                if archived_count > 0 {
+                    let _ = sweep_handle.emit(SESSIONS_AUTO_ARCHIVED_EVENT, archived_count);
+                }
+            }
+        });
+        Ok(())
+    })
 }
 
 #[tauri::command]

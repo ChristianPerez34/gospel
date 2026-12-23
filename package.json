@@ -19,6 +19,7 @@
     "version:bump:major": "python3 scripts/bump-version.py major",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "node scripts/test-e2e.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint .",
     "format": "biome format --write .",
@@ -52,9 +53,16 @@
     "@tailwindcss/postcss": "^4.3.2",
     "@tauri-apps/cli": "^2.12.6",
     "@testing-library/react": "^16.3.2",
+    "@types/node": "^20.19.43",
     "@types/react": "^18.3.1",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "@wdio/cli": "9.32.0",
+    "@wdio/local-runner": "9.32.0",
+    "@wdio/mocha-framework": "9.32.0",
+    "@wdio/spec-reporter": "9.32.0",
+    "@wdio/tauri-plugin": "1.5.1",
+    "@wdio/tauri-service": "1.5.1",
     "happy-dom": "^15.11.7",
     "postcss": "^8.5.15",
     "spock-cli": "^0.17.0",
@@ -62,6 +70,7 @@
     "typescript": "~5.6.2",
     "vite": "^6.0.3",
     "vitest": "^2.1.9",
-    "vitest-spock": "^0.17.0"
+    "vitest-spock": "^0.17.0",
+    "webdriverio": "9.32.0"
   }
 }

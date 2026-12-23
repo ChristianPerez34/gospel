@@ -1,4 +1,3 @@
-// @ts-expect-error Node fs is available in the Vitest runner
 import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";

@@ -12,6 +12,12 @@ import { installClipboardPolyfill } from "./lib/clipboard";
 installClipboardPolyfill();
 
 async function renderApp() {
+  // Loaded only in E2E builds (`VITE_E2E=1` via `tauri.e2e.conf.json`); Vite
+  // statically eliminates this branch from normal production builds.
+  if (import.meta.env.VITE_E2E === "1") {
+    await import("@wdio/tauri-plugin");
+  }
+
   const rootElement = document.getElementById("root") as HTMLElement;
   const hasDevDatasetParam =
     typeof window !== "undefined" && new URLSearchParams(window.location.search).has("data");

@@ -16,6 +16,10 @@ default-run = "gospel"
 name = "gospel_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+e2e = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -55,7 +59,10 @@ agent-client-protocol = { version = "=5.5.1", default-features = false, features
 reqwest-rmcp = { package = "reqwest", version = "0.13.2" }
 http = "1"
 tokio-tungstenite = "0.28"
+tauri-plugin-wdio = { version = "=1.5.1", optional = true }
+tauri-plugin-wdio-webdriver = { version = "=1.5.1", optional = true }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 rig = { version = "0.47", default-features = false, features = ["test-utils"] }
 spock_trace = { version = "0.17.0", features = ["tracing"] }
