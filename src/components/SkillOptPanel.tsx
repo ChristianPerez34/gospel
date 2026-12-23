@@ -12,6 +12,29 @@ interface SkillOptPanelProps {
   onClose?: () => void;
 }
 
+interface StagedAdoptabilityInput {
+  staged: boolean;
+  current_mean?: number | null;
+  candidate_mean?: number | null;
+}
+
+function isStagedSkillAdoptable(skill: StagedAdoptabilityInput): boolean {
+  return (
+    skill.staged &&
+    typeof skill.current_mean === "number" &&
+    typeof skill.candidate_mean === "number" &&
+    skill.candidate_mean > skill.current_mean
+  );
+}
+
+function stagedSkillStatusLabel(skill: StagedAdoptabilityInput): string {
+  if (isStagedSkillAdoptable(skill)) return "Ready to adopt";
+  if (skill.staged) {
+    return "Unverified staged file — run Optimize to stage a gate-accepted candidate";
+  }
+  return "Rejected edits only";
+}
+
 export function SkillOptPanel({
   workspacePath,
   provider,
@@ -129,41 +152,44 @@ export function SkillOptPanel({
           <p className="text-muted-foreground">No staged skills yet.</p>
         )}
         <ul className="space-y-3">
-          {stagedSkills.map((skill) => (
-            <li key={skill.name} className="flex items-start justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                <p className="[overflow-wrap:anywhere]">{skill.name}</p>
-                <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                  {skill.staged ? "Ready to adopt" : "Rejected edits only"}
-                  {typeof skill.current_mean === "number" &&
-                  typeof skill.candidate_mean === "number"
-                    ? ` · ${skill.current_mean.toFixed(2)} → ${skill.candidate_mean.toFixed(2)}`
-                    : ""}
-                </p>
-                {skill.diff ? (
-                  <pre className="mt-1 max-h-32 overflow-auto overscroll-contain whitespace-pre-wrap [overflow-wrap:anywhere] text-xs text-muted-foreground">
-                    {skill.diff}
-                  </pre>
-                ) : (
-                  skill.preview && (
+          {stagedSkills.map((skill) => {
+            const adoptable = isStagedSkillAdoptable(skill);
+            return (
+              <li key={skill.name} className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="[overflow-wrap:anywhere]">{skill.name}</p>
+                  <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {stagedSkillStatusLabel(skill)}
+                    {typeof skill.current_mean === "number" &&
+                    typeof skill.candidate_mean === "number"
+                      ? ` · ${skill.current_mean.toFixed(2)} → ${skill.candidate_mean.toFixed(2)}`
+                      : ""}
+                  </p>
+                  {skill.diff ? (
                     <pre className="mt-1 max-h-32 overflow-auto overscroll-contain whitespace-pre-wrap [overflow-wrap:anywhere] text-xs text-muted-foreground">
-                      {skill.preview}
+                      {skill.diff}
                     </pre>
-                  )
+                  ) : (
+                    skill.preview && (
+                      <pre className="mt-1 max-h-32 overflow-auto overscroll-contain whitespace-pre-wrap [overflow-wrap:anywhere] text-xs text-muted-foreground">
+                        {skill.preview}
+                      </pre>
+                    )
+                  )}
+                </div>
+                {adoptable && (
+                  <Button
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => void adopt(skill.name).catch(() => {})}
+                    aria-label={`Adopt ${skill.name}`}
+                  >
+                    Adopt
+                  </Button>
                 )}
-              </div>
-              {skill.staged && (
-                <Button
-                  size="sm"
-                  className="shrink-0"
-                  onClick={() => void adopt(skill.name)}
-                  aria-label={`Adopt ${skill.name}`}
-                >
-                  Adopt
-                </Button>
-              )}
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       </div>
     </aside>

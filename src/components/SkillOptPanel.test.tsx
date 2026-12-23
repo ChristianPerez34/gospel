@@ -1,24 +1,30 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SkillOptPanel } from "./SkillOptPanel";
 
 const adopt = vi.fn();
 const optimize = vi.fn();
 
+const defaultSkills: Array<Record<string, unknown>> = [
+  {
+    name: "tdd",
+    staged: true,
+    has_rejected: false,
+    current_mean: 0.5,
+    candidate_mean: 1.0,
+    preview: "Always watch it fail.",
+    diff: "+ Always watch it fail.",
+  },
+  { name: "diagnose", staged: false, has_rejected: true },
+];
+
+const stagedState = vi.hoisted(() => ({
+  skills: [] as Array<Record<string, unknown>>,
+}));
+
 vi.mock("../hooks/useStagedSkills", () => ({
   useStagedSkills: () => ({
-    stagedSkills: [
-      {
-        name: "tdd",
-        staged: true,
-        has_rejected: false,
-        current_mean: 0.5,
-        candidate_mean: 1.0,
-        preview: "Always watch it fail.",
-        diff: "+ Always watch it fail.",
-      },
-      { name: "diagnose", staged: false, has_rejected: true },
-    ],
+    stagedSkills: stagedState.skills,
     loading: false,
     optimizing: false,
     error: "selection split is empty",
@@ -31,6 +37,13 @@ vi.mock("../hooks/useStagedSkills", () => ({
 }));
 
 describe("SkillOptPanel", () => {
+  beforeEach(() => {
+    stagedState.skills = structuredClone(defaultSkills);
+    adopt.mockReset();
+    adopt.mockResolvedValue(undefined);
+    optimize.mockReset();
+  });
+
   afterEach(() => {
     cleanup();
   });
@@ -60,5 +73,46 @@ describe("SkillOptPanel", () => {
       model: "gpt-5.5",
       variant: null,
     });
+  });
+
+  it("hides Adopt and shows unverified label when staged scores are absent or gate did not pass", () => {
+    stagedState.skills = [
+      {
+        name: "tampered",
+        staged: true,
+        has_rejected: false,
+        current_mean: null,
+        candidate_mean: null,
+        preview: "changed bytes",
+        diff: null,
+      },
+      {
+        name: "not-better",
+        staged: true,
+        has_rejected: false,
+        current_mean: 0.8,
+        candidate_mean: 0.4,
+        preview: "worse",
+        diff: "+ worse",
+      },
+    ];
+
+    render(<SkillOptPanel workspacePath="/tmp/gospel" provider="openai" model="gpt-5.5" />);
+
+    expect(screen.queryByText(/Ready to adopt/)).toBeNull();
+    expect(screen.getAllByText(/Unverified staged file/).length).toBe(2);
+    expect(screen.queryByRole("button", { name: "Adopt tampered" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Adopt not-better" })).toBeNull();
+    expect(screen.getByText("+ worse")).toBeTruthy();
+  });
+
+  it("handles a rejected adopt promise without unhandled rejection", async () => {
+    adopt.mockRejectedValueOnce(new Error("staged skill does not match a gate-accepted candidate"));
+
+    render(<SkillOptPanel workspacePath="/tmp/gospel" provider="openai" model="gpt-5.5" />);
+    fireEvent.click(screen.getByRole("button", { name: "Adopt tdd" }));
+
+    await waitFor(() => expect(adopt).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 });
