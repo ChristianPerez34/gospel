@@ -3,13 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAgents } from "../hooks/useAgents";
 import { AutonomyPolicyProvider, useAutonomyPolicy } from "../hooks/useAutonomyPolicy";
-import type { ModelVariantWarningPayload } from "../hooks/useChatStream";
-import {
-  getWorkspaceLastModel,
-  resolveWorkspaceLastModel,
-  saveWorkspaceLastModel,
-  useModelAvailability,
-} from "../hooks/useModelAvailability";
+import { useModelAvailability } from "../hooks/useModelAvailability";
 import { useModelPreferences } from "../hooks/useModelPreferences";
 import { useSessionManager } from "../hooks/useSessionManager";
 import { useSessionShortcuts } from "../hooks/useSessionShortcuts";
@@ -165,7 +159,8 @@ function parseBackendTimestamp(value: string): Date {
 function mergeLoadedSessions(
   loadedSessions: Session[],
   existingSessions: Session[],
-  archivedSessionIds: ReadonlySet<string> = new Set()
+  archivedSessionIds: ReadonlySet<string>,
+  activeSessionId: string | undefined
 ): Session[] {
   const byId = new Map(loadedSessions.map((item) => [item.id, item]));
 
@@ -184,7 +179,10 @@ function mergeLoadedSessions(
     } else if (
       !loaded &&
       !archivedSessionIds.has(existing.id) &&
-      (!existing.backendCreated || existing.messages.length > 0)
+      // list_sessions omits drafts, including the one open in the composer.
+      ((existing.isDraft && existing.id === activeSessionId) ||
+        !existing.backendCreated ||
+        existing.messages.length > 0)
     ) {
       byId.set(existing.id, existing);
     }
@@ -245,24 +243,6 @@ function groupSessionsByWorkspace(items: Session[]): Session[][] {
     groups.set(key, [...(groups.get(key) ?? []), item]);
   }
   return Array.from(groups.values());
-}
-
-type ModelSelectionSnapshot = {
-  provider: string;
-  model: string;
-  variant?: string | null;
-};
-
-function sameModelSelection(
-  current: ModelSelectionSnapshot | null | undefined,
-  expected: ModelSelectionSnapshot
-): boolean {
-  if (!current) return false;
-  return (
-    current.provider.toLowerCase() === expected.provider.toLowerCase() &&
-    current.model === expected.model &&
-    (current.variant ?? null) === (expected.variant ?? null)
-  );
 }
 
 function AppShellContent() {
@@ -338,8 +318,7 @@ function AppShellContent() {
     models,
     providers,
     setProviders,
-    selectedModel,
-    setSelectedModel,
+    selectedModel: startupModel,
     availabilitySnapshot,
     isRefreshingModels,
     refreshModelAvailability,
@@ -376,29 +355,11 @@ function AppShellContent() {
   const [archivePolicySaving, setArchivePolicySaving] = useState(false);
   const [archiveBatchInFlight, setArchiveBatchInFlight] = useState(false);
   const archiveBatchInFlightRef = useRef(false);
-  const activeWorkspaceIdRef = useRef(activeWorkspace?.id);
-  activeWorkspaceIdRef.current = activeWorkspace?.id;
-  const selectedModelRef = useRef(selectedModel);
-  selectedModelRef.current = selectedModel;
   const activeSessionRef = useRef<Session | undefined>(undefined);
-
-  const handleModelVariantFallback = useCallback(
-    (warning: ModelVariantWarningPayload) => {
-      if (warning.kind !== "missing") return;
-      const current = selectedModelRef.current;
-      if (!current || !sameModelSelection(current, warning)) return;
-      const fallback = { provider: current.provider, model: current.model, variant: null };
-      selectedModelRef.current = fallback;
-      const workspaceId = activeSessionRef.current?.workspaceId ?? activeWorkspaceIdRef.current;
-      if (workspaceId) saveWorkspaceLastModel(workspaceId, fallback);
-      setSelectedModel(fallback);
-    },
-    [setSelectedModel]
-  );
 
   const session = useSessionManager({
     models,
-    selectedModel,
+    selectedModel: startupModel,
     sessions,
     onSessionsChange: setSessions,
     activeWorkspaceId: activeWorkspace?.id,
@@ -407,8 +368,9 @@ function AppShellContent() {
     onError: showError,
     onSuccess: showSuccess,
     onOpenSettings: openSettings,
-    onModelVariantFallback: handleModelVariantFallback,
   });
+  const { selectedModel, saving, selectModel, selectVariant, changesDuringLoad } =
+    session.selection;
 
   const handleResolveApproval = useCallback(
     async (id: string, decision: ApprovalDecision) => {
@@ -453,15 +415,6 @@ function AppShellContent() {
 
   const selectTask = (target: Session) => {
     if (creatingTaskRef.current || archiveBatchInFlightRef.current) return;
-    if (target.provider && target.model) {
-      const targetSelection = {
-        provider: target.provider,
-        model: target.model,
-        variant: target.variant ?? null,
-      };
-      setSelectedModel(targetSelection);
-      selectedModelRef.current = targetSelection;
-    }
     setOverviewOpen(false);
     if (window.innerWidth < 1000) setTaskRailCollapsed(true);
     void session.handleSessionSelect(target);
@@ -494,15 +447,7 @@ function AppShellContent() {
     setCreatingTask(true);
     setTaskCreationError(null);
     try {
-      // A task started from the workspace picker may target a workspace other
-      // than the active one, whose last model differs from the current
-      // selection. Resolve it synchronously so creation uses it even though
-      // the restore effect only runs after the workspace switch lands.
-      await session.createTask(
-        "New chat",
-        workspaceId,
-        resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models) ?? undefined
-      );
+      await session.createTask("New chat", workspaceId);
       sessionLoadGenerationRef.current += 1;
       requestAnimationFrame(() => {
         document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
@@ -586,20 +531,23 @@ function AppShellContent() {
     (history: SessionHistory, canMergeSessions: () => boolean = () => true) => {
       const { failedWorkspaceIds } = history;
       const loaded = mapBackendSessions(history.sessions);
-      // A list requested before a successful agent save can still contain the old binding.
+      // A list requested before a successful save can still contain the old selection.
       for (const item of loaded) {
+        Object.assign(item, changesDuringLoad.current.get(item.id));
         const saved = agentChangesDuringLoad.current.get(item.id);
         if (saved !== undefined) item.agentId = saved;
       }
       const loadedArchived = mapBackendArchivedSessions(history.archivedSessions);
       const loadedArchivedIds = new Set(loadedArchived.map((item) => item.id));
       const shouldMerge = canMergeSessions();
+      const activeSessionId = activeSessionRef.current?.id;
       setSessions((prev) =>
         shouldMerge
           ? mergeLoadedSessions(
               [...loaded, ...retainFailedWorkspaces(prev, failedWorkspaceIds)],
               prev,
-              loadedArchivedIds
+              loadedArchivedIds,
+              activeSessionId
             )
           : prev
       );
@@ -620,7 +568,7 @@ function AppShellContent() {
         showError(`Failed to load session history: ${history.firstError}`);
       }
     },
-    [mapBackendArchivedSessions, mapBackendSessions, showError]
+    [changesDuringLoad, mapBackendArchivedSessions, mapBackendSessions, showError]
   );
 
   // Automatic, event-driven and post-mutation reloads share one commit guard.
@@ -636,6 +584,7 @@ function AppShellContent() {
     try {
       if (ids.length) {
         agentChangesDuringLoad.current.clear();
+        changesDuringLoad.current.clear();
         const history = await fetchSessionHistory(ids);
         if (!current()) return;
         applySessionHistory(
@@ -660,7 +609,7 @@ function AppShellContent() {
     } finally {
       if (current()) setSessionsLoaded(true);
     }
-  }, [applySessionHistory, showError]);
+  }, [applySessionHistory, changesDuringLoad, showError]);
 
   useEffect(() => {
     setArchiveMeta(null);
@@ -1057,10 +1006,6 @@ function AppShellContent() {
     session.messageActionsPending ||
     session.historyLoading ||
     Boolean(failedHistory);
-  const activeSessionId = activeSession?.id;
-  const activeSessionProvider = activeSession?.provider;
-  const activeSessionModel = activeSession?.model;
-  const activeSessionVariant = activeSession?.variant ?? null;
   activeSessionRef.current = activeSession;
   const sessionTitleUpdateChainRef = useRef<Promise<void> | null>(null);
   const sessionTitle = activeSession?.title || "New session";
@@ -1088,190 +1033,6 @@ function AppShellContent() {
     onSelect: selectTask,
     onNewSession: newTask,
   });
-
-  useEffect(() => {
-    if (!activeSessionId || !activeSessionProvider || !activeSessionModel) return;
-    setSelectedModel({
-      provider: activeSessionProvider,
-      model: activeSessionModel,
-      variant: activeSessionVariant,
-    });
-  }, [
-    activeSessionId,
-    activeSessionProvider,
-    activeSessionModel,
-    activeSessionVariant,
-    setSelectedModel,
-  ]);
-
-  // Restore the workspace's last used model for the draft view. Writes happen
-  // where a model is actually used (picker selection, task creation, sending)
-  // — never here, or the write would clobber the memory before this read.
-  const restoredWorkspaceRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (activeSessionId) {
-      restoredWorkspaceRef.current = null;
-      return;
-    }
-    const workspaceId = activeWorkspace?.id;
-    if (!workspaceId || models.length === 0) return;
-    if (restoredWorkspaceRef.current === workspaceId) return;
-    restoredWorkspaceRef.current = workspaceId;
-    const resolved = resolveWorkspaceLastModel(getWorkspaceLastModel(workspaceId), models);
-    if (resolved && !sameModelSelection(selectedModelRef.current, resolved)) {
-      setSelectedModel(resolved);
-      selectedModelRef.current = resolved;
-    }
-  }, [activeSessionId, activeWorkspace?.id, models, setSelectedModel]);
-
-  const rollbackOptimisticModelSelection = useCallback(
-    (
-      sessionId: string,
-      optimistic: ModelSelectionSnapshot,
-      previous: ModelSelectionSnapshot,
-      previousSelection: ModelSelectionSnapshot
-    ) => {
-      const latestActiveSession = activeSessionRef.current;
-      if (
-        latestActiveSession?.id !== sessionId ||
-        !sameModelSelection(latestActiveSession, optimistic) ||
-        !sameModelSelection(selectedModelRef.current, optimistic)
-      ) {
-        return;
-      }
-
-      const restoredSelection = {
-        provider: previousSelection.provider,
-        model: previousSelection.model,
-        variant: previousSelection.variant ?? null,
-      };
-      setSessions((prev) =>
-        prev.map((item) =>
-          item.id === sessionId && sameModelSelection(item, optimistic)
-            ? {
-                ...item,
-                provider: previous.provider,
-                model: previous.model,
-                variant: previous.variant ?? null,
-              }
-            : item
-        )
-      );
-      setSelectedModel((current) =>
-        sameModelSelection(current, optimistic) ? restoredSelection : current
-      );
-      const rollbackWorkspaceId = latestActiveSession.workspaceId ?? activeWorkspaceIdRef.current;
-      if (rollbackWorkspaceId) {
-        saveWorkspaceLastModel(rollbackWorkspaceId, restoredSelection);
-      }
-    },
-    [setSelectedModel]
-  );
-
-  const applyModelSelection = useCallback(
-    (modelId: string) => {
-      const match = models.find((m) => m.id === modelId);
-      if (!match) return;
-      const next = {
-        provider: match.provider,
-        model: match.model,
-        variant: null,
-      };
-      const previousSelection = selectedModel ?? next;
-      setSelectedModel(next);
-      selectedModelRef.current = next;
-      const workspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
-      if (workspaceId) saveWorkspaceLastModel(workspaceId, next);
-
-      if (!activeSession || session.isStreaming) return;
-
-      const previous = {
-        provider: activeSession.provider,
-        model: activeSession.model,
-        variant: activeSession.variant ?? null,
-      };
-      setSessions((prev) =>
-        prev.map((item) =>
-          item.id === activeSession.id
-            ? { ...item, provider: next.provider, model: next.model, variant: next.variant }
-            : item
-        )
-      );
-      activeSessionRef.current = {
-        ...activeSession,
-        provider: next.provider,
-        model: next.model,
-        variant: next.variant,
-      };
-
-      if (!activeSession.backendCreated) return;
-
-      void invoke("update_session_model_selection", {
-        sessionId: activeSession.id,
-        provider: next.provider,
-        model: next.model,
-        variant: next.variant,
-      }).catch((error) => {
-        rollbackOptimisticModelSelection(activeSession.id, next, previous, previousSelection);
-        showError(`Failed to update session model: ${error}`);
-      });
-    },
-    [
-      activeSession,
-      activeWorkspace?.id,
-      models,
-      rollbackOptimisticModelSelection,
-      selectedModel,
-      session.isStreaming,
-      setSelectedModel,
-      showError,
-    ]
-  );
-
-  const applyVariantSelection = useCallback(
-    (variant: string | null) => {
-      if (!selectedModel) return;
-      const next = { ...selectedModel, variant };
-      const previousSelection = selectedModel;
-      setSelectedModel(next);
-      selectedModelRef.current = next;
-      const variantWorkspaceId = activeSession?.workspaceId ?? activeWorkspace?.id;
-      if (variantWorkspaceId) saveWorkspaceLastModel(variantWorkspaceId, next);
-
-      if (!activeSession || session.isStreaming) return;
-
-      const previous = {
-        provider: activeSession.provider,
-        model: activeSession.model,
-        variant: activeSession.variant ?? null,
-      };
-      setSessions((prev) =>
-        prev.map((item) => (item.id === activeSession.id ? { ...item, variant } : item))
-      );
-      activeSessionRef.current = { ...activeSession, variant };
-
-      if (!activeSession.backendCreated) return;
-
-      void invoke("update_session_model_selection", {
-        sessionId: activeSession.id,
-        provider: selectedModel.provider,
-        model: selectedModel.model,
-        variant,
-      }).catch((error) => {
-        rollbackOptimisticModelSelection(activeSession.id, next, previous, previousSelection);
-        showError(`Failed to update session model: ${error}`);
-      });
-    },
-    [
-      activeSession,
-      activeWorkspace?.id,
-      rollbackOptimisticModelSelection,
-      selectedModel,
-      session.isStreaming,
-      setSelectedModel,
-      showError,
-    ]
-  );
 
   const closeSessionDrawer = useCallback(() => {
     setSessionDrawerOpen(false);
@@ -1507,7 +1268,7 @@ function AppShellContent() {
                 onResolveApproval={handleResolveApproval}
                 onRetry={session.retryMessage}
                 onFork={session.forkMessage}
-                actionsDisabled={actionsDisabled}
+                actionsDisabled={actionsDisabled || saving}
                 historyLoading={session.historyLoading}
                 onRetryHistory={
                   failedHistory ? () => selectTask(activeSession ?? failedHistory) : undefined
@@ -1523,8 +1284,9 @@ function AppShellContent() {
                 selectedModel={selectedModelId}
                 selectedVariant={selectedModel?.variant ?? null}
                 modelPreferences={modelPreferences}
-                onModelChange={applyModelSelection}
-                onVariantChange={applyVariantSelection}
+                onModelChange={selectModel}
+                onVariantChange={selectVariant}
+                selectionPending={saving}
                 agents={agents}
                 selectedAgentId={activeSession?.agentId}
                 onAgentChange={handleAgentChange}
@@ -1664,10 +1426,9 @@ function AppShellContent() {
           setWorkspaceSwitcherOpen(true);
         }}
         onToggleSessions={toggleSessionDrawer}
-        onSelectModel={(modelId) => {
-          applyModelSelection(modelId);
-        }}
-        onVariantChange={applyVariantSelection}
+        selectionLocked={actionsDisabled}
+        onSelectModel={selectModel}
+        onVariantChange={selectVariant}
         recentWorkspaces={workspaces}
         onSelectWorkspace={handleSwitchWorkspace}
         onOpenSkillOpt={() => setSkillOptOpen(true)}

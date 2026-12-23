@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspacesProvider } from "../hooks/useWorkspaces";
+import { deferred } from "../test/deferred";
 import { captureEvents } from "../test/events";
 import { AppShell } from "./AppShell";
 
@@ -2012,6 +2013,53 @@ describe("AppShell task flow", () => {
         model: "claude-sonnet",
         variant: null,
       });
+    });
+
+    it("keeps the active draft and its pending selection when a history refresh omits drafts", async () => {
+      const save = deferred<void>();
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "get_model_availability") return twoModelAvailability;
+        if (cmd === "create_session") return { id: "active-draft" };
+        if (cmd === "list_sessions") return [];
+        if (cmd === "update_session_model_selection") return save.promise;
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      const input = screen.getByRole("textbox", { name: "Message input" });
+      fireEvent.change(input, { target: { value: "draft prompt" } });
+      fireEvent.click(screen.getByRole("button", { name: "Select model" }));
+      fireEvent.click(screen.getByRole("option", { name: /claude-sonnet/ }));
+      expect(invoke).toHaveBeenCalledWith(
+        "update_session_model_selection",
+        expect.objectContaining({ sessionId: "active-draft" })
+      );
+      vi.mocked(invoke).mockClear();
+      await act(async () => triggerEvent("sessions-auto-archived", 1));
+      expect(invoke).toHaveBeenCalledWith("list_sessions", { workspaceId: "ws-1" });
+      expect(screen.getByRole("button", { name: "Select model" }).textContent).toContain(
+        "claude-sonnet"
+      );
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.getByDisplayValue("draft prompt")).toBeTruthy();
+      expect(invoke).not.toHaveBeenCalledWith("complete_streaming", expect.anything());
+      await act(async () => save.resolve());
+      await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({
+          sessionId: "active-draft",
+          model: "claude-sonnet",
+          prompt: "draft prompt",
+        })
+      );
     });
 
     it("rolls back workspace last model memory when update_session_model_selection fails", async () => {

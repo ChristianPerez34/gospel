@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../test/deferred";
 import type { Workspace } from "../types";
 import { useWorkspaces, WorkspacesProvider } from "./useWorkspaces";
 
@@ -84,6 +85,34 @@ describe("WorkspacesProvider", () => {
     expect(result.current.activeWorkspace).toBeNull();
     await act(() => result.current.refresh());
     expect(result.current.activeWorkspace).toEqual(SECOND_WORKSPACE);
+  });
+
+  it("fails a switch on a stalled save without executing it after late settlement", async () => {
+    const { result } = renderHook(useWorkspaces, { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const save = deferred<void>();
+    result.current.trackWorkspaceWrite(save.promise);
+    vi.useFakeTimers();
+    try {
+      let switching!: Promise<boolean>;
+      act(() => {
+        switching = result.current.switchWorkspace(SECOND_WORKSPACE.id);
+      });
+      expect(result.current.loading).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(result.current.loading).toBe(false);
+      expect(await switching).toBe(false);
+      await act(async () => save.resolve());
+      expect(invoke).not.toHaveBeenCalledWith("set_active_workspace", expect.anything());
+      expect(result.current.activeWorkspace).toEqual(FIRST_WORKSPACE);
+      await act(async () => {
+        expect(await result.current.switchWorkspace(SECOND_WORKSPACE.id)).toBe(true);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("releases queued workspace changes after a stalled readback", async () => {
