@@ -27,6 +27,20 @@ This executes `vitest run` (defined in `package.json`'s `test` script), which ho
 
 Do **not** use `bun test` to run the frontend suite. `bun test` invokes Bun's native test runner, which does not understand Vitest APIs like `vi.mock`/`vi.mocked` and will fail the Vitest-based tests. (`bun test` is only appropriate for Bun-native test files if any are added in the future.)
 
+### Tauri feedback loop (mock IPC + real-app E2E)
+
+Pick checks by the layer you touched:
+
+- **UI logic, hooks, formatting, component state** → `bun run test` (Vitest with mocked `invoke`). Vitest mocks cannot prove Rust command names or argument keys match.
+- **Rust commands, IPC args/return shapes, command registration, store state transitions** → `cargo test --locked --manifest-path src-tauri/Cargo.toml`. `src-tauri/src/ipc_tests.rs` drives commands through Tauri's `MockRuntime` IPC pipeline (`tauri::test::get_ipc_response`) in milliseconds with in-memory SQLite. Copy argument keys from real frontend `invoke(...)` call sites (camelCase) and return JSON shapes from serde definitions. Four commands take a Wry-only `AppHandle` and are excluded from MockRuntime (`complete_streaming`, `start_provider_oauth`, `pick_workspace_directory`, `start_mcp_server_oauth`); unit-test their helpers directly.
+- **Tauri command additions/renames, `tauri.conf.json`, capabilities/permissions, plugins, window startup, or app-shell navigation** → also run:
+
+  ```bash
+  bun run test:e2e
+  ```
+
+  This builds a debug binary with `--features e2e` and `src-tauri/tauri.e2e.conf.json` (WDIO plugins, `withGlobalTauri`, and `unsafe-eval` CSP exist only in this overlay — never in production builds), then drives the real app window with WebdriverIO's embedded WebDriver (`e2e/smoke.spec.ts`). It opens a real window on macOS (needs an unlocked desktop session, Node on PATH, ~15s incremental or several minutes cold Rust link) and runs entirely against fresh `GOSPEL_DATA_DIR`, `XDG_CONFIG_HOME`, `--dir` workspace temp dirs, and a free WebDriver port per run (safe for parallel worktrees). All temp dirs are deleted afterward; tests never touch your real sessions or credentials.
+
 ## Verification specs (spock)
 
 Stateful protocols and harness state machines are modeled in `spec/*.spock` and checked with [spock](https://spock.leostera.dev):

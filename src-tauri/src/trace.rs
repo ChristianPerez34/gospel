@@ -78,7 +78,7 @@ impl Default for TraceLogger {
 
 impl TraceLogger {
     pub fn new() -> Self {
-        let trace_dir = app_data_dir().join("traces");
+        let trace_dir = crate::app_data_dir().join("traces");
         let _ = fs::create_dir_all(&trace_dir);
         Self {
             trace_dir,
@@ -418,13 +418,6 @@ impl TraceState {
             logger.write_event(event);
         }
     }
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .or_else(dirs::data_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gospel")
 }
 
 fn browser_sensitive_key(key: &str) -> bool {

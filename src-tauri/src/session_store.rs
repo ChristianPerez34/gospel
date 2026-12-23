@@ -1,7 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
@@ -319,7 +318,7 @@ CREATE TABLE IF NOT EXISTS archived_session_agents (
 
 impl SessionStore {
     pub fn new() -> Result<Self, SessionStoreError> {
-        let dir = app_data_dir();
+        let dir = crate::app_data_dir();
         std::fs::create_dir_all(&dir)?;
         let conn = Connection::open(dir.join("sessions.sqlite3"))?;
         Self::from_connection(conn)
@@ -1877,13 +1876,6 @@ fn validate_workspace_binding_parts(
             session_id, active_ws
         ))),
     }
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .or_else(dirs::data_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gospel")
 }
 
 #[cfg(test)]

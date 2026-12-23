@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS mcp_import_previews (
 
 impl AppConfigStore {
     pub fn new() -> Result<Self, AppConfigError> {
-        let dir = app_data_dir();
+        let dir = crate::app_data_dir();
         std::fs::create_dir_all(&dir)?;
         let conn = Connection::open(dir.join("app-config.sqlite3"))?;
         Self::from_connection(conn)
@@ -763,13 +763,6 @@ impl AppConfigStore {
         tx.commit()?;
         Ok(result)
     }
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .or_else(dirs::data_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gospel")
 }
 
 /// Persist secret values carried by a create/update request. Failures are
