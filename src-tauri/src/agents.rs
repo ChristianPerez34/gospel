@@ -197,7 +197,7 @@ fn parse_agent_markdown(
         return None;
     }
 
-    let frontmatter: AgentFrontmatter = match serde_yaml::from_str(frontmatter_str) {
+    let frontmatter: AgentFrontmatter = match yaml_serde::from_str(frontmatter_str) {
         Ok(frontmatter) => frontmatter,
         Err(error) => {
             tracing::warn!("YAML parse error in {}: {}", origin_label, error);

@@ -25,7 +25,7 @@ pub enum ScopeError {
     Parse {
         path: PathBuf,
         #[source]
-        source: serde_yaml::Error,
+        source: yaml_serde::Error,
     },
     #[error("bounty scope is not authorized; set `authorized: true` after confirming program authorization")]
     Unauthorized,
@@ -348,7 +348,7 @@ impl BountyScope {
             path: path.clone(),
             source,
         })?;
-        let file: ScopeFile = serde_yaml::from_str(&raw).map_err(|source| ScopeError::Parse {
+        let file: ScopeFile = yaml_serde::from_str(&raw).map_err(|source| ScopeError::Parse {
             path: path.clone(),
             source,
         })?;
@@ -820,5 +820,25 @@ in_scope:
         let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
         assert!(!is_private_ip(public_v4));
         assert!(!is_private_ip(public_v6));
+    }
+
+    #[test]
+    fn parse_error_exposes_line_column_location() {
+        let workspace = tempdir().unwrap();
+        let path = workspace.path().join(SCOPE_FILE_RELATIVE_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "@invalid_yaml").unwrap();
+
+        match BountyScope::load(workspace.path()) {
+            Err(ScopeError::Parse { source, .. }) => {
+                let location = source
+                    .location()
+                    .expect("syntax error must expose a location");
+                assert_eq!(location.line(), 1);
+                assert!(location.column() >= 1);
+                assert!(!source.to_string().is_empty());
+            }
+            _ => panic!("expected ScopeError::Parse for invalid YAML scope"),
+        }
     }
 }

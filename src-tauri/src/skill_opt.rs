@@ -963,7 +963,7 @@ fn validate_skill_document(name: &str, skill_md: &str) -> Result<(), SkillOptIoE
     let (frontmatter, _) =
         split_skill_document(skill_md).map_err(|_| SkillOptIoError::InvalidName)?;
     let parsed: SkillFrontmatter =
-        serde_yaml::from_str(&frontmatter).map_err(|_| SkillOptIoError::InvalidName)?;
+        yaml_serde::from_str(&frontmatter).map_err(|_| SkillOptIoError::InvalidName)?;
     if parsed.name != name {
         return Err(SkillOptIoError::InvalidName);
     }
