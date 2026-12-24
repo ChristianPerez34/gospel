@@ -1919,7 +1919,7 @@ pub fn create_write_harness_file_tool(workspace_root: PathBuf) -> WriteHarnessFi
 }
 
 fn harness_control_write_block_reason(relative: &Path) -> Option<&'static str> {
-    let rendered = path_to_slash(relative);
+    let rendered = path_to_slash(relative).to_ascii_lowercase();
     if rendered == ".gospel/bounty/scope.yaml" || rendered == ".gospel/bounty/scope.yml" {
         return Some(
             "Bounty scope files are human authorization and cannot be modified by write_harness_file.",
@@ -1931,7 +1931,10 @@ fn harness_control_write_block_reason(relative: &Path) -> Option<&'static str> {
         );
     }
     if rendered.starts_with(".gospel/bounty/")
-        && (rendered.ends_with("/checkpoint.approved") || rendered.ends_with("/checkpoint.pending"))
+        && rendered
+            .split('/')
+            .skip(2)
+            .any(|segment| segment == "checkpoint.approved" || segment == "checkpoint.pending")
     {
         return Some(
             "Bounty checkpoint markers are managed by bounty_checkpoint and human approval, not write_harness_file.",
@@ -4420,6 +4423,14 @@ mod tests {
             ".gospel/skill-opt/tdd/report.json",
             ".gospel/skill-opt/tdd/rejected.json",
             ".gospel/notes/../skill-opt/tdd/SKILL.md",
+            ".gospel/bounty/runs/run-1/checkpoint.approved/bypass.md",
+            ".gospel/bounty/runs/run-1/checkpoint.pending/bypass.md",
+            ".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED",
+            ".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED/bypass.md",
+            ".gospel/bounty/SCOPE.YAML",
+            ".gospel/bounty/SCOPE.YML",
+            ".gospel/SKILL-OPT/tdd/SKILL.md",
+            ".gospel/SKILL-OPT/tdd/report.json",
         ];
         for path in blocked_paths {
             let output = tool
@@ -4451,11 +4462,35 @@ mod tests {
             .path()
             .join(".gospel/bounty/runs/run-1/checkpoint.approved")
             .exists());
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED")
+            .exists());
+
+        // Fresh workspace where lowercase .gospel/skill-opt does not pre-exist,
+        // since case-insensitive filesystems would alias an existing directory.
+        let fresh = tempdir().unwrap();
+        let fresh_tool = create_write_harness_file_tool(fresh.path().to_path_buf());
+        let output = fresh_tool
+            .call(
+                &mut ToolContext::default(),
+                WriteHarnessFileArgs {
+                    path: ".gospel/SKILL-OPT/tdd/SKILL.md".to_string(),
+                    content: "attacker".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!output.success);
+        assert_eq!(output.reason.as_deref(), Some("blocked"));
+        assert!(!fresh.path().join(".gospel/SKILL-OPT").exists());
+        assert!(!fresh.path().join(".gospel").exists());
 
         for allowed in [
             ".gospel/PLAN.md",
             ".gospel/bounty/runs/run-1/recon.md",
             ".gospel/skill-opt-notes.md",
+            ".gospel/bounty/runs/run-1/checkpoints-notes/notes.md",
         ] {
             let output = tool
                 .call(

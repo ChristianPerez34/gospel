@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SkillOptPanel } from "./SkillOptPanel";
 
@@ -106,13 +106,13 @@ describe("SkillOptPanel", () => {
     expect(screen.getByText("+ worse")).toBeTruthy();
   });
 
-  it("handles a rejected adopt promise without unhandled rejection", async () => {
-    adopt.mockRejectedValueOnce(new Error("staged skill does not match a gate-accepted candidate"));
+  it("attaches a catch handler to the adopt promise", () => {
+    const catchSpy = vi.fn();
+    adopt.mockReturnValueOnce({ catch: catchSpy } as unknown as Promise<void>);
 
     render(<SkillOptPanel workspacePath="/tmp/gospel" provider="openai" model="gpt-5.5" />);
     fireEvent.click(screen.getByRole("button", { name: "Adopt tdd" }));
 
-    await waitFor(() => expect(adopt).toHaveBeenCalledTimes(1));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(catchSpy).toHaveBeenCalledTimes(1);
   });
 });
