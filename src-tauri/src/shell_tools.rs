@@ -521,11 +521,7 @@ fn parse_gh_api_flags(args: &[String]) -> Option<GhApiFlags> {
                     'F' | 'f' | 'X' | 'H' | 'q' | 'p' | 't' => {
                         let after = rest.get(idx + ch.len_utf8()..)?;
                         let value = if !after.is_empty() {
-                            if ch == 'X' {
-                                after.strip_prefix('=').unwrap_or(after).to_string()
-                            } else {
-                                after.to_string()
-                            }
+                            after.strip_prefix('=').unwrap_or(after).to_string()
                         } else {
                             consumed_next = true;
                             args.get(i + 1)?.clone()
@@ -1448,10 +1444,13 @@ impl CommandExecutor {
         let classify_args = args.clone();
         let (safety, workspace_scoped) = self
             .classify_blocking(move |policy, workspace_root| {
+                let is_bare_gh = classify_program.eq_ignore_ascii_case("gh");
                 let workspace_scoped = executable_name(&classify_program)
                     == classify_program.as_str()
                     && has_shell_path_escape(&classify_program, &classify_args, &workspace_root)
-                        .is_none();
+                        .is_none()
+                    && (!is_bare_gh
+                        || gh_command_workspace_scoped(&classify_args, &workspace_root));
                 let safety =
                     policy.classify_shell(&classify_program, &classify_args, &workspace_root);
                 (safety, workspace_scoped)
@@ -3702,6 +3701,9 @@ mod tests {
             &["push", "--", "-f"][..],
             &["push", "-o", "-f", "origin", "main"][..],
             &["push", "--push-option", "-f", "origin", "main"][..],
+            &["push", "--force-with-lease", "origin", "main"][..],
+            &["push", "--no-force", "origin", "main"][..],
+            &["push", "-of", "origin", "main"][..],
         ] {
             assert_ne!(
                 policy.classify_git(&strs(args), &workspace()),
@@ -3929,6 +3931,168 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gh_api_pflag_equals_attached_values_policy_bypass() {
+        let policy = CommandPolicy;
+        let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+        let workspace_root = workspace_dir.path();
+        for name in [".env", "local-nonsecret.txt", "notes.txt"] {
+            std::fs::write(workspace_root.join(name), "dummy\n").expect("write workspace fixture");
+        }
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let outside_secret = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_secret, "outside\n").expect("write outside fixture");
+
+        let mut outside_args = strs(&["api", "repos/o/r/issues"]);
+        outside_args.push(format!("-F=k=@{}", outside_secret.to_str().unwrap()));
+        outside_args.extend(strs(&["-X", "GET"]));
+
+        for args in [
+            strs(&["api", "repos/o/r/issues", "-F=k=@.env", "-X", "GET"]),
+            strs(&["api", "repos/o/r/issues", "-F=body=@.env", "-X", "GET"]),
+            strs(&["api", "repos/o/r/issues", "-iF=body=@.env", "-X", "GET"]),
+            outside_args,
+        ] {
+            assert_eq!(
+                policy.classify_gh(&args, workspace_root),
+                CommandSafety::Mutating,
+                "{args:?} should be mutating"
+            );
+            assert!(
+                !gh_command_workspace_scoped(&args, workspace_root),
+                "{args:?} should not be workspace scoped"
+            );
+        }
+
+        let local_file_args = strs(&[
+            "api",
+            "repos/o/r/issues",
+            "-iF=body=@local-nonsecret.txt",
+            "-X",
+            "GET",
+        ]);
+        assert_eq!(
+            policy.classify_gh(&local_file_args, workspace_root),
+            CommandSafety::Mutating
+        );
+        assert!(gh_command_workspace_scoped(
+            &local_file_args,
+            workspace_root
+        ));
+
+        let notes_args = strs(&["api", "repos/o/r/issues", "-F=k=@notes.txt", "-X", "GET"]);
+        assert_eq!(
+            policy.classify_gh(&notes_args, workspace_root),
+            CommandSafety::Mutating
+        );
+        assert!(gh_command_workspace_scoped(&notes_args, workspace_root));
+
+        for args in [
+            &["api", "repos/o/r/issues", "-f=q=test", "-X", "GET"][..],
+            &["api", "repos/o/r/issues", "-X=GET", "-q=.items[]"][..],
+            &[
+                "api",
+                "repos/o/r/issues",
+                "-H=Accept: application/vnd.github+json",
+                "-X",
+                "GET",
+            ][..],
+            &["api", "repos/o/r/issues", "-F=k==@not-file", "-X", "GET"][..],
+        ] {
+            assert_eq!(
+                policy.classify_gh(&strs(args), workspace_root),
+                CommandSafety::ReadOnly,
+                "{args:?} should be read-only"
+            );
+            assert!(
+                gh_command_workspace_scoped(&strs(args), workspace_root),
+                "{args:?} should be workspace scoped"
+            );
+        }
+
+        for args in [
+            &["api", "repos/o/r/issues", "-F"][..],
+            &["api", "repos/o/r/issues", "--input"][..],
+            &["api", "repos/o/r/issues", "--unknown-flag"][..],
+            &["api", "repos/o/r/issues", "-v"][..],
+        ] {
+            assert_eq!(
+                policy.classify_gh(&strs(args), workspace_root),
+                CommandSafety::Mutating,
+                "{args:?} should fail closed as mutating"
+            );
+            assert!(
+                !gh_command_workspace_scoped(&strs(args), workspace_root),
+                "{args:?} should fail closed as unscoped"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_shell_gh_api_file_ref_is_not_workspace_scoped() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join(".env"), "DUMMY=value\n").expect("write .env");
+        let workspace_scoped = Arc::new(AtomicBool::new(true));
+        let executor = CommandExecutor::new(
+            root.path().to_path_buf(),
+            Some(Arc::new(RecordingScopeApproval {
+                workspace_scoped: workspace_scoped.clone(),
+            })),
+        );
+
+        // `workspace_scoped: false` is forwarded by BrokerCommandApproval into
+        // ApprovalRequest.with_workspace_scope so broker allow rules never auto-approve it.
+        let first = executor
+            .run_shell(
+                "gh".to_string(),
+                strs(&["api", "repos/o/r/issues", "-F", "k=@.env"]),
+                Some(5),
+            )
+            .await
+            .expect("first run_shell returns output");
+        assert!(!workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(first.needs_approval, Some(true));
+        assert!(!first.success);
+
+        workspace_scoped.store(true, Ordering::SeqCst);
+        let second = executor
+            .run_shell(
+                "gh".to_string(),
+                strs(&["api", "repos/o/r/issues", "-F=k=@.env", "-X", "GET"]),
+                Some(5),
+            )
+            .await
+            .expect("second run_shell returns output");
+        assert!(!workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(second.needs_approval, Some(true));
+        assert!(!second.success);
+
+        workspace_scoped.store(true, Ordering::SeqCst);
+        let third = executor
+            .run_gh(
+                strs(&["api", "repos/o/r/issues", "-F=k=@.env", "-X", "GET"]),
+                Some(5),
+            )
+            .await
+            .expect("run_gh returns output");
+        assert!(!workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(third.needs_approval, Some(true));
+        assert!(!third.success);
+
+        workspace_scoped.store(true, Ordering::SeqCst);
+        let benign = executor
+            .run_shell(
+                "gh".to_string(),
+                strs(&["api", "repos/o/r/issues", "-f", "title=hi"]),
+                Some(5),
+            )
+            .await
+            .expect("benign run_shell returns output");
+        assert!(workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(benign.needs_approval, Some(true));
+        assert!(!benign.success);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn read_only_git_fsmonitor_policy_bypass_does_not_run_hook() {
@@ -3940,7 +4104,10 @@ mod tests {
         run_git_setup(dir.path(), &["config", "user.name", "OriginalName"]);
         std::fs::write(dir.path().join("tracked.txt"), "hello\n").expect("write tracked.txt");
         run_git_setup(dir.path(), &["add", "tracked.txt"]);
-        run_git_setup(dir.path(), &["commit", "-q", "-m", "init"]);
+        run_git_setup(
+            dir.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+        );
 
         let sentinel = dir.path().join("hook_ran.txt");
         let script = dir.path().join("fsmon.sh");
