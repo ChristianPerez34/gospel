@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import { act, renderHook } from "@testing-library/react";
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -2166,6 +2167,196 @@ describe("useChatStream", () => {
         });
       });
       expect(messages).toBe(settled);
+    });
+  });
+
+  describe("Channel stream dispatch", () => {
+    let scheduledFrames: Map<number, () => void>;
+    let frameHandles: number;
+
+    beforeEach(() => {
+      scheduledFrames = new Map();
+      frameHandles = 0;
+      setFrameSchedulerForTest({
+        schedule: (cb) => {
+          const h = ++frameHandles;
+          scheduledFrames.set(h, () => cb());
+          return h;
+        },
+        cancel: (h) => {
+          scheduledFrames.delete(h);
+        },
+      });
+      vi.mocked(emit).mockReset();
+      vi.mocked(emit).mockResolvedValue(undefined);
+    });
+
+    afterEach(() => {
+      setFrameSchedulerForTest(null);
+    });
+
+    function flushFrames() {
+      const pending = [...scheduledFrames.values()];
+      scheduledFrames.clear();
+      for (const cb of pending) cb();
+    }
+
+    async function startChannelRun(
+      result: { current: { startStream: (o: never) => Promise<unknown> } },
+      sessionId: string
+    ) {
+      await act(async () => {
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "hi",
+          model: "gpt-4o",
+          sessionId,
+        } as never);
+      });
+      const runId = latestCompleteStreamingRunId();
+      const call = [...vi.mocked(invoke).mock.calls]
+        .reverse()
+        .find(([cmd]) => cmd === "complete_streaming");
+      const onEvent = (
+        call?.[1] as {
+          onEvent?: { onmessage: (m: { name: string; payload: unknown }) => void };
+        }
+      )?.onEvent;
+      if (!onEvent || typeof onEvent.onmessage !== "function") {
+        throw new Error("complete_streaming was not given a Channel with onmessage");
+      }
+      return {
+        runId,
+        deliver(name: string, payload: unknown) {
+          onEvent.onmessage({ name, payload });
+        },
+      };
+    }
+
+    it("delivers Channel tokens, tool calls/results, and done in order without global emit", async () => {
+      let messages: Message[] = [];
+      const onMessages = vi.fn((update: React.SetStateAction<Message[]>) => {
+        messages = typeof update === "function" ? update(messages) : update;
+      });
+      const { result } = renderChatStream({ sessionId: "s-1", onMessages });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      await act(async () => {
+        deliver("llm-token", { runId, token: "Before tool " });
+        deliver("llm-tool-call", {
+          runId,
+          id: "call-1",
+          name: "read_file",
+          arguments: { path: "a.ts" },
+        });
+        deliver("llm-tool-result", {
+          runId,
+          id: "call-1",
+          name: "read_file",
+          result: "file body",
+        });
+        deliver("llm-token", { runId, token: "after tool" });
+        flushFrames();
+        deliver("llm-done", { runId, response: "Before tool after tool" });
+      });
+
+      expect(messages).toHaveLength(1);
+      expect(messages[0].content).toBe("Before tool after tool");
+      expect((messages[0].blocks ?? []).map((b) => b.kind)).toEqual(["text", "tool", "text"]);
+      const toolBlock = (messages[0].blocks ?? []).find((b) => b.kind === "tool");
+      expect(toolBlock).toMatchObject({ id: "call-1", status: "completed", result: "file body" });
+      expect(vi.mocked(emit)).not.toHaveBeenCalled();
+
+      await act(async () => {
+        deliver("llm-token", { runId, token: "LATE" });
+        flushFrames();
+      });
+      expect(messages).toHaveLength(1);
+      expect(messages[0].content).toBe("Before tool after tool");
+    });
+
+    it("applies verification steps and verdict that arrived before Channel done", async () => {
+      let messages: Message[] = [];
+      const onMessages = vi.fn((update: React.SetStateAction<Message[]>) => {
+        messages = typeof update === "function" ? update(messages) : update;
+      });
+      const { result } = renderChatStream({ sessionId: "s-1", onMessages });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      await act(async () => {
+        triggerEvent("llm-subagent-event", {
+          runId,
+          parentId: null,
+          agent: "verification",
+          step: { type: "toolCall", id: "v1", name: "read_file", arguments: { path: "a.rs" } },
+        });
+        triggerEvent("llm-subagent-event", {
+          runId,
+          parentId: null,
+          agent: "verification",
+          step: { type: "toolResult", id: "v1", name: "read_file", result: "ok" },
+        });
+        triggerEvent("llm-verification", {
+          runId,
+          status: "pass",
+          summary: "Checked",
+          concerns: [],
+        });
+      });
+      expect(messages).toHaveLength(0);
+
+      await act(async () => {
+        deliver("llm-done", { runId, response: "Answer" });
+      });
+      expect(messages).toHaveLength(1);
+      expect(messages[0].verification).toMatchObject({
+        status: "pass",
+        summary: "Checked",
+        activity: { steps: [{ id: "v1", status: "completed" }] },
+      });
+      expect(messages[0].verification?.activity.steps.length).toBe(1);
+    });
+
+    it("finalizes Channel llm-error directly and never rejects through global emit", async () => {
+      let messages: Message[] = [];
+      const onMessages = vi.fn((update: React.SetStateAction<Message[]>) => {
+        messages = typeof update === "function" ? update(messages) : update;
+      });
+      const onErrorToast = vi.fn();
+      vi.mocked(emit).mockRejectedValue(new Error("event bus unavailable"));
+      const { result } = renderChatStream({ sessionId: "s-1", onMessages, onErrorToast });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      await act(async () => {
+        deliver("llm-error", { runId, code: "RUNTIME", message: "Provider failed" });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(onErrorToast).toHaveBeenCalledTimes(1);
+      expect(onErrorToast.mock.calls[0][0]).toBe("Provider failed");
+      expect(messages).toHaveLength(1);
+      expect(messages[0].error).toBe("Provider failed");
+      expect(vi.mocked(emit)).not.toHaveBeenCalled();
+    });
+
+    it("makes late Channel messages a no-op after unmount", async () => {
+      const onMessages = vi.fn();
+      const { result, unmount } = renderChatStream({ sessionId: "s-1", onMessages });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      act(() => {
+        unmount();
+      });
+      const callsBefore = onMessages.mock.calls.length;
+      act(() => {
+        deliver("llm-token", { runId, token: "late" });
+        deliver("llm-done", { runId, response: "late done" });
+      });
+      expect(onMessages.mock.calls.length).toBe(callsBefore);
     });
   });
 });

@@ -1791,6 +1791,10 @@ impl Tool for WriteHarnessFileTool {
             ));
         }
 
+        if let Some(reason) = harness_control_write_block_reason(Path::new(&relative_str)) {
+            return Ok(harness_failure("blocked", reason));
+        }
+
         if args.content.len() > HARNESS_CONTENT_BYTES_CAP {
             return Ok(harness_failure(
                 "oversized",
@@ -1830,6 +1834,39 @@ impl Tool for WriteHarnessFileTool {
             }
         };
 
+        // Compute prospective canonical target without creating directories so
+        // control-path guards run before any filesystem side effects (a directory
+        // named checkpoint.approved would satisfy checkpoint_state's .exists()).
+        let prospective_rel = match resolved.absolute_path.strip_prefix(&access.canonical_root) {
+            Ok(rel) => rel,
+            Err(_) => {
+                return Ok(harness_failure(
+                    "blocked",
+                    "Write target escapes workspace root.",
+                ));
+            }
+        };
+        let mut prospective_canonical = access.canonical_root.clone();
+        for component in prospective_rel.components() {
+            prospective_canonical.push(component.as_os_str());
+            if fs::symlink_metadata(&prospective_canonical).is_ok() {
+                match fs::canonicalize(&prospective_canonical) {
+                    Ok(resolved_component) => prospective_canonical = resolved_component,
+                    Err(e) => {
+                        return Ok(harness_failure(
+                            "io_error",
+                            &format!("Failed to canonicalize write target component: {}", e),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Ok(canonical_rel) = prospective_canonical.strip_prefix(&access.canonical_root) {
+            if let Some(reason) = harness_control_write_block_reason(canonical_rel) {
+                return Ok(harness_failure("blocked", reason));
+            }
+        }
+
         if let Some(parent) = resolved.absolute_path.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
                 return Ok(harness_failure(
@@ -1861,6 +1898,18 @@ impl Tool for WriteHarnessFileTool {
                 "blocked",
                 "Resolved path escapes .gospel/ via symlink.",
             ));
+        }
+        let canonical_target = if resolved.exists {
+            resolved.absolute_path.clone()
+        } else if let Some(name) = write_target.file_name() {
+            canonical_parent.join(name)
+        } else {
+            return Ok(harness_failure("blocked", "Write target has no file name."));
+        };
+        if let Ok(canonical_rel) = canonical_target.strip_prefix(&access.canonical_root) {
+            if let Some(reason) = harness_control_write_block_reason(canonical_rel) {
+                return Ok(harness_failure("blocked", reason));
+            }
         }
         // Serialize the write sequence against other Gospel writers of this
         // path. Fully synchronous critical section — no `.await` while the
@@ -1902,6 +1951,31 @@ pub fn create_write_harness_file_tool(workspace_root: PathBuf) -> WriteHarnessFi
     WriteHarnessFileTool { workspace_root }
 }
 
+fn harness_control_write_block_reason(relative: &Path) -> Option<&'static str> {
+    let rendered = path_to_slash(relative).to_ascii_lowercase();
+    if rendered == ".gospel/bounty/scope.yaml" || rendered == ".gospel/bounty/scope.yml" {
+        return Some(
+            "Bounty scope files are human authorization and cannot be modified by write_harness_file.",
+        );
+    }
+    if rendered == ".gospel/skill-opt" || rendered.starts_with(".gospel/skill-opt/") {
+        return Some(
+            ".gospel/skill-opt is managed by the skill optimization pipeline and cannot be modified by write_harness_file.",
+        );
+    }
+    if rendered.starts_with(".gospel/bounty/")
+        && rendered
+            .split('/')
+            .skip(2)
+            .any(|segment| segment == "checkpoint.approved" || segment == "checkpoint.pending")
+    {
+        return Some(
+            "Bounty checkpoint markers are managed by bounty_checkpoint and human approval, not write_harness_file.",
+        );
+    }
+    None
+}
+
 fn validate_harness_write_target(
     access: &WorkspaceAccess,
     target_path: &Path,
@@ -1931,7 +2005,12 @@ fn validate_harness_write_target(
                     ));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.kind() == std::io::ErrorKind::NotADirectory =>
+            {
+                break
+            }
             Err(error) => {
                 return Err(AccessFailure::Io(format!(
                     "Failed to inspect harness path component {}: {}",
@@ -4344,6 +4423,262 @@ mod tests {
         assert_eq!(output.size_bytes, Some(22));
         let written = fs::read_to_string(dir.path().join(".gospel/PLAN.md")).unwrap();
         assert_eq!(written, "# Plan\n\n## Goal\nTest.\n");
+    }
+
+    #[tokio::test]
+    async fn write_harness_file_blocks_bounty_and_skill_opt_control_files() {
+        let dir = tempdir().unwrap();
+        let sentinels = [
+            (".gospel/bounty/scope.yaml", "sentinel-yaml"),
+            (".gospel/bounty/scope.yml", "sentinel-yml"),
+            (
+                ".gospel/bounty/runs/run-1/checkpoint.pending",
+                "pending-sentinel",
+            ),
+            (".gospel/skill-opt/tdd/SKILL.md", "sentinel-skill"),
+            (
+                ".gospel/skill-opt/tdd/report.json",
+                "{\"current_mean\":0.5}",
+            ),
+            (
+                ".gospel/skill-opt/tdd/rejected.json",
+                "[{\"sentinel\":true}]",
+            ),
+        ];
+        for (rel, content) in sentinels {
+            let full = dir.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, content).unwrap();
+        }
+
+        let tool = create_write_harness_file_tool(dir.path().to_path_buf());
+        let blocked_paths = [
+            ".gospel/bounty/scope.yaml",
+            ".gospel/bounty/scope.yml",
+            ".gospel/bounty/runs/run-1/checkpoint.approved",
+            ".gospel/bounty/runs/run-1/checkpoint.pending",
+            ".gospel/skill-opt/tdd/SKILL.md",
+            ".gospel/skill-opt/tdd/report.json",
+            ".gospel/skill-opt/tdd/rejected.json",
+            ".gospel/notes/../skill-opt/tdd/SKILL.md",
+            ".gospel/bounty/runs/run-1/checkpoint.approved/bypass.md",
+            ".gospel/bounty/runs/run-1/checkpoint.pending/bypass.md",
+            ".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED",
+            ".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED/bypass.md",
+            ".gospel/bounty/SCOPE.YAML",
+            ".gospel/bounty/SCOPE.YML",
+            ".gospel/SKILL-OPT/tdd/SKILL.md",
+            ".gospel/SKILL-OPT/tdd/report.json",
+        ];
+        for path in blocked_paths {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: path.to_string(),
+                        content: "attacker".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!output.success, "expected {path} to be blocked");
+            assert_eq!(
+                output.reason.as_deref(),
+                Some("blocked"),
+                "unexpected reason for {path}"
+            );
+        }
+
+        for (rel, content) in sentinels {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(rel)).unwrap(),
+                content,
+                "sentinel changed for {rel}"
+            );
+        }
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/checkpoint.approved")
+            .exists());
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED")
+            .exists());
+
+        // Fresh workspace where lowercase .gospel/skill-opt does not pre-exist,
+        // since case-insensitive filesystems would alias an existing directory.
+        let fresh = tempdir().unwrap();
+        let fresh_tool = create_write_harness_file_tool(fresh.path().to_path_buf());
+        let output = fresh_tool
+            .call(
+                &mut ToolContext::default(),
+                WriteHarnessFileArgs {
+                    path: ".gospel/SKILL-OPT/tdd/SKILL.md".to_string(),
+                    content: "attacker".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!output.success);
+        assert_eq!(output.reason.as_deref(), Some("blocked"));
+        assert!(!fresh.path().join(".gospel/SKILL-OPT").exists());
+        assert!(!fresh.path().join(".gospel").exists());
+
+        for allowed in [
+            ".gospel/PLAN.md",
+            ".gospel/bounty/runs/run-1/recon.md",
+            ".gospel/skill-opt-notes.md",
+            ".gospel/bounty/runs/run-1/checkpoints-notes/notes.md",
+        ] {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: allowed.to_string(),
+                        content: "allowed".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(output.success, "expected {allowed} to succeed: {output:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_harness_file_blocks_canonical_symlink_alias_to_bounty_control_files() {
+        let dir = tempdir().unwrap();
+        let run_dir = dir.path().join(".gospel/bounty/runs/run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("checkpoint.pending"), "pending-sentinel").unwrap();
+        std::fs::write(
+            dir.path().join(".gospel/bounty/scope.yaml"),
+            "scope-sentinel",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/bounty"),
+            dir.path().join(".gospel/bounty-alias"),
+        )
+        .unwrap();
+
+        let tool = create_write_harness_file_tool(dir.path().to_path_buf());
+        for path in [
+            ".gospel/bounty-alias/runs/run-1/checkpoint.approved",
+            ".gospel/bounty-alias/scope.yaml",
+        ] {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: path.to_string(),
+                        content: "attacker".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!output.success, "expected {path} to be blocked");
+            assert_eq!(
+                output.reason.as_deref(),
+                Some("blocked"),
+                "unexpected reason for {path}"
+            );
+        }
+
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/checkpoint.approved")
+            .exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gospel/bounty/scope.yaml")).unwrap(),
+            "scope-sentinel"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_harness_file_blocks_symlink_aliases_before_creating_control_directories() {
+        let dir = tempdir().unwrap();
+        let run_dir = dir.path().join(".gospel/bounty/runs/run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("checkpoint.pending"), "pending-sentinel").unwrap();
+        std::fs::create_dir_all(dir.path().join(".gospel/skill-opt")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/bounty"),
+            dir.path().join(".gospel/bounty-alias"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/bounty/runs/run-1"),
+            dir.path().join(".gospel/run-alias"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/skill-opt"),
+            dir.path().join(".gospel/sa"),
+        )
+        .unwrap();
+
+        let tool = create_write_harness_file_tool(dir.path().to_path_buf());
+        for path in [
+            ".gospel/bounty-alias/runs/run-1/checkpoint.approved/bypass.md",
+            ".gospel/bounty-alias/runs/run-1/checkpoint.pending/bypass.md",
+            ".gospel/bounty-alias/runs/run-1/CHECKPOINT.APPROVED/bypass.md",
+            ".gospel/bounty-alias/newdir/checkpoint.approved/x.md",
+            ".gospel/run-alias/checkpoint.approved/bypass.md",
+            ".gospel/sa/new-skill/SKILL.md",
+        ] {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: path.to_string(),
+                        content: "attacker".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!output.success, "expected {path} to be blocked");
+            assert_eq!(
+                output.reason.as_deref(),
+                Some("blocked"),
+                "unexpected reason for {path}"
+            );
+        }
+
+        assert!(
+            !dir.path()
+                .join(".gospel/bounty/runs/run-1/checkpoint.approved")
+                .exists(),
+            "checkpoint.approved must not exist as file or directory"
+        );
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED")
+            .exists());
+        assert!(!dir.path().join(".gospel/bounty/newdir").exists());
+        assert!(!dir.path().join(".gospel/skill-opt/new-skill").exists());
+        assert!(run_dir.join("checkpoint.pending").exists());
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("checkpoint.pending")).unwrap(),
+            "pending-sentinel"
+        );
+
+        let output = tool
+            .call(
+                &mut ToolContext::default(),
+                WriteHarnessFileArgs {
+                    path: ".gospel/bounty-alias/runs/run-1/recon.md".to_string(),
+                    content: "allowed recon".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(output.success, "allowed alias write failed: {output:?}");
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("recon.md")).unwrap(),
+            "allowed recon"
+        );
     }
 
     #[tokio::test]

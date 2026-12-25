@@ -131,6 +131,23 @@ impl AcpRunRegistry {
     }
 }
 
+struct RunGuard {
+    run_handle: Option<(String, Arc<AcpRunRegistry>, Arc<ActiveAcpRun>)>,
+    task_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        // Abort before unregistering: dropping run_acp_turn (run-keyed Stop or
+        // preemption) cancels the connection task so ChildGuard SIGKILLs the
+        // ACP process group before on_cancel or a successor turn runs.
+        self.task_abort.abort();
+        if let Some((sid, registry, handle)) = self.run_handle.take() {
+            registry.unregister(&sid, &handle);
+        }
+    }
+}
+
 // ============================================================================
 // Turn trace state: typed session updates -> Gospel stream events + blocks
 // ============================================================================
@@ -879,20 +896,6 @@ where
             )
         });
 
-    struct RunGuard {
-        run_handle: Option<(String, Arc<AcpRunRegistry>, Arc<ActiveAcpRun>)>,
-    }
-    impl Drop for RunGuard {
-        fn drop(&mut self) {
-            if let Some((sid, registry, handle)) = self.run_handle.take() {
-                registry.unregister(&sid, &handle);
-            }
-        }
-    }
-    let _guard = RunGuard {
-        run_handle: run_handle.clone(),
-    };
-
     let existing_sid = request.existing_acp_session_id.map(str::to_string);
     let seed_context_owned = request.fallback_context_summary.map(str::to_string);
     let invoked_owned = request.invoked_skill_section.map(str::to_string);
@@ -1084,10 +1087,16 @@ where
         },
     ));
 
+    let task_abort = connection_task.abort_handle();
+
     if let Some((_, _, ref handle)) = run_handle {
-        *handle.abort.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(connection_task.abort_handle());
+        *handle.abort.lock().unwrap_or_else(|p| p.into_inner()) = Some(task_abort.clone());
     }
+
+    let _guard = RunGuard {
+        run_handle: run_handle.clone(),
+        task_abort,
+    };
 
     let mut connection_task = connection_task;
     let outcome = loop {
@@ -1259,6 +1268,110 @@ mod tests {
 
     fn write_request(path: &str, content: &str) -> WriteTextFileRequest {
         WriteTextFileRequest::new(SessionId::new("test-session"), path, content)
+    }
+
+    async fn spawn_pending_task() -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _dropped_tx = dropped_tx;
+            started_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.expect("task must start before returning");
+        (task, dropped_rx)
+    }
+
+    #[tokio::test]
+    async fn acp_run_guard_drop_aborts_task_and_unregisters() {
+        let registry = Arc::new(AcpRunRegistry::new());
+        let handle = registry.register("sess-guard");
+        let (task, dropped_rx) = spawn_pending_task().await;
+
+        let guard = RunGuard {
+            run_handle: Some(("sess-guard".to_string(), Arc::clone(&registry), handle)),
+            task_abort: task.abort_handle(),
+        };
+        drop(guard);
+
+        let entry_gone = registry
+            .runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get("sess-guard")
+            .is_none();
+        let dropped = tokio::time::timeout(Duration::from_secs(2), dropped_rx).await;
+        task.abort();
+        assert!(entry_gone, "guard drop must unregister its own entry");
+        assert!(
+            dropped.is_ok(),
+            "guard drop must abort the connection task so its future (and ChildGuard) drops"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_run_guard_drop_does_not_unregister_newer_session_run() {
+        let registry = Arc::new(AcpRunRegistry::new());
+        let old_handle = registry.register("sess-shared");
+        let (old_task, old_dropped_rx) = spawn_pending_task().await;
+        let old_guard = RunGuard {
+            run_handle: Some(("sess-shared".to_string(), Arc::clone(&registry), old_handle)),
+            task_abort: old_task.abort_handle(),
+        };
+
+        let new_handle = registry.register("sess-shared");
+        let (new_task, _new_dropped_rx) = spawn_pending_task().await;
+        let new_guard = RunGuard {
+            run_handle: Some((
+                "sess-shared".to_string(),
+                Arc::clone(&registry),
+                Arc::clone(&new_handle),
+            )),
+            task_abort: new_task.abort_handle(),
+        };
+
+        drop(old_guard);
+
+        let old_dropped = tokio::time::timeout(Duration::from_secs(2), old_dropped_rx).await;
+        assert!(
+            old_dropped.is_ok(),
+            "old run's connection task must be aborted"
+        );
+        assert!(
+            !new_task.is_finished(),
+            "old guard must not touch the newer run's task"
+        );
+        {
+            let runs = registry.runs.lock().unwrap_or_else(|p| p.into_inner());
+            let current = runs.get("sess-shared").expect("newer run still registered");
+            assert!(
+                Arc::ptr_eq(current, &new_handle),
+                "old guard must not remove newer run's entry"
+            );
+        }
+
+        drop(new_guard);
+        new_task.abort();
+    }
+
+    #[tokio::test]
+    async fn acp_run_guard_drop_without_registry_handle_still_aborts_task() {
+        let (task, dropped_rx) = spawn_pending_task().await;
+        let guard = RunGuard {
+            run_handle: None,
+            task_abort: task.abort_handle(),
+        };
+        drop(guard);
+
+        let dropped = tokio::time::timeout(Duration::from_secs(2), dropped_rx).await;
+        task.abort();
+        assert!(
+            dropped.is_ok(),
+            "sessionless runs must also abort their connection task on drop"
+        );
     }
 
     #[tokio::test]

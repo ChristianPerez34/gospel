@@ -95,8 +95,22 @@ pub enum AcpCommandVerdict {
 /// compound segments are split and shell-parsed (quote-aware), each segment is
 /// classified by `CommandPolicy`, and workspace scoping requires every segment
 /// to stay inside the workspace. Anything unparseable is treated as mutating
-/// and never workspace-scoped.
+/// and never workspace-scoped. Multi-line commands containing \n or \r always
+/// require broker approval with workspace_scoped: false.
 pub fn classify_acp_command(command: &str, workspace_root: Option<&Path>) -> AcpCommandVerdict {
+    // The ACP backend executes `command` through a shell, so every newline-
+    // separated line runs. shell_words consumes unquoted \n/\r as whitespace
+    // and would merge later lines into the first command's arguments, hiding
+    // them from metacharacter checks and per-segment classification. Route
+    // multi-line strings to broker approval (prompt in Ask, broker policy in
+    // Auto) instead of read-only auto-approval.
+    if command.contains('\n') || command.contains('\r') {
+        return AcpCommandVerdict::RequiresApproval {
+            risk: CommandRisk::Mutating,
+            workspace_scoped: false,
+        };
+    }
+
     let root = workspace_root.unwrap_or_else(|| Path::new("."));
     let mut worst_safety: Option<CommandSafety> = None;
     let mut all_scoped = workspace_root.is_some();
@@ -375,5 +389,73 @@ mod tests {
                 workspace_scoped: false,
             }
         );
+    }
+
+    fn execute_permission_params(command: &str) -> RequestPermissionRequest {
+        use agent_client_protocol::v1::schema::{
+            SessionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+        };
+        RequestPermissionRequest::new(
+            SessionId::new("sess-test"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-1"),
+                ToolCallUpdateFields::default()
+                    .kind(ToolKind::Execute)
+                    .raw_input(serde_json::json!({ "command": command })),
+            ),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn multiline_acp_commands_are_not_read_only_and_not_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.txt"), "x").unwrap();
+        for command in [
+            "ls\ntouch pwned",
+            "pwd\nrm -rf /",
+            "ls -la\r\ntouch pwned",
+            "echo hello\nid",
+            "cat foo.txt\ncp a /tmp/out",
+            "ls\n\"quoted second\"",
+            "ls\rcd ..",
+        ] {
+            assert_eq!(
+                classify_acp_command(command, Some(dir.path())),
+                AcpCommandVerdict::RequiresApproval {
+                    risk: CommandRisk::Mutating,
+                    workspace_scoped: false,
+                },
+                "multiline command {command:?} must require unscoped approval"
+            );
+        }
+        // Single-line read-only behavior is unchanged.
+        assert_eq!(
+            classify_acp_command("ls -la", Some(dir.path())),
+            AcpCommandVerdict::ReadOnly
+        );
+        assert_eq!(
+            classify_acp_command("cat foo.txt", Some(dir.path())),
+            AcpCommandVerdict::ReadOnly
+        );
+    }
+
+    #[test]
+    fn multiline_execute_permission_request_is_not_auto_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let multiline = execute_permission_params("ls\ntouch pwned");
+        assert!(!is_read_only_execute(&multiline, Some(dir.path())));
+
+        let single = execute_permission_params("ls -la");
+        assert!(is_read_only_execute(&single, Some(dir.path())));
+
+        let req = build_approval_request(
+            &multiline,
+            Some(dir.path()),
+            Some("run-1"),
+            crate::acp::AcpBackend::FactoryDroid,
+        );
+        assert_eq!(req.risk, crate::approval_broker::ApprovalRisk::Mutating);
+        assert!(!req.workspace_scoped);
     }
 }

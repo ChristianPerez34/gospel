@@ -693,6 +693,8 @@ pub enum SkillOptIoError {
     InvalidName,
     #[error("staged skill is missing")]
     MissingStage,
+    #[error("staged skill does not match a verified gate-accepted candidate")]
+    UnverifiedStage,
     #[error("discovered skill is missing")]
     MissingSkill,
     #[error("skill optimization IO failed: {0}")]
@@ -761,6 +763,11 @@ struct OptimizationReport {
 
 fn staged_digest(md: &str) -> [u8; 32] {
     Sha256::digest(md.as_bytes()).into()
+}
+
+fn adoptable_report(report: &OptimizationReport, skill_md: &str) -> bool {
+    report.staged_digest == Some(staged_digest(skill_md))
+        && report.candidate_mean > report.current_mean
 }
 
 fn write_report(
@@ -893,10 +900,11 @@ pub fn list_staged_skills(workspace: &Path) -> Result<Vec<StagedSkillSummary>, S
                 .flatten();
             // Legacy reports and interrupted or manual replacements can lack
             // a matching score. Check the exact bytes used for the preview.
-            let report = read_report(workspace, &entry.path()).filter(|report| {
-                staged == staged_md.is_some()
-                    && report.staged_digest == staged_md.as_deref().map(staged_digest)
-            });
+            let report =
+                read_report(workspace, &entry.path()).filter(|report| match staged_md.as_deref() {
+                    Some(md) => adoptable_report(report, md),
+                    None => report.staged_digest.is_none(),
+                });
             let preview = staged_md.as_deref().map(preview_skill_md);
             let diff = staged_md.as_deref().and_then(|candidate| {
                 current_skill_document(workspace, &name)
@@ -931,9 +939,17 @@ pub fn adopt_skill(workspace: &Path, name: &str) -> Result<PathBuf, SkillOptIoEr
     validate_skill_name(name)?;
     let staged = staged_skill_path(workspace, name);
     let validated_staged = validate_workspace_path(workspace, &staged)?;
+    let publication = workspace_write_lock(&validated_staged);
+    let _guard = publication.lock();
     let skill_md =
         fs::read_to_string(&validated_staged).map_err(|_| SkillOptIoError::MissingStage)?;
     validate_skill_document(name, &skill_md)?;
+    let staged_dir = validated_staged
+        .parent()
+        .ok_or(SkillOptIoError::MissingStage)?;
+    read_report(workspace, staged_dir)
+        .filter(|report| adoptable_report(report, &skill_md))
+        .ok_or(SkillOptIoError::UnverifiedStage)?;
     let adopted = discovered_skill_path(workspace, name);
     let validated_adopted = validate_workspace_path(workspace, &adopted)?;
     if let Some(parent) = validated_adopted.parent() {
@@ -947,7 +963,7 @@ fn validate_skill_document(name: &str, skill_md: &str) -> Result<(), SkillOptIoE
     let (frontmatter, _) =
         split_skill_document(skill_md).map_err(|_| SkillOptIoError::InvalidName)?;
     let parsed: SkillFrontmatter =
-        serde_yaml::from_str(&frontmatter).map_err(|_| SkillOptIoError::InvalidName)?;
+        yaml_serde::from_str(&frontmatter).map_err(|_| SkillOptIoError::InvalidName)?;
     if parsed.name != name {
         return Err(SkillOptIoError::InvalidName);
     }
@@ -1183,6 +1199,13 @@ mod tests {
     fn sample_skill() -> String {
         "---\nname: tdd\ndescription: Test-driven development\n---\n\nWrite a failing test first.\nThen make it pass.\n"
             .to_string()
+    }
+
+    fn stage_accepted_candidate(workspace: &Path, skill_md: &str) {
+        let conclusion =
+            conclude_optimization(workspace, "tdd", skill_md, &[], &[0.0, 1.0], &[1.0, 1.0])
+                .unwrap();
+        assert!(matches!(conclusion.verdict, GateVerdict::Accept { .. }));
     }
 
     #[test]
@@ -1426,7 +1449,8 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let skill_md = sample_skill();
 
-        let staged = stage_skill(workspace.path(), "tdd", &skill_md).unwrap();
+        stage_accepted_candidate(workspace.path(), &skill_md);
+        let staged = staged_skill_path(workspace.path(), "tdd");
         assert_eq!(
             staged,
             workspace.path().join(".gospel/skill-opt/tdd/SKILL.md")
@@ -1443,6 +1467,81 @@ mod tests {
             workspace.path().join(".agents/skills/tdd/SKILL.md")
         );
         assert_eq!(std::fs::read_to_string(&adopted).unwrap(), skill_md);
+    }
+
+    #[test]
+    fn adopt_rejects_unreported_manual_stage() {
+        let workspace = tempfile::tempdir().unwrap();
+        stage_skill(workspace.path(), "tdd", &sample_skill()).unwrap();
+
+        assert!(matches!(
+            adopt_skill(workspace.path(), "tdd"),
+            Err(SkillOptIoError::UnverifiedStage)
+        ));
+        assert!(!workspace
+            .path()
+            .join(".agents/skills/tdd/SKILL.md")
+            .exists());
+
+        let listed = list_staged_skills(workspace.path()).unwrap();
+        assert!(listed[0].staged);
+        assert!(listed[0].current_mean.is_none());
+        assert!(listed[0].candidate_mean.is_none());
+    }
+
+    #[test]
+    fn adopt_rejects_digest_mismatch_and_preserves_existing_discovered_skill() {
+        let workspace = tempfile::tempdir().unwrap();
+        let candidate = format!("{}\nExtra verified guidance.\n", sample_skill());
+        stage_accepted_candidate(workspace.path(), &candidate);
+
+        let discovered_dir = workspace.path().join(".agents/skills/tdd");
+        std::fs::create_dir_all(&discovered_dir).unwrap();
+        std::fs::write(discovered_dir.join("SKILL.md"), "original-discovered").unwrap();
+
+        std::fs::write(
+            workspace.path().join(".gospel/skill-opt/tdd/SKILL.md"),
+            sample_skill(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            adopt_skill(workspace.path(), "tdd"),
+            Err(SkillOptIoError::UnverifiedStage)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join(".agents/skills/tdd/SKILL.md")).unwrap(),
+            "original-discovered"
+        );
+
+        let listed = list_staged_skills(workspace.path()).unwrap();
+        assert!(listed[0].current_mean.is_none());
+    }
+
+    #[test]
+    fn adopt_uses_accepted_report_even_after_later_rejection() {
+        let workspace = tempfile::tempdir().unwrap();
+        let candidate = format!("{}\nExtra verified guidance.\n", sample_skill());
+        stage_accepted_candidate(workspace.path(), &candidate);
+
+        let rejected = conclude_optimization(
+            workspace.path(),
+            "tdd",
+            &sample_skill(),
+            &[],
+            &[1.0, 1.0],
+            &[0.0, 1.0],
+        )
+        .unwrap();
+        assert!(matches!(rejected.verdict, GateVerdict::Reject { .. }));
+        assert!(rejected.staged_path.is_none());
+
+        let adopted = adopt_skill(workspace.path(), "tdd").unwrap();
+        assert_eq!(std::fs::read_to_string(&adopted).unwrap(), candidate);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join(".agents/skills/tdd/SKILL.md")).unwrap(),
+            candidate
+        );
     }
 
     #[test]
@@ -2163,7 +2262,7 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        stage_skill(workspace.path(), "tdd", &sample_skill()).unwrap();
+        stage_accepted_candidate(workspace.path(), &sample_skill());
 
         let skills_root = workspace.path().join(".agents/skills");
         std::fs::create_dir_all(&skills_root).unwrap();

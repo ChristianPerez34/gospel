@@ -378,7 +378,7 @@ fn parse_skill_file(
         return Ok(None);
     }
 
-    let frontmatter: SkillFrontmatter = match serde_yaml::from_str(frontmatter_str) {
+    let frontmatter: SkillFrontmatter = match yaml_serde::from_str(frontmatter_str) {
         Ok(fm) => fm,
         Err(e) => {
             tracing::warn!("YAML parse error in {}: {}", skill_md_path.display(), e);
