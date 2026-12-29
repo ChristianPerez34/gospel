@@ -1,6 +1,5 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,7 +54,7 @@ pub fn inspect_workspace(path: &Path) -> Result<Option<WorkspaceGitContext>, Str
 }
 
 fn run_git(path: &Path, args: &[&str]) -> Result<Option<String>, String> {
-    let output = Command::new("git")
+    let output = crate::shell_environment::command("git")
         .args(args)
         .current_dir(path)
         .output()
