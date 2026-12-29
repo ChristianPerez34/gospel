@@ -1,7 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
@@ -61,7 +60,10 @@ impl SessionDetail {
     /// Rows predating `acp_backend` fall back to `self.provider`.
     pub fn acp_session_id_for_backend(&self, provider: &str) -> Option<&str> {
         let id = self.acp_session_id.as_deref()?;
-        let backend = self.acp_backend.as_deref().unwrap_or(self.provider.as_str());
+        let backend = self
+            .acp_backend
+            .as_deref()
+            .unwrap_or(self.provider.as_str());
         (backend == provider).then_some(id)
     }
 }
@@ -125,6 +127,30 @@ pub struct ArchiveMaintenanceResult {
     pub deleted_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SessionBatchFailure {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArchiveSessionsBatchResult {
+    pub archived: Vec<ArchivedSessionRecord>,
+    pub failed: Vec<SessionBatchFailure>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RestoreArchivedSessionsBatchResult {
+    pub restored: Vec<SessionRecord>,
+    pub failed: Vec<SessionBatchFailure>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DeleteArchivedSessionsBatchResult {
+    pub deleted_count: usize,
+    pub failed: Vec<SessionBatchFailure>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedSessionExport {
     pub version: u8,
@@ -143,7 +169,8 @@ pub struct ArchivedSessionExportItem {
     pub status: String,
     pub workspace_id: Option<String>,
     pub display_transcript: String,
-    #[serde(skip_serializing)]
+    /// Serialized on purpose: portable archives must carry the provider-native
+    /// continuation or an export/import round-trip silently loses it.
     pub model_history: Option<String>,
     #[serde(default)]
     pub acp_session_id: Option<String>,
@@ -177,6 +204,19 @@ pub struct SessionNote {
 
 pub struct SessionStore {
     conn: Mutex<Connection>,
+    // Background jobs live only in this process. When both locks are needed, take conn first.
+    pending_verifications: Mutex<HashMap<String, Uuid>>,
+}
+
+pub struct VerificationTicket {
+    session_id: String,
+    token: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationNoteAction {
+    Create { note_type: String, content: String },
+    Resolve { note_id: String },
 }
 
 pub struct SessionStoreState {
@@ -185,9 +225,9 @@ pub struct SessionStoreState {
 }
 
 /// Archive policy used when neither a workspace nor a global policy is saved.
-/// Auto-archive is off so idle conversations stay in Recent.
+/// Auto-archives idle sessions after 7 days without activity.
 const DEFAULT_RETENTION_DAYS: i64 = 90;
-const DEFAULT_AUTO_ARCHIVE_HOURS: i64 = 0;
+const DEFAULT_AUTO_ARCHIVE_HOURS: i64 = 168;
 
 const SESSION_STORE_SCHEMA: &str = "PRAGMA foreign_keys = ON;
 
@@ -233,7 +273,7 @@ CREATE INDEX IF NOT EXISTS idx_archived_sessions_archived_at ON archived_session
 CREATE TABLE IF NOT EXISTS session_archive_policies (
     workspace_id TEXT PRIMARY KEY NOT NULL,
     retention_days INTEGER NOT NULL DEFAULT 90,
-    auto_archive_hours INTEGER NOT NULL DEFAULT 0,
+    auto_archive_hours INTEGER NOT NULL DEFAULT 168,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -278,7 +318,7 @@ CREATE TABLE IF NOT EXISTS archived_session_agents (
 
 impl SessionStore {
     pub fn new() -> Result<Self, SessionStoreError> {
-        let dir = app_data_dir();
+        let dir = crate::app_data_dir();
         std::fs::create_dir_all(&dir)?;
         let conn = Connection::open(dir.join("sessions.sqlite3"))?;
         Self::from_connection(conn)
@@ -291,6 +331,7 @@ impl SessionStore {
         // survive reopening the store. Do not delete them on startup.
         Ok(Self {
             conn: Mutex::new(conn),
+            pending_verifications: Mutex::default(),
         })
     }
 
@@ -844,6 +885,7 @@ impl SessionStore {
         if rows == 0 {
             return Err(SessionStoreError::NotFound(id.to_string()));
         }
+        self.pending_verifications.lock().unwrap().remove(id);
         Ok(())
     }
 
@@ -896,6 +938,7 @@ impl SessionStore {
             )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
             tx.commit()?;
+            self.pending_verifications.lock().unwrap().remove(id);
         }
 
         self.get_archived_session_record(id)?
@@ -917,13 +960,14 @@ impl SessionStore {
                 return Err(SessionStoreError::NotFound(id.to_string()));
             }
 
+            // Refresh updated_at on restore so auto-archive does not immediately re-archive it.
             tx.execute(
                 "INSERT INTO sessions (
                     id, title, provider, model, variant, status, workspace_id,
                     display_transcript, model_history, acp_session_id, acp_backend, created_at, updated_at
                  )
                  SELECT id, title, provider, model, variant, status, workspace_id,
-                        display_transcript, model_history, acp_session_id, acp_backend, created_at, updated_at
+                        display_transcript, model_history, acp_session_id, acp_backend, created_at, datetime('now')
                  FROM archived_sessions
                  WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
@@ -964,38 +1008,96 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn archive_sessions_by_ids(
-        &self,
-        ids: &[String],
-    ) -> Result<Vec<ArchivedSessionRecord>, SessionStoreError> {
-        let mut archived = Vec::new();
-        for id in ids {
-            archived.push(self.archive_session(id)?);
+    fn batch_failure(id: &str, reason: impl Into<String>) -> SessionBatchFailure {
+        SessionBatchFailure {
+            id: id.to_string(),
+            reason: reason.into(),
         }
-        Ok(archived)
+    }
+
+    fn archive_batch_failure_reason(&self, id: &str, error: &SessionStoreError) -> String {
+        match error {
+            SessionStoreError::InvalidStatus(message) if message.contains("draft") => {
+                "session is a draft".to_string()
+            }
+            SessionStoreError::NotFound(_)
+                if self
+                    .get_archived_session_record(id)
+                    .ok()
+                    .flatten()
+                    .is_some() =>
+            {
+                "already archived".to_string()
+            }
+            SessionStoreError::NotFound(_) => "session not found".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    fn restore_batch_failure_reason(&self, id: &str, error: &SessionStoreError) -> String {
+        match error {
+            SessionStoreError::NotFound(_)
+                if self.get_session_record(id).ok().flatten().is_some() =>
+            {
+                "already restored".to_string()
+            }
+            SessionStoreError::NotFound(_) => "archived session not found".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn archive_sessions_by_ids(&self, ids: &[String]) -> ArchiveSessionsBatchResult {
+        let mut result = ArchiveSessionsBatchResult::default();
+        for id in ids {
+            match self.archive_session(id) {
+                Ok(record) => result.archived.push(record),
+                Err(error) => {
+                    let reason = self.archive_batch_failure_reason(id, &error);
+                    result.failed.push(Self::batch_failure(id, reason));
+                }
+            }
+        }
+        result
     }
 
     pub fn restore_archived_sessions_by_ids(
         &self,
         ids: &[String],
-    ) -> Result<Vec<SessionRecord>, SessionStoreError> {
-        let mut restored = Vec::new();
+    ) -> RestoreArchivedSessionsBatchResult {
+        let mut result = RestoreArchivedSessionsBatchResult::default();
         for id in ids {
-            restored.push(self.restore_archived_session(id)?);
+            match self.restore_archived_session(id) {
+                Ok(record) => result.restored.push(record),
+                Err(error) => {
+                    let reason = self.restore_batch_failure_reason(id, &error);
+                    result.failed.push(Self::batch_failure(id, reason));
+                }
+            }
         }
-        Ok(restored)
+        result
     }
 
     pub fn delete_archived_sessions_by_ids(
         &self,
         ids: &[String],
-    ) -> Result<usize, SessionStoreError> {
-        let mut deleted = 0;
+    ) -> DeleteArchivedSessionsBatchResult {
+        let mut result = DeleteArchivedSessionsBatchResult::default();
         for id in ids {
-            self.delete_archived_session(id)?;
-            deleted += 1;
+            match self.delete_archived_session(id) {
+                Ok(()) => result.deleted_count += 1,
+                Err(SessionStoreError::NotFound(_)) => {
+                    result
+                        .failed
+                        .push(Self::batch_failure(id, "archived session not found"));
+                }
+                Err(error) => {
+                    result
+                        .failed
+                        .push(Self::batch_failure(id, error.to_string()));
+                }
+            }
         }
-        Ok(deleted)
+        result
     }
 
     pub fn archive_sessions_older_than_hours(
@@ -1003,9 +1105,9 @@ impl SessionStore {
         workspace_id: Option<&str>,
         hours: i64,
         in_flight: &HashSet<String>,
-    ) -> Result<Vec<ArchivedSessionRecord>, SessionStoreError> {
+    ) -> Result<ArchiveSessionsBatchResult, SessionStoreError> {
         if hours <= 0 {
-            return Ok(Vec::new());
+            return Ok(ArchiveSessionsBatchResult::default());
         }
 
         let ids = {
@@ -1024,7 +1126,7 @@ impl SessionStore {
             )?
         };
 
-        self.archive_sessions_by_ids(&ids)
+        Ok(self.archive_sessions_by_ids(&ids))
     }
 
     pub fn delete_archived_sessions_older_than_days(
@@ -1054,15 +1156,73 @@ impl SessionStore {
         in_flight: &HashSet<String>,
     ) -> Result<ArchiveMaintenanceResult, SessionStoreError> {
         let policy = self.get_archive_policy(workspace_id)?;
-        let archived_count = self
-            .archive_sessions_older_than_hours(workspace_id, policy.auto_archive_hours, in_flight)?
-            .len();
+        let archive_outcome = self.archive_sessions_older_than_hours(
+            workspace_id,
+            policy.auto_archive_hours,
+            in_flight,
+        )?;
+        // Conservative retention: when any archive fails, surface the error and
+        // skip the permanent retention delete for this pass.
+        if let Some(first_failure) = archive_outcome.failed.first() {
+            return Err(SessionStoreError::InvalidOperation(format!(
+                "failed to archive {} session(s): {} ({})",
+                archive_outcome.failed.len(),
+                first_failure.id,
+                first_failure.reason
+            )));
+        }
         let deleted_count =
             self.delete_archived_sessions_older_than_days(workspace_id, policy.retention_days)?;
         Ok(ArchiveMaintenanceResult {
-            archived_count,
+            archived_count: archive_outcome.archived.len(),
             deleted_count,
         })
+    }
+
+    pub fn auto_archive_stale_sessions_for_workspaces(
+        &self,
+        workspace_ids: &[Option<&str>],
+        in_flight: &HashSet<String>,
+    ) -> Result<usize, SessionStoreError> {
+        let mut seen = HashSet::new();
+        let mut archived_count = 0;
+        for &workspace_id in workspace_ids {
+            if !seen.insert(workspace_id) {
+                continue;
+            }
+            // Per-workspace failure isolation: one failing scope (or one
+            // persistently unarchivable row in it) must not starve the
+            // remaining workspaces. Failures surface in the log; the count
+            // only reflects rows actually archived.
+            let outcome = self.get_archive_policy(workspace_id).and_then(|policy| {
+                self.archive_sessions_older_than_hours(
+                    workspace_id,
+                    policy.auto_archive_hours,
+                    in_flight,
+                )
+            });
+            match outcome {
+                Ok(batch) => {
+                    archived_count += batch.archived.len();
+                    for failure in &batch.failed {
+                        tracing::warn!(
+                            workspace_id = ?workspace_id,
+                            session_id = %failure.id,
+                            reason = %failure.reason,
+                            "auto-archive could not archive a stale session"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        workspace_id = ?workspace_id,
+                        %error,
+                        "auto-archive failed for workspace; continuing with remaining workspaces"
+                    );
+                }
+            }
+        }
+        Ok(archived_count)
     }
 
     pub fn archive_stats(
@@ -1392,6 +1552,12 @@ impl SessionStore {
             deleted += tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
+        if deleted > 0 {
+            let mut pending = self.pending_verifications.lock().unwrap();
+            for id in ids {
+                pending.remove(&id);
+            }
+        }
         Ok(deleted)
     }
 
@@ -1463,6 +1629,49 @@ impl SessionStore {
         }
     }
 
+    pub fn begin_verification(&self, session_id: &str) -> VerificationTicket {
+        let ticket = VerificationTicket {
+            session_id: session_id.to_owned(),
+            token: Uuid::new_v4(),
+        };
+        self.pending_verifications
+            .lock()
+            .unwrap()
+            .insert(ticket.session_id.clone(), ticket.token);
+        ticket
+    }
+
+    pub fn finish_verification(
+        &self,
+        ticket: VerificationTicket,
+        plan: impl FnOnce(&[SessionNote]) -> Vec<VerificationNoteAction>,
+    ) -> Result<(), SessionStoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let mut pending = self.pending_verifications.lock().unwrap();
+        if pending.get(&ticket.session_id) != Some(&ticket.token) {
+            return Ok(());
+        }
+        // Keep registration ordered with commit, including on a failed note write.
+        pending.remove(&ticket.session_id);
+        let tx = conn.transaction()?;
+        let notes = Self::unresolved_notes(&tx, &ticket.session_id)?;
+        for action in plan(&notes) {
+            match action {
+                VerificationNoteAction::Create { note_type, content } => {
+                    Self::insert_note(&tx, &ticket.session_id, &note_type, &content, None)?;
+                }
+                VerificationNoteAction::Resolve { note_id } => {
+                    tx.execute(
+                        "UPDATE session_notes SET resolved = 1 WHERE session_id = ?1 AND id = ?2",
+                        params![ticket.session_id, note_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn create_note(
         &self,
         session_id: &str,
@@ -1470,8 +1679,18 @@ impl SessionStore {
         content: &str,
         source_message_id: Option<&str>,
     ) -> Result<SessionNote, SessionStoreError> {
-        let id = Uuid::new_v4().to_string();
         let conn = self.conn.lock().unwrap();
+        Self::insert_note(&conn, session_id, note_type, content, source_message_id)
+    }
+
+    fn insert_note(
+        conn: &Connection,
+        session_id: &str,
+        note_type: &str,
+        content: &str,
+        source_message_id: Option<&str>,
+    ) -> Result<SessionNote, SessionStoreError> {
+        let id = Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO session_notes (id, session_id, note_type, content, source_message_id)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1493,6 +1712,13 @@ impl SessionStore {
         session_id: &str,
     ) -> Result<Vec<SessionNote>, SessionStoreError> {
         let conn = self.conn.lock().unwrap();
+        Self::unresolved_notes(&conn, session_id)
+    }
+
+    fn unresolved_notes(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<SessionNote>, SessionStoreError> {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, note_type, content, source_message_id, resolved, created_at
              FROM session_notes
@@ -1650,13 +1876,6 @@ fn validate_workspace_binding_parts(
             session_id, active_ws
         ))),
     }
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .or_else(dirs::data_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gospel")
 }
 
 #[cfg(test)]
@@ -2026,6 +2245,63 @@ mod tests {
     }
 
     #[test]
+    fn verification_claims_are_session_scoped_and_rollback_partial_writes() {
+        let store = test_store();
+        let new_session = || {
+            store
+                .create_session("test", "openai", "model", None)
+                .unwrap()
+                .id
+        };
+        let a = new_session();
+        let b = new_session();
+        store.persist_turn(&b, "[]", None).unwrap();
+        let old = store.begin_verification(&a);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
+        let current = store.begin_verification(&a);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = OFF")
+            .unwrap();
+        let archived = store.begin_verification(&b);
+        store.archive_session(&b).unwrap();
+        store.restore_archived_session(&b).unwrap();
+        for ticket in [old, archived] {
+            store
+                .finish_verification(ticket, |_| panic!("stale job ran"))
+                .unwrap();
+        }
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_second BEFORE INSERT ON session_notes
+             WHEN NEW.content = 'second' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        let err = store
+            .finish_verification(current, |_| {
+                ["first", "second"]
+                    .map(|content| VerificationNoteAction::Create {
+                        note_type: "verification_concern".into(),
+                        content: content.into(),
+                    })
+                    .into()
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("injected failure"));
+        assert!(store.list_unresolved_notes(&a).unwrap().is_empty());
+    }
+
+    #[test]
     fn delete_session_cascades_notes() {
         let store = test_store();
         let s = store
@@ -2158,7 +2434,7 @@ mod tests {
 
         let default_policy = store.get_archive_policy(Some("ws1")).unwrap();
         assert_eq!(default_policy.retention_days, 90);
-        assert_eq!(default_policy.auto_archive_hours, 0);
+        assert_eq!(default_policy.auto_archive_hours, 168);
         assert!(!default_policy.uses_workspace_override);
 
         store.set_archive_policy(None, 30, 24).unwrap();
@@ -2179,19 +2455,26 @@ mod tests {
     }
 
     #[test]
-    fn idle_sessions_remain_visible_after_restart_with_default_policy() {
+    fn default_policy_keeps_recent_sessions_and_auto_archives_after_seven_days() {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("sessions.sqlite3");
         let store = SessionStore::from_connection(Connection::open(&db_path).unwrap()).unwrap();
-        let session = store
-            .create_session("Previous chat", "openai", "gpt-4", Some("ws1"))
+        let recent = store
+            .create_session("Recent chat", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let stale = store
+            .create_session("Stale chat", "openai", "gpt-4", Some("ws1"))
             .unwrap();
         let transcript = r#"[{"role":"user","content":"Keep this conversation"}]"#;
         let history = r#"[{"role":"user","content":"Prior context"}]"#;
         store
-            .persist_turn(&session.id, transcript, Some(history))
+            .persist_turn(&recent.id, transcript, Some(history))
             .unwrap();
-        set_session_updated_at(&store, &session.id, "-7 days");
+        store
+            .persist_turn(&stale.id, transcript, Some(history))
+            .unwrap();
+        set_session_updated_at(&store, &recent.id, "-6 days");
+        set_session_updated_at(&store, &stale.id, "-8 days");
         drop(store);
 
         let reopened = SessionStore::from_connection(Connection::open(&db_path).unwrap()).unwrap();
@@ -2200,13 +2483,171 @@ mod tests {
             .run_archive_maintenance(Some("ws1"), &HashSet::new())
             .unwrap();
 
-        assert_eq!(maintenance.archived_count, 0);
+        assert_eq!(maintenance.archived_count, 1);
         let listed = reopened.list_sessions_for_workspace(Some("ws1")).unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, session.id);
-        let detail = reopened.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(listed[0].id, recent.id);
+        let detail = reopened.get_session(&recent.id).unwrap().unwrap();
         assert_eq!(detail.display_transcript, transcript);
         assert_eq!(detail.model_history.as_deref(), Some(history));
+
+        let archived = reopened.get_archived_session(&stale.id).unwrap().unwrap();
+        assert_eq!(archived.display_transcript, transcript);
+        assert_eq!(archived.model_history.as_deref(), Some(history));
+    }
+
+    #[test]
+    fn restore_archived_session_refreshes_updated_at_and_survives_maintenance() {
+        let store = test_store();
+        let stale = store
+            .create_session("Old chat", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        store.persist_turn(&stale.id, "[]", None).unwrap();
+        set_session_updated_at(&store, &stale.id, "-8 days");
+
+        let archived = store
+            .run_archive_maintenance(Some("ws1"), &HashSet::new())
+            .unwrap();
+        assert_eq!(archived.archived_count, 1);
+        assert!(store.get_archived_session(&stale.id).unwrap().is_some());
+
+        let restored = store.restore_archived_session(&stale.id).unwrap();
+        assert_eq!(restored.id, stale.id);
+
+        let after_restore = store
+            .run_archive_maintenance(Some("ws1"), &HashSet::new())
+            .unwrap();
+        assert_eq!(after_restore.archived_count, 0);
+        assert!(store.get_session(&stale.id).unwrap().is_some());
+        assert!(store.get_archived_session(&stale.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_archive_stale_sessions_for_workspaces_respects_policies_and_in_flight() {
+        let store = test_store();
+        store.set_archive_policy(Some("ws2"), 90, 0).unwrap();
+
+        let ws1_stale = store
+            .create_session("ws1 stale", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws1_recent = store
+            .create_session("ws1 recent", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws1_in_flight = store
+            .create_session("ws1 streaming", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws2_disabled = store
+            .create_session("ws2 disabled", "openai", "gpt-4", Some("ws2"))
+            .unwrap();
+        let unscoped_stale = store
+            .create_unscoped_session_for_test("unscoped stale", "openai", "gpt-4")
+            .unwrap();
+        let ws3_expired_archive = store
+            .create_session("ws3 archived", "openai", "gpt-4", Some("ws3"))
+            .unwrap();
+
+        for id in [
+            &ws1_stale.id,
+            &ws1_recent.id,
+            &ws1_in_flight.id,
+            &ws2_disabled.id,
+            &unscoped_stale.id,
+            &ws3_expired_archive.id,
+        ] {
+            store.persist_turn(id, "[]", None).unwrap();
+        }
+        set_session_updated_at(&store, &ws1_stale.id, "-8 days");
+        set_session_updated_at(&store, &ws1_recent.id, "-6 days");
+        set_session_updated_at(&store, &ws1_in_flight.id, "-8 days");
+        set_session_updated_at(&store, &ws2_disabled.id, "-10 days");
+        set_session_updated_at(&store, &unscoped_stale.id, "-8 days");
+
+        store.archive_session(&ws3_expired_archive.id).unwrap();
+        set_archived_at(&store, &ws3_expired_archive.id, "-120 days");
+
+        let in_flight = HashSet::from([ws1_in_flight.id.clone()]);
+        let archived_count = store
+            .auto_archive_stale_sessions_for_workspaces(
+                &[None, Some("ws1"), Some("ws1"), Some("ws2"), Some("ws3")],
+                &in_flight,
+            )
+            .unwrap();
+
+        assert_eq!(archived_count, 2);
+        assert!(store.get_archived_session(&ws1_stale.id).unwrap().is_some());
+        assert!(store
+            .get_archived_session(&unscoped_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store.get_session(&ws1_recent.id).unwrap().is_some());
+        assert!(store.get_session(&ws1_in_flight.id).unwrap().is_some());
+        assert!(store.get_session(&ws2_disabled.id).unwrap().is_some());
+        // Non-destructive sweep must not delete expired archived rows.
+        assert!(store
+            .get_archived_session(&ws3_expired_archive.id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn auto_archive_isolates_workspace_failures_and_processes_later_workspaces() {
+        let store = test_store();
+        // A row that can never archive: an archived row with the same id
+        // already exists, so the archive insert violates the primary key on
+        // every sweep.
+        let poisoned = store
+            .create_session("ws1 poisoned", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws1_archivable = store
+            .create_session("ws1 archivable", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let ws2_stale = store
+            .create_session("ws2 stale", "openai", "gpt-4", Some("ws2"))
+            .unwrap();
+        for id in [&poisoned.id, &ws1_archivable.id, &ws2_stale.id] {
+            store.persist_turn(id, "[]", None).unwrap();
+        }
+        store.archive_session(&poisoned.id).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, title, provider, model, status, workspace_id)
+                 VALUES (?1, 'ws1 poisoned', 'openai', 'gpt-4', 'active', 'ws1')",
+                params![poisoned.id],
+            )
+            .unwrap();
+        }
+        for id in [&poisoned.id, &ws1_archivable.id, &ws2_stale.id] {
+            set_session_updated_at(&store, id, "-8 days");
+        }
+
+        let archived_count = store
+            .auto_archive_stale_sessions_for_workspaces(
+                &[Some("ws1"), Some("ws2")],
+                &HashSet::new(),
+            )
+            .unwrap();
+
+        assert_eq!(archived_count, 2);
+        // The persistently failing row stays live and keeps its archived copy.
+        assert!(store.get_session(&poisoned.id).unwrap().is_some());
+        assert!(store.get_archived_session(&poisoned.id).unwrap().is_some());
+        // Rows in the same workspace and in later workspaces still archive.
+        assert!(store
+            .get_archived_session(&ws1_archivable.id)
+            .unwrap()
+            .is_some());
+        assert!(store.get_archived_session(&ws2_stale.id).unwrap().is_some());
+
+        // A repeated sweep hits the same failure but still does not fail the run.
+        let next_count = store
+            .auto_archive_stale_sessions_for_workspaces(
+                &[Some("ws1"), Some("ws2")],
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(next_count, 0);
+        assert!(store.get_session(&poisoned.id).unwrap().is_some());
     }
 
     #[test]
@@ -2323,12 +2764,13 @@ mod tests {
         set_session_updated_at(&store, &idle.id, "-2 hours");
 
         let in_flight = HashSet::from([in_flight_session.id.clone()]);
-        let archived = store
+        let outcome = store
             .archive_sessions_older_than_hours(Some("ws1"), 1, &in_flight)
             .unwrap();
 
-        assert_eq!(archived.len(), 1);
-        assert_eq!(archived[0].id, idle.id);
+        assert_eq!(outcome.archived.len(), 1);
+        assert_eq!(outcome.archived[0].id, idle.id);
+        assert!(outcome.failed.is_empty());
         assert!(store.get_session(&in_flight_session.id).unwrap().is_some());
     }
 
@@ -2343,22 +2785,114 @@ mod tests {
             .unwrap();
         store.update_status(&first.id, "active").unwrap();
         store.update_status(&second.id, "active").unwrap();
-        let archived = store
-            .archive_sessions_by_ids(&[first.id.clone(), second.id.clone()])
-            .unwrap();
-        assert_eq!(archived.len(), 2);
+        let archived = store.archive_sessions_by_ids(&[first.id.clone(), second.id.clone()]);
+        assert_eq!(archived.archived.len(), 2);
+        assert!(archived.failed.is_empty());
 
-        let restored = store
-            .restore_archived_sessions_by_ids(std::slice::from_ref(&first.id))
-            .unwrap();
-        assert_eq!(restored.len(), 1);
+        let restored = store.restore_archived_sessions_by_ids(std::slice::from_ref(&first.id));
+        assert_eq!(restored.restored.len(), 1);
+        assert!(restored.failed.is_empty());
         assert!(store.get_session(&first.id).unwrap().is_some());
 
-        let deleted = store
-            .delete_archived_sessions_by_ids(std::slice::from_ref(&second.id))
-            .unwrap();
-        assert_eq!(deleted, 1);
+        let deleted = store.delete_archived_sessions_by_ids(std::slice::from_ref(&second.id));
+        assert_eq!(deleted.deleted_count, 1);
+        assert!(deleted.failed.is_empty());
         assert!(store.get_archived_session(&second.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn bulk_archive_processes_items_after_a_failure() {
+        let store = test_store();
+        let first = store
+            .create_session("First", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let draft = store
+            .create_session("Draft", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let last = store
+            .create_session("Last", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        store.update_status(&first.id, "active").unwrap();
+        store.update_status(&last.id, "active").unwrap();
+
+        let result =
+            store.archive_sessions_by_ids(&[first.id.clone(), draft.id.clone(), last.id.clone()]);
+
+        assert_eq!(result.archived.len(), 2);
+        assert_eq!(
+            result.failed,
+            vec![SessionBatchFailure {
+                id: draft.id.clone(),
+                reason: "session is a draft".to_string(),
+            }]
+        );
+        assert!(store.get_archived_session(&first.id).unwrap().is_some());
+        assert!(store.get_session(&draft.id).unwrap().is_some());
+        assert!(store.get_archived_session(&last.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn bulk_restore_processes_items_after_a_failure() {
+        let store = test_store();
+        let first = store
+            .create_session("First", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let last = store
+            .create_session("Last", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        store.update_status(&first.id, "active").unwrap();
+        store.update_status(&last.id, "active").unwrap();
+        store.archive_session(&first.id).unwrap();
+        store.archive_session(&last.id).unwrap();
+
+        let result = store.restore_archived_sessions_by_ids(&[
+            first.id.clone(),
+            "missing".to_string(),
+            last.id.clone(),
+        ]);
+
+        assert_eq!(result.restored.len(), 2);
+        assert_eq!(
+            result.failed,
+            vec![SessionBatchFailure {
+                id: "missing".to_string(),
+                reason: "archived session not found".to_string(),
+            }]
+        );
+        assert!(store.get_session(&first.id).unwrap().is_some());
+        assert!(store.get_session(&last.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn bulk_delete_processes_items_after_a_failure() {
+        let store = test_store();
+        let first = store
+            .create_session("First", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        let last = store
+            .create_session("Last", "openai", "gpt-4", Some("ws1"))
+            .unwrap();
+        store.update_status(&first.id, "active").unwrap();
+        store.update_status(&last.id, "active").unwrap();
+        store.archive_session(&first.id).unwrap();
+        store.archive_session(&last.id).unwrap();
+
+        let result = store.delete_archived_sessions_by_ids(&[
+            first.id.clone(),
+            "missing".to_string(),
+            last.id.clone(),
+        ]);
+
+        assert_eq!(result.deleted_count, 2);
+        assert_eq!(
+            result.failed,
+            vec![SessionBatchFailure {
+                id: "missing".to_string(),
+                reason: "archived session not found".to_string(),
+            }]
+        );
+        assert!(store.get_archived_session(&first.id).unwrap().is_none());
+        assert!(store.get_archived_session(&last.id).unwrap().is_none());
     }
 
     #[test]
@@ -2397,6 +2931,10 @@ mod tests {
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].workspace_id.as_deref(), Some("ws2"));
         assert_eq!(imported[0].variant.as_deref(), Some("reasoning-high"));
+        assert!(
+            export.contains("model_history"),
+            "export must carry model_history so continuation survives import"
+        );
         let restored = store.restore_archived_session(&s.id).unwrap();
         assert_eq!(restored.workspace_id.as_deref(), Some("ws2"));
         assert_eq!(restored.variant.as_deref(), Some("reasoning-high"));
@@ -2708,7 +3246,11 @@ mod tests {
             .create_session("OpenAI chat", "openai", "gpt-5.2", Some("ws1"))
             .unwrap();
         store
-            .persist_turn(&openai.id, r#"[{"role":"user","content":"hi"}]"#, Some("[1]"))
+            .persist_turn(
+                &openai.id,
+                r#"[{"role":"user","content":"hi"}]"#,
+                Some("[1]"),
+            )
             .unwrap();
         let openai_fork = store
             .fork_session(&openai.id, r#"[{"role":"user","content":"hi"}]"#, "[1]")

@@ -6,9 +6,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Changed
+
+- Tasks and sessions unused for 7 days are automatically archived by default across workspaces (configurable in Settings under Storage & Retention).
+
 ### Fixed
 
 - Settings displays the running app version instead of a hard-coded version.
+- Restoring an archived session refreshes its activity timestamp so auto-archive does not immediately re-archive it.
 
 ## [0.1.0-alpha.2] - 2026-11-20
 

@@ -1,0 +1,191 @@
+// The Conversation's two kept-in-step histories (conversation/*).
+//
+// The Display Transcript records every turn the user saw, including a prompt
+// kept visible while it is retried and legacy failures that never reached
+// Model History. Model History holds only turns that were persisted there:
+// completed turns and failures that appended their prompt. Retry truncates
+// Model History before the selected prompt but keeps that prompt visible;
+// Fork keeps both histories through the selected response. A pending prompt
+// is in the Display Transcript only, until its turn settles.
+
+type Kind =
+    | Completed
+    | FailedInModel
+    | FailedDisplayOnly
+    | Pending
+
+const BOUND: Int = 4;
+
+fn persisted(k: Kind) -> Bool {
+    k == Completed || k == FailedInModel
+}
+
+fn take(s: Seq<Kind>, n: Int) -> Seq<Kind> {
+    if n <= 0 || s.len() == 0 { [] } else { [s.head()] ++ take(s.tail(), n - 1) }
+}
+
+fn model_len_before(display: Seq<Kind>, k: Int) -> Int {
+    if k <= 0 || display.len() == 0 {
+        0
+    } else if persisted(display.head()) {
+        1 + model_len_before(display.tail(), k - 1)
+    } else {
+        model_len_before(display.tail(), k - 1)
+    }
+}
+
+fn last_is_pending(display: Seq<Kind>) -> Bool {
+    if display.len() == 0 {
+        false
+    } else if display.len() == 1 {
+        display.head() == Pending
+    } else {
+        last_is_pending(display.tail())
+    }
+}
+
+fn set_last(display: Seq<Kind>, k: Kind) -> Seq<Kind> {
+    if display.len() == 0 {
+        display
+    } else if display.len() == 1 {
+        [k]
+    } else {
+        [display.head()] ++ set_last(display.tail(), k)
+    }
+}
+
+// Model History is the Display Transcript minus pending prompts and
+// display-only failures, positionally in order.
+fn tracks(m: Seq<Kind>, display: Seq<Kind>) -> Bool {
+    if display.len() == 0 {
+        m.len() == 0
+    } else if persisted(display.head()) {
+        m.len() > 0 && m.head() == display.head() && tracks(m.tail(), display.tail())
+    } else {
+        tracks(m, display.tail())
+    }
+}
+
+fn pending_only_last(display: Seq<Kind>) -> Bool {
+    if display.len() <= 1 {
+        true
+    } else {
+        display.head() != Pending && pending_only_last(display.tail())
+    }
+}
+
+fn model_only_persisted(m: Seq<Kind>) -> Bool {
+    if m.len() == 0 { true } else { persisted(m.head()) && model_only_persisted(m.tail()) }
+}
+
+struct State {
+    display: Seq<Kind>,
+    history: Seq<Kind>,
+}
+
+impl State {
+    action init() -> State {
+        State { display: [], history: [] }
+    }
+
+    action prompt(self) -> State {
+        require self.display.len() < BOUND;
+        require !last_is_pending(self.display);
+        Self {
+            ..self,
+            display: self.display.push(Pending),
+        }
+    }
+
+    action complete(self) -> State {
+        if last_is_pending(self.display) {
+            Self {
+                display: set_last(self.display, Completed),
+                history: self.history.push(Completed),
+            }
+        } else {
+            self
+        }
+    }
+
+    action fail_in_model(self) -> State {
+        if last_is_pending(self.display) {
+            Self {
+                display: set_last(self.display, FailedInModel),
+                history: self.history.push(FailedInModel),
+            }
+        } else {
+            self
+        }
+    }
+
+    // A legacy failure that never reached Model History.
+    action fail_display_only(self) -> State {
+        if last_is_pending(self.display) {
+            Self {
+                ..self,
+                display: set_last(self.display, FailedDisplayOnly),
+            }
+        } else {
+            self
+        }
+    }
+
+    // Keep the retried prompt visible, drop it and everything after it from
+    // Model History, and leave it pending for the retried turn.
+    action retry(self, k: Int) -> State {
+        require 0 <= k && k < self.display.len();
+        Self {
+            display: take(self.display, k) ++ [Pending],
+            history: take(self.history, model_len_before(self.display, k)),
+        }
+    }
+
+    // Copy the conversation through the selected completed response.
+    action fork(self, k: Int) -> State {
+        require 0 <= k && k < self.display.len();
+        require self.display[k] == Completed;
+        Self {
+            display: take(self.display, k + 1),
+            history: take(self.history, model_len_before(self.display, k) + 1),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.prompt(),
+            self.complete(),
+            self.fail_in_model(),
+            self.fail_display_only(),
+            any k in 0..BOUND {
+                self.retry(k)
+            },
+            any k in 0..BOUND {
+                self.fork(k)
+            },
+        }
+    }
+
+    fn histories_track(self) -> Bool {
+        tracks(self.history, self.display)
+    }
+
+    fn pending_is_last(self) -> Bool {
+        pending_only_last(self.display)
+    }
+
+    fn model_persisted(self) -> Bool {
+        model_only_persisted(self.history)
+    }
+}
+
+model small {
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::histories_track,
+        State::pending_is_last,
+        State::model_persisted,
+    ];
+    deadlock = false;
+}

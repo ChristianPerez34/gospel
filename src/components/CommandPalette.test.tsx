@@ -120,6 +120,33 @@ describe("CommandPalette", () => {
     expect(screen.queryByRole("button", { name: /Use gpt-4o · Reasoning High/ })).toBeNull();
   });
 
+  it("locks model and variant commands for clicks and keyboard selection during a Turn", () => {
+    const onVariantChange = vi.fn();
+    renderPalette({ selectionLocked: true, onVariantChange });
+    expect(screen.getByRole("button", { name: /Use gpt-4o/ }).hasAttribute("disabled")).toBe(true);
+    const input = screen.getByLabelText("Search commands");
+    fireEvent.change(input, { target: { value: "reasoning-high" } });
+    fireEvent.click(screen.getByRole("button", { name: /Reasoning High/ }));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onVariantChange).not.toHaveBeenCalled();
+  });
+
+  it("shows an existing deprecated variant but offers only Default when it is the last variant", () => {
+    renderPalette({
+      models: [
+        { ...models[0], variants: models[0].variants?.filter((variant) => variant.deprecated) },
+      ],
+      selectedVariant: "legacy-hidden",
+    });
+    expect(screen.getByText("openai · Legacy Hidden")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Default/ })).toBeTruthy();
+    expect(screen.queryByText("Legacy Hidden")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Search commands"), {
+      target: { value: "legacy-hidden" },
+    });
+    expect(screen.queryByRole("button", { name: /Use gpt-4o/ })).toBeNull();
+  });
+
   it("hides variants when the selected model has no variants", () => {
     renderPalette({ selectedModelId: modelOptionId("anthropic", "claude-sonnet-4") });
 

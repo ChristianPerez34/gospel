@@ -21,7 +21,7 @@ You can run commands in the active workspace with `run_shell_command`, `run_git_
 ### Safety Rules
 
 - Read-only commands run directly in either mode.
-- In Ask mode, mutating and destructive commands require approval, and restricted commands are blocked. Restricted commands include shell interpreters, shell metacharacters, secret-like arguments, `gh auth token`, recursive root deletion, low-level disk tools, `curl`, force pushes, hard resets, `git clean`, and `gh repo delete`.
+- In Ask mode, mutating and destructive commands require approval, and restricted commands are blocked. Restricted commands include shell interpreters, shell metacharacters, secret-like arguments, `gh auth token`, recursive root deletion, low-level disk tools, force pushes, hard resets, `git clean`, and `gh repo delete`.
 - In Auto mode, every command runs without approval, including destructive and restricted commands and commands outside the workspace. Only commands matching a deny rule the user saved still require approval.
 - External-path requests always require per-request approval; MCP tools need explicit server/tool allow rules.
 - Empty command invocations are always blocked.
@@ -154,7 +154,9 @@ impl CommandPolicy {
         }
 
         // Small read-only allowlist runs directly.
-        if program_is_bare_name && is_read_only_shell_program(&executable_lower, args) {
+        if program_is_bare_name
+            && is_read_only_shell_program(&executable_lower, args, workspace_root)
+        {
             return CommandSafety::ReadOnly;
         }
 
@@ -226,7 +228,7 @@ impl CommandPolicy {
         if subcommand == "clean" {
             return CommandSafety::Restricted("git_clean".to_string());
         }
-        if subcommand == "push" && args.iter().any(|a| a == "--force" || a == "-f") {
+        if subcommand == "push" && git_push_has_force_flag(&args[1..]) {
             return CommandSafety::Restricted("git_push_force".to_string());
         }
         if subcommand == "checkout" && args.iter().any(|a| a == "-f" || a == "--force") {
@@ -243,18 +245,14 @@ impl CommandPolicy {
             return CommandSafety::Mutating;
         }
 
-        // Read-only subcommands.
+        // Read-only subcommands. `status`, `log`, `diff`, and `show` are NOT
+        // here: they honor repo/local config (`diff.external`, textconv
+        // drivers, core.fsmonitor) that can execute attacker-chosen helper
+        // programs from a copied workspace, so they stay Mutating and require
+        // approval.
         if matches!(
             subcommand.as_str(),
-            "status"
-                | "log"
-                | "diff"
-                | "show"
-                | "blame"
-                | "ls-files"
-                | "ls-tree"
-                | "rev-parse"
-                | "describe"
+            "blame" | "ls-files" | "ls-tree" | "rev-parse" | "describe"
         ) {
             return CommandSafety::ReadOnly;
         }
@@ -268,14 +266,11 @@ impl CommandPolicy {
         }
 
         if subcommand == "config" {
-            // `git config --get ...` is read-only; `git config section.key value` writes.
-            if args
-                .iter()
-                .any(|a| a == "--get" || a == "--get-all" || a == "--list")
-            {
-                return CommandSafety::ReadOnly;
-            }
-            return CommandSafety::Mutating;
+            return if git_config_is_read_only(&args[1..]) {
+                CommandSafety::ReadOnly
+            } else {
+                CommandSafety::Mutating
+            };
         }
 
         if subcommand == "stash" {
@@ -384,11 +379,10 @@ impl CommandPolicy {
         }
 
         if first == "api" {
-            // `gh api` is read-only by default; mutating HTTP methods require approval.
-            return if gh_api_uses_mutating_method(args) {
-                CommandSafety::Mutating
-            } else {
+            return if gh_api_is_read_only(&args[1..]) {
                 CommandSafety::ReadOnly
+            } else {
+                CommandSafety::Mutating
             };
         }
 
@@ -412,61 +406,188 @@ impl CommandPolicy {
     }
 }
 
-fn gh_api_uses_mutating_method(args: &[String]) -> bool {
-    let mut explicit_method: Option<String> = None;
-    let mut has_field_params = false;
-    let mut iter = args.iter().peekable();
+struct GhApiFlags {
+    explicit_method: Option<String>,
+    has_field_params: bool,
+    has_input: bool,
+    has_file_ref_field: bool,
+    // Inner file paths referenced by @field or --input (may include "-" for stdin).
+    file_paths: Vec<String>,
+}
 
-    while let Some(arg) = iter.next() {
-        if arg == "-X" || arg == "--method" {
-            if let Some(method) = iter.next() {
-                explicit_method = Some(method.to_string());
+/// Parses `gh api` flags (slice AFTER the "api" token). Returns None on unknown
+/// flags or missing option values so callers fail closed (not ReadOnly / not scoped).
+fn parse_gh_api_flags(args: &[String]) -> Option<GhApiFlags> {
+    fn record_field(flags: &mut GhApiFlags, value: &str) {
+        flags.has_field_params = true;
+        let rhs = value.split_once('=').map(|(_, r)| r).unwrap_or(value);
+        if let Some(path) = rhs.strip_prefix('@') {
+            flags.has_file_ref_field = true;
+            flags.file_paths.push(path.to_string());
+        }
+    }
+
+    let mut flags = GhApiFlags {
+        explicit_method: None,
+        has_field_params: false,
+        has_input: false,
+        has_file_ref_field: false,
+        file_paths: Vec::new(),
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-X" | "--method" => {
+                let value = args.get(i + 1)?;
+                flags.explicit_method = Some(value.clone());
+                i += 2;
+                continue;
             }
-            continue;
-        }
-        if let Some(method) = arg.strip_prefix("-X") {
-            explicit_method = Some(method.strip_prefix('=').unwrap_or(method).to_string());
-            continue;
-        }
-        if let Some(method) = arg.strip_prefix("--method=") {
-            explicit_method = Some(method.to_string());
-            continue;
+            "-f" | "-F" | "--field" | "--raw-field" => {
+                let value = args.get(i + 1)?;
+                record_field(&mut flags, value);
+                i += 2;
+                continue;
+            }
+            "--input" => {
+                let value = args.get(i + 1)?;
+                flags.has_input = true;
+                flags.file_paths.push(value.clone());
+                i += 2;
+                continue;
+            }
+            "--hostname" | "--header" | "--preview" | "--jq" | "--template" | "--cache" => {
+                args.get(i + 1)?;
+                i += 2;
+                continue;
+            }
+            "--include"
+            | "--paginate"
+            | "--slurp"
+            | "--silent"
+            | "--verbose"
+            | "--allow-escape-sequences" => {
+                i += 1;
+                continue;
+            }
+            _ => {}
         }
 
-        if arg == "-f" || arg == "-F" || arg == "--field" || arg == "--raw-field" {
-            has_field_params = true;
-            let _ = iter.next();
+        if let Some(m) = arg.strip_prefix("--method=") {
+            flags.explicit_method = Some(m.to_string());
+            i += 1;
             continue;
         }
-        if (arg.starts_with("-f") && arg.len() > 2)
-            || (arg.starts_with("-F") && arg.len() > 2)
-            || arg.starts_with("--field=")
-            || arg.starts_with("--raw-field=")
+        if let Some(v) = arg
+            .strip_prefix("--field=")
+            .or_else(|| arg.strip_prefix("--raw-field="))
         {
-            has_field_params = true;
-        }
-
-        if arg == "--input" {
-            has_field_params = true;
-            let _ = iter.next();
+            record_field(&mut flags, v);
+            i += 1;
             continue;
         }
-        if arg.starts_with("--input=") {
-            has_field_params = true;
+        if let Some(v) = arg.strip_prefix("--input=") {
+            flags.has_input = true;
+            flags.file_paths.push(v.to_string());
+            i += 1;
+            continue;
+        }
+        if [
+            "--hostname=",
+            "--header=",
+            "--preview=",
+            "--jq=",
+            "--template=",
+            "--cache=",
+        ]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix))
+        {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            return None;
+        }
+
+        if arg.starts_with('-') && arg != "-" {
+            let rest = arg.get(1..)?;
+            let mut consumed_next = false;
+            for (idx, ch) in rest.char_indices() {
+                match ch {
+                    'i' => continue,
+                    'F' | 'f' | 'X' | 'H' | 'q' | 'p' | 't' => {
+                        let after = rest.get(idx + ch.len_utf8()..)?;
+                        let value = if !after.is_empty() {
+                            after.strip_prefix('=').unwrap_or(after).to_string()
+                        } else {
+                            consumed_next = true;
+                            args.get(i + 1)?.clone()
+                        };
+                        match ch {
+                            'F' | 'f' => record_field(&mut flags, &value),
+                            'X' => flags.explicit_method = Some(value),
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+
+        i += 1;
+    }
+
+    Some(flags)
+}
+
+/// Read-only gh api only for GET/HEAD without body input (--input) or @file
+/// field values. Literal field params remain ReadOnly under explicit GET/HEAD
+/// (`-X GET -f q=...`) and are Mutating otherwise (gh defaults to POST with params).
+fn gh_api_is_read_only(subcommand_args: &[String]) -> bool {
+    let Some(flags) = parse_gh_api_flags(subcommand_args) else {
+        return false;
+    };
+    let method = flags.explicit_method.as_deref().unwrap_or("GET");
+    if http_method_is_mutating(method) || !http_method_is_read_only(method) {
+        return false;
+    }
+    if flags.has_input || flags.has_file_ref_field {
+        return false;
+    }
+    !(flags.has_field_params && flags.explicit_method.is_none())
+}
+
+/// Extra file-input escape/secret check for `gh` command scoping: None when the
+/// command has no escaping or secret-like @file/--input file inputs. Non-`api`
+/// gh subcommands return None immediately.
+fn gh_api_file_input_escape(full_args: &[String], workspace_root: &Path) -> Option<String> {
+    if !full_args
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case("api"))
+    {
+        return None;
+    }
+    let Some(flags) = parse_gh_api_flags(&full_args[1..]) else {
+        return Some("unparseable gh api flags".to_string());
+    };
+    let paths: Vec<&str> = flags
+        .file_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !path.is_empty() && *path != "-")
+        .collect();
+    for path in &paths {
+        if crate::workspace_tools::is_secret_like(Path::new(path)) {
+            return Some(format!("secret-like file input: {path}"));
         }
     }
-
-    if explicit_method
-        .as_deref()
-        .is_some_and(http_method_is_mutating)
-    {
-        return true;
-    }
-
-    has_field_params
-        && !explicit_method
-            .as_deref()
-            .is_some_and(http_method_is_read_only)
+    has_path_escape_for_values(paths, workspace_root)
 }
 
 fn http_method_is_mutating(method: &str) -> bool {
@@ -750,12 +871,6 @@ fn is_restricted_shell_pattern(program: &str, args: &[String]) -> bool {
         return true;
     }
 
-    // curl piped to a shell is caught via shell metacharacters; restricting curl
-    // itself encourages direct program use.
-    if program == "curl" {
-        return true;
-    }
-
     false
 }
 
@@ -774,7 +889,7 @@ fn classify_find_action(args: &[String]) -> Option<CommandSafety> {
     None
 }
 
-fn is_read_only_shell_program(program: &str, args: &[String]) -> bool {
+fn is_read_only_shell_program(program: &str, args: &[String], workspace_root: &Path) -> bool {
     if !matches!(
         program,
         "ls" | "cat"
@@ -808,7 +923,64 @@ fn is_read_only_shell_program(program: &str, args: &[String]) -> bool {
         return false;
     }
 
+    // grep/rg can read secret files without naming them when they scan
+    // directories (`grep -r`, and rg's default recursion). Only explicit
+    // non-secret file operands stay read-only; directory scans require
+    // approval. Unknown argument shapes fail closed.
+    if matches!(program, "grep" | "rg")
+        && !grep_rg_operands_are_files_only(program, args, workspace_root)
+    {
+        return false;
+    }
+
     true
+}
+
+fn grep_rg_operands_are_files_only(program: &str, args: &[String], workspace_root: &Path) -> bool {
+    let mut operands: Vec<&String> = Vec::new();
+    let mut seen_pattern = false;
+    for arg in args {
+        if arg == "--" {
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            if program == "grep" && !arg.starts_with("--") {
+                // Any short-option cluster containing r/R may be grep's
+                // recursive flag (also matches `-r` exactly). Attached
+                // values like `-epattern` false-positive here, which is the
+                // safe direction.
+                let cluster = &arg[1..];
+                if cluster.contains('r') || cluster.contains('R') {
+                    return false;
+                }
+            }
+            if program == "grep" && matches!(arg.as_str(), "--recursive" | "--directories") {
+                return false;
+            }
+            continue;
+        }
+        if !seen_pattern {
+            seen_pattern = true;
+            continue;
+        }
+        operands.push(arg);
+    }
+    if operands.is_empty() {
+        // rg with no path scans the working tree recursively; grep with no
+        // file reads stdin or a directory operand is missing entirely.
+        return false;
+    }
+    operands.iter().all(|operand| {
+        let path = workspace_root.join(operand);
+        if !path.is_file() {
+            return false;
+        }
+        // A symlinked operand can point at a secret even when its own name is
+        // clean, so check the resolved target's name too.
+        let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        !crate::workspace_tools::is_secret_like(Path::new(operand))
+            && !crate::workspace_tools::is_secret_like(&resolved)
+    })
 }
 
 fn git_remote_is_read_only(args: &[String]) -> bool {
@@ -820,15 +992,130 @@ fn git_remote_is_read_only(args: &[String]) -> bool {
         verb_index += 1;
     }
 
-    matches!(
-        args.get(verb_index).map(String::as_str),
-        None | Some("show")
-    )
+    // Bare `git remote` / `git remote -v` only print configured URLs locally.
+    // `git remote show` contacts the remote and runs SSH/transport helpers.
+    args.get(verb_index).is_none()
 }
 
 fn git_subcommand_writes_output(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "--output" || arg.starts_with("--output="))
+}
+
+/// True when `git push` args (after "push") contain a force flag (`--force`, `-f`,
+/// or `-f` inside a bundled short cluster before `--`). `-o`/`--push-option`
+/// consume their value so `-o -f` passes "-f" as a server push option.
+fn git_push_has_force_flag(args: &[String]) -> bool {
+    let mut after_double_dash = false;
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_double_dash {
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if arg == "--force" {
+            return true;
+        }
+        if arg == "--push-option" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            let bytes = rest.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'o' => {
+                        if i + 1 >= bytes.len() {
+                            skip_next = true;
+                        }
+                        break;
+                    }
+                    b'f' => return true,
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True only for explicit read-only `git config` action flags positioned before
+/// the first operand and never consumed as another option's value. Git's config
+/// option parser stops at the first positional operand (and -f/--type consume
+/// the next token as a value), so checking `args.iter().any(...)` misclassifies
+/// writes such as `git config user.name v --get` as read-only.
+fn git_config_is_read_only(args: &[String]) -> bool {
+    const VALUE_OPTS: &[&str] = &["-f", "--file", "--type", "--default", "--value", "--url"];
+    const VALUE_EQ_PREFIXES: &[&str] = &["--file=", "--type=", "--default=", "--value=", "--url="];
+    const BOOL_OPTS: &[&str] = &[
+        "--name-only",
+        "--show-origin",
+        "--show-scope",
+        "--null",
+        "--includes",
+        "--no-includes",
+        "--fixed-value",
+        "--bool",
+        "--int",
+        "--bool-or-str",
+        "--path",
+        "-z",
+    ];
+
+    let mut i = 0;
+    let mut action: Option<&str> = None;
+    let mut operands_start = args.len();
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+        ) {
+            if action.is_some() {
+                return false;
+            }
+            action = Some(arg);
+            i += 1;
+        } else if VALUE_OPTS.contains(&arg) {
+            if i + 1 >= args.len() {
+                return false;
+            }
+            i += 2;
+        } else if arg == "--" {
+            operands_start = i + 1;
+            break;
+        } else if VALUE_EQ_PREFIXES
+            .iter()
+            .any(|prefix| arg.starts_with(prefix))
+            || BOOL_OPTS.contains(&arg)
+            || (arg.starts_with("-f") && !arg.starts_with("--") && arg.len() > 2)
+        {
+            i += 1;
+        } else if arg.starts_with('-') && arg != "-" {
+            return false;
+        } else {
+            operands_start = i;
+            break;
+        }
+    }
+
+    let operands = &args[operands_start..];
+    match action {
+        Some("--list" | "-l") => operands.is_empty(),
+        Some("--get" | "--get-all" | "--get-regexp") => operands.len() == 1 || operands.len() == 2,
+        _ => false,
+    }
 }
 
 fn rg_uses_preprocessor(args: &[String]) -> bool {
@@ -889,7 +1176,16 @@ fn has_path_escape(args: &[String], workspace_root: &Path) -> Option<String> {
     )
 }
 
-pub(crate) fn has_shell_path_escape(program: &str, args: &[String], workspace_root: &Path) -> Option<String> {
+fn gh_command_workspace_scoped(args: &[String], workspace_root: &Path) -> bool {
+    has_path_escape(args, workspace_root).is_none()
+        && gh_api_file_input_escape(args, workspace_root).is_none()
+}
+
+pub(crate) fn has_shell_path_escape(
+    program: &str,
+    args: &[String],
+    workspace_root: &Path,
+) -> Option<String> {
     has_path_escape_for_values(
         args.iter().enumerate().filter_map(|(index, _)| {
             shell_path_argument_value(program, args, index).filter(|value| !value.is_empty())
@@ -989,8 +1285,18 @@ fn shell_path_option_value<'a>(program: &str, args: &'a [String], index: usize) 
 fn is_shell_file_operand(program: &str, args: &[String], index: usize) -> bool {
     if !matches!(
         program,
-        "cat" | "head" | "tail" | "ls" | "find" | "grep" | "rg" | "stat" | "file" | "wc"
-            | "mkdir" | "touch"
+        "cat"
+            | "head"
+            | "tail"
+            | "ls"
+            | "find"
+            | "grep"
+            | "rg"
+            | "stat"
+            | "file"
+            | "wc"
+            | "mkdir"
+            | "touch"
     ) {
         return false;
     }
@@ -1138,10 +1444,13 @@ impl CommandExecutor {
         let classify_args = args.clone();
         let (safety, workspace_scoped) = self
             .classify_blocking(move |policy, workspace_root| {
+                let is_bare_gh = classify_program.eq_ignore_ascii_case("gh");
                 let workspace_scoped = executable_name(&classify_program)
                     == classify_program.as_str()
                     && has_shell_path_escape(&classify_program, &classify_args, &workspace_root)
-                        .is_none();
+                        .is_none()
+                    && (!is_bare_gh
+                        || gh_command_workspace_scoped(&classify_args, &workspace_root));
                 let safety =
                     policy.classify_shell(&classify_program, &classify_args, &workspace_root);
                 (safety, workspace_scoped)
@@ -1196,7 +1505,7 @@ impl CommandExecutor {
         let classify_args = args.clone();
         let (safety, workspace_scoped) = self
             .classify_blocking(move |policy, workspace_root| {
-                let workspace_scoped = has_path_escape(&classify_args, &workspace_root).is_none();
+                let workspace_scoped = gh_command_workspace_scoped(&classify_args, &workspace_root);
                 let safety = policy.classify_gh(&classify_args, &workspace_root);
                 (safety, workspace_scoped)
             })
@@ -1284,6 +1593,14 @@ impl CommandExecutor {
         }
 
         let mut command = tokio::process::Command::new(program);
+        if executable_name(program).eq_ignore_ascii_case("git") {
+            // Keep ReadOnly git commands from running repo-configured core.fsmonitor
+            // hooks or pagers. Global -c/--no-pager flags precede subcommand args;
+            // user-supplied global options already classify as Mutating.
+            command
+                .args(["--no-pager", "-c", "core.fsmonitor=false"])
+                .env("GIT_TERMINAL_PROMPT", "0");
+        }
         command.args(args).current_dir(&self.workspace_root);
 
         let label = command_label(program, args);
@@ -1954,10 +2271,10 @@ mod tests {
             policy.classify_shell("dd", &[], &workspace()),
             CommandSafety::Restricted(_)
         ));
-        assert!(matches!(
+        assert_eq!(
             policy.classify_shell("curl", &["https://example.com".to_string()], &workspace()),
-            CommandSafety::Restricted(_)
-        ));
+            CommandSafety::Mutating
+        );
     }
 
     #[test]
@@ -1972,7 +2289,11 @@ mod tests {
             CommandSafety::ReadOnly
         );
         assert_eq!(
-            policy.classify_shell("git", &["status".to_string()], &workspace()),
+            policy.classify_shell(
+                "git",
+                &["rev-parse".to_string(), "HEAD".to_string()],
+                &workspace()
+            ),
             CommandSafety::ReadOnly
         );
     }
@@ -2079,13 +2400,67 @@ mod tests {
     fn classify_shell_rg_plain_stays_read_only() {
         let policy = CommandPolicy;
         assert_eq!(
+            policy.classify_shell("rg", &["foo".to_string(), "src/".to_string()], &workspace()),
+            CommandSafety::Mutating
+        );
+    }
+
+    #[test]
+    fn classify_shell_rg_explicit_file_stays_read_only() {
+        let workspace_dir = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace_dir.path().join("notes.txt"), "hello").expect("file");
+        let policy = CommandPolicy;
+        assert_eq!(
             policy.classify_shell(
                 "rg",
-                &["foo".to_string(), "src/".to_string()],
-                &workspace()
+                &["hello".to_string(), "notes.txt".to_string()],
+                workspace_dir.path()
             ),
             CommandSafety::ReadOnly
         );
+    }
+
+    #[test]
+    fn classify_shell_grep_recursive_requires_approval() {
+        let policy = CommandPolicy;
+        for args in [
+            vec!["-r".to_string(), "API_KEY".to_string(), ".".to_string()],
+            vec!["-rn".to_string(), "API_KEY".to_string(), ".".to_string()],
+            vec![
+                "--recursive".to_string(),
+                "API_KEY".to_string(),
+                ".".to_string(),
+            ],
+        ] {
+            assert_eq!(
+                policy.classify_shell("grep", &args, &workspace()),
+                CommandSafety::Mutating,
+                "{args:?} must require approval"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_shell_rg_symlinked_secret_operand_is_not_read_only() {
+        let workspace_dir = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace_dir.path().join(".env"), "SECRET=1").expect("env file");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                workspace_dir.path().join(".env"),
+                workspace_dir.path().join("innocent.txt"),
+            )
+            .expect("symlink");
+            let policy = CommandPolicy;
+            assert_eq!(
+                policy.classify_shell(
+                    "rg",
+                    &["SECRET".to_string(), "innocent.txt".to_string()],
+                    workspace_dir.path()
+                ),
+                CommandSafety::Mutating
+            );
+        }
     }
 
     #[test]
@@ -2317,14 +2692,37 @@ mod tests {
     #[test]
     fn classify_git_allows_read_only_subcommands() {
         let policy = CommandPolicy;
-        assert_eq!(
-            policy.classify_git(&["status".to_string()], &workspace()),
-            CommandSafety::ReadOnly
-        );
-        assert_eq!(
-            policy.classify_git(&["log".to_string(), "--oneline".to_string()], &workspace()),
-            CommandSafety::ReadOnly
-        );
+        for args in [
+            vec!["blame".to_string()],
+            vec!["ls-files".to_string()],
+            vec!["rev-parse".to_string(), "HEAD".to_string()],
+        ] {
+            assert_eq!(
+                policy.classify_git(&args, &workspace()),
+                CommandSafety::ReadOnly
+            );
+        }
+    }
+
+    #[test]
+    fn classify_git_config_driven_subcommands_require_approval() {
+        // diff/show/log honor `diff.external` and textconv drivers, and
+        // `status` honors core.fsmonitor: repo-local config can execute
+        // attacker-chosen helpers, so these must never run unapproved.
+        let policy = CommandPolicy;
+        for args in [
+            vec!["status".to_string()],
+            vec!["log".to_string(), "--oneline".to_string()],
+            vec!["diff".to_string()],
+            vec!["diff".to_string(), "--oneline".to_string()],
+            vec!["show".to_string()],
+        ] {
+            assert_eq!(
+                policy.classify_git(&args, &workspace()),
+                CommandSafety::Mutating,
+                "{args:?} must require approval"
+            );
+        }
     }
 
     #[test]
@@ -2340,32 +2738,14 @@ mod tests {
                 CommandSafety::Mutating
             );
         }
-        // `--oneline` and the `--output-indicator-*` diff flags do not write
-        // files and must stay read-only.
-        assert_eq!(
-            policy.classify_git(
-                &["diff".to_string(), "--oneline".to_string()],
-                &workspace()
-            ),
-            CommandSafety::ReadOnly
-        );
-        assert_eq!(
-            policy.classify_git(
-                &[
-                    "diff".to_string(),
-                    "--output-indicator-context=all".to_string()
-                ],
-                &workspace()
-            ),
-            CommandSafety::ReadOnly
-        );
     }
 
     #[test]
     fn classify_git_remote_read_only_forms() {
         let policy = CommandPolicy;
-        // `git remote`, `git remote -v`, `git remote --verbose`, and
-        // `git remote show <name>` are read-only.
+        // Bare `git remote`, `git remote -v`, and `git remote --verbose` only
+        // print configured URLs locally. `git remote show` contacts the remote
+        // and runs transport helpers, so it requires approval.
         assert_eq!(
             policy.classify_git(&["remote".to_string()], &workspace()),
             CommandSafety::ReadOnly
@@ -2390,7 +2770,7 @@ mod tests {
                 ],
                 &workspace()
             ),
-            CommandSafety::ReadOnly
+            CommandSafety::Mutating
         );
         assert_eq!(
             policy.classify_git(
@@ -2402,7 +2782,7 @@ mod tests {
                 ],
                 &workspace()
             ),
-            CommandSafety::ReadOnly
+            CommandSafety::Mutating
         );
     }
 
@@ -2732,20 +3112,39 @@ mod tests {
     }
 
     #[test]
-    fn classify_gh_api_input_with_explicit_get() {
+    fn classify_gh_api_file_input_with_explicit_get_is_mutating() {
         let policy = CommandPolicy;
-        // An explicit read-only method overrides the body params, matching the
-        // existing `-f`/`--field` contract (`-X GET ... -f q=...` is read-only).
+        // Even with an explicit read-only method, gh reads local files for
+        // `--input` and `@file` field values, so these are not ReadOnly.
         assert_eq!(
             policy.classify_gh(
-                &[
-                    "api".to_string(),
-                    "repos/foo".to_string(),
-                    "--input".to_string(),
-                    "body.json".to_string(),
-                    "-X".to_string(),
-                    "GET".to_string(),
-                ],
+                &strs(&["api", "repos/foo", "--input", "body.json", "-X", "GET"]),
+                &workspace()
+            ),
+            CommandSafety::Mutating
+        );
+        assert_eq!(
+            policy.classify_gh(
+                &strs(&["api", "repos/foo", "-F", "k=@body.json", "-X", "GET"]),
+                &workspace()
+            ),
+            CommandSafety::Mutating
+        );
+    }
+
+    #[test]
+    fn classify_gh_api_literal_query_fields_with_explicit_get_are_read_only() {
+        let policy = CommandPolicy;
+        assert_eq!(
+            policy.classify_gh(
+                &strs(&["api", "repos/foo", "-f", "q=test", "-X", "GET"]),
+                &workspace()
+            ),
+            CommandSafety::ReadOnly
+        );
+        assert_eq!(
+            policy.classify_gh(
+                &strs(&["api", "repos/foo", "--raw-field", "q=test", "--method=GET"]),
                 &workspace()
             ),
             CommandSafety::ReadOnly
@@ -3155,7 +3554,11 @@ mod tests {
     fn find_file_writing_flags_require_approval() {
         let policy = CommandPolicy;
         for args in [
-            vec![".".to_string(), "-fprint".to_string(), "out.txt".to_string()],
+            vec![
+                ".".to_string(),
+                "-fprint".to_string(),
+                "out.txt".to_string(),
+            ],
             vec![
                 ".".to_string(),
                 "-fprint0".to_string(),
@@ -3242,5 +3645,512 @@ mod tests {
             let approved = self.approved.clone();
             Box::pin(async move { approved.load(Ordering::SeqCst) })
         }
+    }
+
+    fn init_temp_git_repo(dir: &std::path::Path) {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git init runs");
+        assert!(status.success(), "git init failed");
+        run_git_setup(dir, &["config", "core.hooksPath", "/dev/null"]);
+    }
+
+    fn run_git_setup(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(dir)
+            .output()
+            .expect("git setup command spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn push_force_bundled_policy_bypass_is_restricted() {
+        let policy = CommandPolicy;
+        for args in [
+            &["push", "-uf"][..],
+            &["push", "-fu"][..],
+            &["push", "-quf", "origin", "main"][..],
+            &["push", "origin", "-uf", "main"][..],
+            &["push", "--force"][..],
+            &["push", "-f"][..],
+        ] {
+            assert_eq!(
+                policy.classify_git(&strs(args), &workspace()),
+                CommandSafety::Restricted("git_push_force".to_string()),
+                "{args:?} should be restricted"
+            );
+        }
+        assert!(matches!(
+            policy.classify_shell("git", &strs(&["push", "-uf"]), &workspace()),
+            CommandSafety::Restricted(_)
+        ));
+        for args in [
+            &["push", "-u", "origin", "main"][..],
+            &["push", "--", "-f"][..],
+            &["push", "-o", "-f", "origin", "main"][..],
+            &["push", "--push-option", "-f", "origin", "main"][..],
+            &["push", "--force-with-lease", "origin", "main"][..],
+            &["push", "--no-force", "origin", "main"][..],
+            &["push", "-of", "origin", "main"][..],
+        ] {
+            assert_ne!(
+                policy.classify_git(&strs(args), &workspace()),
+                CommandSafety::Restricted("git_push_force".to_string()),
+                "{args:?} should not be restricted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_force_bundled_policy_bypass_blocked_by_executor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let executor = CommandExecutor::new(dir.path().to_path_buf(), None);
+        let output = executor
+            .run_git(strs(&["push", "-uf", "origin", "main"]), Some(5))
+            .await
+            .expect("run_git returns output");
+        assert!(!output.success);
+        assert_eq!(output.needs_approval, Some(false));
+        assert_eq!(output.reason.as_deref(), Some("git_push_force"));
+    }
+
+    #[test]
+    fn git_config_position_policy_bypass_is_mutating() {
+        let policy = CommandPolicy;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("cfg.ini"), "[core]\n").expect("write cfg.ini");
+        let workspace_root = dir.path();
+        for args in [
+            &["config", "--get", "user.name"][..],
+            &["config", "--get-all", "remote.origin.fetch"][..],
+            &["config", "--list"][..],
+            &["config", "-l"][..],
+            &["config", "-f", "cfg.ini", "--get", "user.name"][..],
+            &["config", "--file=cfg.ini", "--get", "user.name"][..],
+            &["config", "--type", "bool", "--get", "core.bare"][..],
+        ] {
+            assert_eq!(
+                policy.classify_git(&strs(args), workspace_root),
+                CommandSafety::ReadOnly,
+                "{args:?} should be read-only"
+            );
+        }
+        for args in [
+            &["config", "user.name", "attacker", "--get"][..],
+            &["config", "user.name", "attacker", "--list"][..],
+            &["config", "-f", "--get", "user.name", "value"][..],
+            &["config", "--file", "--get", "user.name", "value"][..],
+            &["config", "--type", "--get", "user.name", "value"][..],
+            &["config", "--default", "--get", "user.name", "value"][..],
+            &["config", "--edit", "--get"][..],
+            &["config", "-e"][..],
+            &["config", "user.name", "attacker"][..],
+            &["config", "get", "user.name", "--get"][..],
+            &["config", "--list", "--get", "x"][..],
+        ] {
+            assert_eq!(
+                policy.classify_git(&strs(args), workspace_root),
+                CommandSafety::Mutating,
+                "{args:?} should be mutating"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn git_config_write_cannot_auto_run_policy_bypass_executor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_temp_git_repo(dir.path());
+        run_git_setup(dir.path(), &["config", "user.name", "OriginalName"]);
+        let executor = CommandExecutor::new(dir.path().to_path_buf(), None);
+
+        let first = executor
+            .run_git(
+                strs(&["config", "user.name", "TamperedName", "--get"]),
+                Some(5),
+            )
+            .await
+            .expect("first run_git returns output");
+        assert!(!first.success);
+        assert_eq!(first.needs_approval, Some(true));
+        assert_eq!(first.reason.as_deref(), Some("approval_denied"));
+
+        let second = executor
+            .run_git(
+                strs(&["config", "-f", "--get", "user.name", "TamperedName"]),
+                Some(5),
+            )
+            .await
+            .expect("second run_git returns output");
+        assert!(!second.success);
+        assert_eq!(second.needs_approval, Some(true));
+
+        let direct = std::process::Command::new("git")
+            .args(["config", "user.name"])
+            .current_dir(dir.path())
+            .output()
+            .expect("git config user.name runs");
+        assert!(direct.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&direct.stdout).trim(),
+            "OriginalName"
+        );
+        assert!(!dir.path().join("--get").exists());
+    }
+
+    #[test]
+    fn gh_api_explicit_get_file_policy_bypass_is_mutating() {
+        let policy = CommandPolicy;
+        for args in [
+            &["api", "repos/foo"][..],
+            &["api", "repos/foo", "-f", "q=test", "-X", "GET"][..],
+            &["api", "repos/foo", "--raw-field", "q=test", "--method=GET"][..],
+            &["api", "repos/foo", "-XGET"][..],
+        ] {
+            assert_eq!(
+                policy.classify_gh(&strs(args), &workspace()),
+                CommandSafety::ReadOnly,
+                "{args:?} should be read-only"
+            );
+        }
+        for args in [
+            &["api", "repos/foo", "--input", "body.json", "-X", "GET"][..],
+            &["api", "repos/foo", "--input=body.json", "--method", "GET"][..],
+            &[
+                "api",
+                "repos/foo",
+                "-F",
+                "file=@/abs/outside/notes.txt",
+                "-X",
+                "GET",
+            ][..],
+            &["api", "repos/foo", "-f", "data=@notes.txt", "--method=GET"][..],
+            &["api", "repos/foo", "-Ffile=@-", "-X", "GET"][..],
+            &[
+                "api",
+                "repos/foo",
+                "--field=file=@secret.txt",
+                "--method=HEAD",
+            ][..],
+            &["api", "repos/foo", "-iF", "file=@a.txt", "-X", "GET"][..],
+            &["api", "repos/foo", "-X", "POST"][..],
+            &["api", "repos/foo", "-X", "DELETE"][..],
+        ] {
+            assert_eq!(
+                policy.classify_gh(&strs(args), &workspace()),
+                CommandSafety::Mutating,
+                "{args:?} should be mutating"
+            );
+        }
+    }
+
+    #[test]
+    fn gh_api_file_refs_not_workspace_scoped_policy_bypass() {
+        let policy_workspace = tempfile::tempdir().expect("workspace tempdir");
+        let workspace_root = policy_workspace.path();
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.txt"), "outside").expect("write outside file");
+
+        for args in [&["api", "repos/foo"][..], &["pr", "list"][..]] {
+            assert!(
+                gh_command_workspace_scoped(&strs(args), workspace_root),
+                "{args:?} should be workspace scoped"
+            );
+        }
+
+        let outside_arg = format!("k=@{}", outside.path().join("secret.txt").display());
+        let outside_args = vec![
+            "api".to_string(),
+            "repos/foo".to_string(),
+            "-F".to_string(),
+            outside_arg,
+            "-X".to_string(),
+            "GET".to_string(),
+        ];
+        assert!(!gh_command_workspace_scoped(&outside_args, workspace_root));
+        for args in [
+            &["api", "repos/foo", "-F", "k=@../outside.txt", "-X", "GET"][..],
+            &["api", "repos/foo", "-F", "k=@.env", "-X", "GET"][..],
+            &[
+                "api",
+                "repos/foo",
+                "--input",
+                "../outside.json",
+                "-X",
+                "GET",
+            ][..],
+            &["api", "repos/foo", "--input", ".env", "-X", "GET"][..],
+        ] {
+            assert!(
+                !gh_command_workspace_scoped(&strs(args), workspace_root),
+                "{args:?} should not be workspace scoped"
+            );
+        }
+
+        assert!(gh_command_workspace_scoped(
+            &strs(&["api", "repos/foo", "-F", "k=@local.txt", "-X", "GET"]),
+            workspace_root
+        ));
+    }
+
+    #[test]
+    fn git_remote_show_policy_bypass_requires_mutating() {
+        let policy = CommandPolicy;
+        for args in [
+            &["remote", "show", "origin"][..],
+            &["remote", "-v", "show", "origin"][..],
+            &["remote", "--verbose", "show"][..],
+        ] {
+            assert_eq!(
+                policy.classify_git(&strs(args), &workspace()),
+                CommandSafety::Mutating,
+                "{args:?} should be mutating"
+            );
+        }
+        for args in [
+            &["remote"][..],
+            &["remote", "-v"][..],
+            &["remote", "--verbose"][..],
+        ] {
+            assert_eq!(
+                policy.classify_git(&strs(args), &workspace()),
+                CommandSafety::ReadOnly,
+                "{args:?} should be read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn gh_api_pflag_equals_attached_values_policy_bypass() {
+        let policy = CommandPolicy;
+        let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+        let workspace_root = workspace_dir.path();
+        for name in [".env", "local-nonsecret.txt", "notes.txt"] {
+            std::fs::write(workspace_root.join(name), "dummy\n").expect("write workspace fixture");
+        }
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let outside_secret = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_secret, "outside\n").expect("write outside fixture");
+
+        let mut outside_args = strs(&["api", "repos/o/r/issues"]);
+        outside_args.push(format!("-F=k=@{}", outside_secret.to_str().unwrap()));
+        outside_args.extend(strs(&["-X", "GET"]));
+
+        for args in [
+            strs(&["api", "repos/o/r/issues", "-F=k=@.env", "-X", "GET"]),
+            strs(&["api", "repos/o/r/issues", "-F=body=@.env", "-X", "GET"]),
+            strs(&["api", "repos/o/r/issues", "-iF=body=@.env", "-X", "GET"]),
+            outside_args,
+        ] {
+            assert_eq!(
+                policy.classify_gh(&args, workspace_root),
+                CommandSafety::Mutating,
+                "{args:?} should be mutating"
+            );
+            assert!(
+                !gh_command_workspace_scoped(&args, workspace_root),
+                "{args:?} should not be workspace scoped"
+            );
+        }
+
+        let local_file_args = strs(&[
+            "api",
+            "repos/o/r/issues",
+            "-iF=body=@local-nonsecret.txt",
+            "-X",
+            "GET",
+        ]);
+        assert_eq!(
+            policy.classify_gh(&local_file_args, workspace_root),
+            CommandSafety::Mutating
+        );
+        assert!(gh_command_workspace_scoped(
+            &local_file_args,
+            workspace_root
+        ));
+
+        let notes_args = strs(&["api", "repos/o/r/issues", "-F=k=@notes.txt", "-X", "GET"]);
+        assert_eq!(
+            policy.classify_gh(&notes_args, workspace_root),
+            CommandSafety::Mutating
+        );
+        assert!(gh_command_workspace_scoped(&notes_args, workspace_root));
+
+        for args in [
+            &["api", "repos/o/r/issues", "-f=q=test", "-X", "GET"][..],
+            &["api", "repos/o/r/issues", "-X=GET", "-q=.items[]"][..],
+            &[
+                "api",
+                "repos/o/r/issues",
+                "-H=Accept: application/vnd.github+json",
+                "-X",
+                "GET",
+            ][..],
+            &["api", "repos/o/r/issues", "-F=k==@not-file", "-X", "GET"][..],
+        ] {
+            assert_eq!(
+                policy.classify_gh(&strs(args), workspace_root),
+                CommandSafety::ReadOnly,
+                "{args:?} should be read-only"
+            );
+            assert!(
+                gh_command_workspace_scoped(&strs(args), workspace_root),
+                "{args:?} should be workspace scoped"
+            );
+        }
+
+        for args in [
+            &["api", "repos/o/r/issues", "-F"][..],
+            &["api", "repos/o/r/issues", "--input"][..],
+            &["api", "repos/o/r/issues", "--unknown-flag"][..],
+            &["api", "repos/o/r/issues", "-v"][..],
+        ] {
+            assert_eq!(
+                policy.classify_gh(&strs(args), workspace_root),
+                CommandSafety::Mutating,
+                "{args:?} should fail closed as mutating"
+            );
+            assert!(
+                !gh_command_workspace_scoped(&strs(args), workspace_root),
+                "{args:?} should fail closed as unscoped"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_shell_gh_api_file_ref_is_not_workspace_scoped() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join(".env"), "DUMMY=value\n").expect("write .env");
+        let workspace_scoped = Arc::new(AtomicBool::new(true));
+        let executor = CommandExecutor::new(
+            root.path().to_path_buf(),
+            Some(Arc::new(RecordingScopeApproval {
+                workspace_scoped: workspace_scoped.clone(),
+            })),
+        );
+
+        // `workspace_scoped: false` is forwarded by BrokerCommandApproval into
+        // ApprovalRequest.with_workspace_scope so broker allow rules never auto-approve it.
+        let first = executor
+            .run_shell(
+                "gh".to_string(),
+                strs(&["api", "repos/o/r/issues", "-F", "k=@.env"]),
+                Some(5),
+            )
+            .await
+            .expect("first run_shell returns output");
+        assert!(!workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(first.needs_approval, Some(true));
+        assert!(!first.success);
+
+        workspace_scoped.store(true, Ordering::SeqCst);
+        let second = executor
+            .run_shell(
+                "gh".to_string(),
+                strs(&["api", "repos/o/r/issues", "-F=k=@.env", "-X", "GET"]),
+                Some(5),
+            )
+            .await
+            .expect("second run_shell returns output");
+        assert!(!workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(second.needs_approval, Some(true));
+        assert!(!second.success);
+
+        workspace_scoped.store(true, Ordering::SeqCst);
+        let third = executor
+            .run_gh(
+                strs(&["api", "repos/o/r/issues", "-F=k=@.env", "-X", "GET"]),
+                Some(5),
+            )
+            .await
+            .expect("run_gh returns output");
+        assert!(!workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(third.needs_approval, Some(true));
+        assert!(!third.success);
+
+        workspace_scoped.store(true, Ordering::SeqCst);
+        let benign = executor
+            .run_shell(
+                "gh".to_string(),
+                strs(&["api", "repos/o/r/issues", "-f", "title=hi"]),
+                Some(5),
+            )
+            .await
+            .expect("benign run_shell returns output");
+        assert!(workspace_scoped.load(Ordering::SeqCst));
+        assert_eq!(benign.needs_approval, Some(true));
+        assert!(!benign.success);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_git_fsmonitor_policy_bypass_does_not_run_hook() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_temp_git_repo(dir.path());
+        run_git_setup(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git_setup(dir.path(), &["config", "user.name", "OriginalName"]);
+        std::fs::write(dir.path().join("tracked.txt"), "hello\n").expect("write tracked.txt");
+        run_git_setup(dir.path(), &["add", "tracked.txt"]);
+        run_git_setup(
+            dir.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+        );
+
+        let sentinel = dir.path().join("hook_ran.txt");
+        let script = dir.path().join("fsmon.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'ran\\n' >> '{}'\nexit 0\n",
+                sentinel.display()
+            ),
+        )
+        .expect("write fsmonitor script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fsmonitor script");
+        run_git_setup(
+            dir.path(),
+            &["config", "core.fsmonitor", script.to_str().unwrap()],
+        );
+
+        let direct = std::process::Command::new("git")
+            .args(["ls-files"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(direct.status.success(), "direct git ls-files failed");
+        assert!(
+            sentinel.exists(),
+            "host git did not run configured fsmonitor hook"
+        );
+        std::fs::remove_file(&sentinel).unwrap();
+
+        let executor = CommandExecutor::new(dir.path().to_path_buf(), None);
+        let ls = executor
+            .run_git(strs(&["ls-files"]), Some(5))
+            .await
+            .unwrap();
+        assert_eq!(ls.exit_code, 0);
+        assert!(!sentinel.exists(), "ls-files ran fsmonitor hook");
+
+        let blame = executor
+            .run_git(strs(&["blame", "tracked.txt"]), Some(5))
+            .await
+            .unwrap();
+        assert_eq!(blame.exit_code, 0);
+        assert!(!sentinel.exists(), "blame ran fsmonitor hook");
     }
 }

@@ -3,14 +3,16 @@
 use std::sync::Arc;
 
 mod acp;
-mod app_config;
+mod agent_runtime;
 mod agents;
+mod app_config;
 pub mod approval_broker;
 mod bounty;
+mod browser;
+mod browser_profile;
 mod conversation;
 mod copilot_models;
 mod credential_failure;
-mod agent_runtime;
 mod git_context;
 mod grok_oauth;
 mod harness_plan;
@@ -48,6 +50,9 @@ mod workspace_tools;
 mod model_fetch;
 
 #[cfg(test)]
+mod ipc_tests;
+
+#[cfg(test)]
 mod model_fetch {
     use crate::models::{ModelInfoWithFreshness, ModelRegistry};
 
@@ -78,14 +83,15 @@ use models::{ModelInfo, ModelRegistry};
 use oauth::OauthChallenge;
 use serde::Serialize;
 use session_store::{
-    ArchiveMaintenanceResult, ArchivePolicy, ArchiveStats, ArchivedSessionRecord, SessionDetail,
-    SessionRecord, SessionStore, SessionStoreState,
+    ArchiveMaintenanceResult, ArchivePolicy, ArchiveSessionsBatchResult, ArchiveStats,
+    ArchivedSessionRecord, DeleteArchivedSessionsBatchResult, RestoreArchivedSessionsBatchResult,
+    SessionBatchFailure, SessionDetail, SessionRecord, SessionStore, SessionStoreState,
 };
 use shell_tools::{CommandApproval, CommandApprovalFuture, CommandApprovalRequest};
 use skills::SkillSummary;
 use std::sync::LazyLock;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -130,73 +136,193 @@ pub struct ApprovalBrokerState {
     inner: Mutex<Option<Arc<ApprovalBroker>>>,
 }
 
-/// Tauri-managed state holding the in-flight streaming turn abort handles keyed
-/// by session id. Used by `cancel_streaming` to abort a runaway or user-stopped
-/// turn. A run that completes cleanly removes its own handle.
+/// A Session stays busy from registration through its last turn's persistence.
 pub struct StreamingRunHandles {
-    inner: Mutex<HashMap<String, (String, futures::future::AbortHandle)>>,
+    inner: Mutex<StreamingRunRegistry>,
+}
+
+struct StreamingRunRegistry {
+    by_session: HashMap<String, VecDeque<Arc<StreamingRun>>>,
+    by_run: HashMap<String, RunCancel>,
+    // A cancel can arrive before its invoke has registered. Run ids are
+    // UUIDs, so never-claimed tombstones are negligible and need no expiry;
+    // registration consumes one.
+    tombstones: HashSet<String>,
+}
+
+#[cfg(test)]
+impl StreamingRunRegistry {
+    fn is_empty(&self) -> bool {
+        self.by_session.is_empty() && self.by_run.is_empty()
+    }
+
+    fn contains_key(&self, session_id: &str) -> bool {
+        self.by_session.contains_key(session_id)
+    }
+}
+
+struct StreamingRun {
+    abort: futures::future::AbortHandle,
+    ready: tokio::sync::Notify,
+}
+
+struct RunCancel {
+    abort: futures::future::AbortHandle,
+    session_id: Option<String>,
+}
+
+struct RunRegistration<'a> {
+    registry: &'a StreamingRunHandles,
+    run_id: String,
+    // None means sessionless: no FIFO entry and no mutation-exclusion key.
+    session_id: Option<String>,
+    run: Arc<StreamingRun>,
+}
+
+impl Drop for RunRegistration<'_> {
+    fn drop(&mut self) {
+        let mut handles = self.registry.lock();
+        handles.by_run.remove(&self.run_id);
+        let Some(session_id) = &self.session_id else {
+            return;
+        };
+        let queue = handles
+            .by_session
+            .get_mut(session_id)
+            .expect("registered session");
+        let index = queue
+            .iter()
+            .position(|run| Arc::ptr_eq(run, &self.run))
+            .expect("registered turn");
+        queue.remove(index);
+        if queue.is_empty() {
+            handles.by_session.remove(session_id);
+        } else if index == 0 {
+            queue[0].ready.notify_one();
+        }
+    }
 }
 
 impl StreamingRunHandles {
     fn new() -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(StreamingRunRegistry {
+                by_session: HashMap::new(),
+                by_run: HashMap::new(),
+                tombstones: HashSet::new(),
+            }),
         }
     }
 
-    /// Insert an abort handle for the given session id, replacing any prior
-    /// handle (which is aborted to avoid orphan tasks).
-    fn insert(&self, session_id: &str, run_id: &str, handle: futures::future::AbortHandle) {
-        if let Some((_, prev)) = self
-            .inner
-            .lock()
-            .expect("streaming handles poisoned")
-            .insert(session_id.to_string(), (run_id.to_string(), handle))
-        {
-            prev.abort();
+    // Recover a poisoned lock like the neighboring ACP registry does: the
+    // registry itself is only mutated in short non-panicking critical
+    // sections, so the map stays consistent even if a mutation closure
+    // panicked while holding it. Panicking here instead would turn a
+    // RAII drop during unwinding into a process abort.
+    fn lock(&self) -> std::sync::MutexGuard<'_, StreamingRunRegistry> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn register<'a>(
+        &'a self,
+        session_id: Option<&str>,
+        run_id: &str,
+        abort: futures::future::AbortHandle,
+    ) -> RunRegistration<'a> {
+        let session_key = session_id.map(str::to_owned);
+        let run = Arc::new(StreamingRun {
+            abort,
+            ready: tokio::sync::Notify::new(),
+        });
+        let mut handles = self.lock();
+        if let Some(sid) = session_id {
+            let queue = handles.by_session.entry(sid.to_owned()).or_default();
+            if let Some(previous) = queue.back() {
+                previous.abort.abort();
+            } else {
+                run.ready.notify_one();
+            }
+            queue.push_back(Arc::clone(&run));
+        } else {
+            // Sessionless turns have no FIFO or mutation-exclusion key; their
+            // registration exists only so cancel_run can target them.
+            run.ready.notify_one();
+        }
+        handles.by_run.insert(
+            run_id.to_owned(),
+            RunCancel {
+                abort: run.abort.clone(),
+                session_id: session_key.clone(),
+            },
+        );
+        if handles.tombstones.remove(run_id) {
+            run.abort.abort();
+        }
+        RunRegistration {
+            registry: self,
+            run_id: run_id.to_owned(),
+            session_id: session_key,
+            run,
         }
     }
 
-    /// Remove and abort the handle for the given session id. Idempotent: returns
-    /// silently if no handle is registered.
     fn cancel(&self, session_id: &str) {
-        if let Some((_, handle)) = self
-            .inner
-            .lock()
-            .expect("streaming handles poisoned")
-            .remove(session_id)
-        {
-            handle.abort();
-        }
-    }
-
-    /// Remove the handle only if it still belongs to the completing run.
-    fn remove_if_run_matches(&self, session_id: &str, run_id: &str) {
-        let mut handles = self.inner.lock().expect("streaming handles poisoned");
-        if handles
+        let handles = self.lock();
+        if let Some(run) = handles
+            .by_session
             .get(session_id)
-            .is_some_and(|(stored_run_id, _)| stored_run_id == run_id)
+            .and_then(|queue| queue.back())
         {
-            handles.remove(session_id);
+            run.abort.abort();
         }
     }
 
-    /// Refuse if any of `session_ids` has an in-flight turn; otherwise run
-    /// `mutate` while holding the handle lock.
+    fn cancel_run(&self, run_id: &str) {
+        let mut handles = self.lock();
+        if let Some(cancel) = handles.by_run.get(run_id) {
+            if let Some(session_id) = &cancel.session_id {
+                debug_assert!(handles.by_session.contains_key(session_id));
+            }
+            cancel.abort.abort();
+        } else {
+            handles.tombstones.insert(run_id.to_owned());
+        }
+    }
+
+    async fn run_turn<T>(
+        &self,
+        session_id: Option<&str>,
+        run_id: &str,
+        turn: impl std::future::Future<Output = T>,
+        on_cancel: impl FnOnce() -> T,
+    ) -> T {
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        let guard = self.register(session_id, run_id, abort);
+        // Even a cancelled successor must record its stop after its predecessor.
+        guard.run.ready.notified().await;
+        let result = futures::future::Abortable::new(turn, registration).await;
+        result.unwrap_or_else(|_| on_cancel())
+    }
+
+    /// Refuse if any of `session_ids` has a pending or settling turn;
+    /// otherwise run `mutate` while holding the handle lock.
     ///
-    /// `complete_streaming` registers a turn's handle before the turn first
-    /// reads its session, so holding the lock across the check and the
-    /// mutation means a turn either registers first (and we refuse) or starts
-    /// after the mutation (and sees the session already gone).
+    /// A session key covers its whole FIFO: from registration, through a
+    /// cancellation signal, until the last turn's cancellation save has
+    /// settled and its registration drops. `complete_streaming` registers a
+    /// turn before the turn first reads its session, so holding the lock
+    /// across the check and the mutation means a turn either registers first
+    /// (and we refuse) or starts after the mutation (and sees the session
+    /// already gone).
     fn mutate_if_idle<'a, T>(
         &self,
         session_ids: impl IntoIterator<Item = &'a str>,
         mutate: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let handles = self.inner.lock().expect("streaming handles poisoned");
+        let handles = self.lock();
         if session_ids
             .into_iter()
-            .any(|session_id| handles.contains_key(session_id))
+            .any(|session_id| handles.by_session.contains_key(session_id))
         {
             return Err(
                 "session has an in-flight turn; cancel it or wait for it to finish".to_string(),
@@ -207,12 +333,12 @@ impl StreamingRunHandles {
         result
     }
 
-    /// Run `mutate` with the ids of sessions that have an in-flight turn,
-    /// holding the handle lock so no new turn registers until it returns. See
-    /// `mutate_if_idle` for why holding the lock closes the race.
+    /// Run `mutate` with the ids of sessions that have a pending or settling
+    /// turn, holding the handle lock so no new turn registers until it
+    /// returns. See `mutate_if_idle` for why holding the lock closes the race.
     fn mutate_excluding_in_flight<T>(&self, mutate: impl FnOnce(&HashSet<String>) -> T) -> T {
-        let handles = self.inner.lock().expect("streaming handles poisoned");
-        let in_flight: HashSet<String> = handles.keys().cloned().collect();
+        let handles = self.lock();
+        let in_flight: HashSet<String> = handles.by_session.keys().cloned().collect();
         let result = mutate(&in_flight);
         drop(handles);
         result
@@ -248,11 +374,11 @@ impl ApprovalBrokerState {
 /// Tauri emitter that forwards broker events to the webview as
 /// `approval-requested` / `approval-resolved`. The broker is intentionally
 /// decoupled from Tauri; this adapter is the only place that knows about it.
-struct TauriApprovalEventEmitter {
-    app: tauri::AppHandle,
+struct TauriApprovalEventEmitter<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
 }
 
-impl ApprovalEventEmitter for TauriApprovalEventEmitter {
+impl<R: tauri::Runtime> ApprovalEventEmitter for TauriApprovalEventEmitter<R> {
     fn emit_requested(&self, request: &ApprovalRequest) {
         if let Err(err) = self
             .app
@@ -458,7 +584,10 @@ fn save_custom_provider_in(
     if remove_key && api_key.as_deref().is_some_and(|key| !key.trim().is_empty()) {
         return Err("Cannot replace and remove the API key at the same time".into());
     }
-    if id.as_deref().is_some_and(|id| !providers::is_custom_provider(id)) {
+    if id
+        .as_deref()
+        .is_some_and(|id| !providers::is_custom_provider(id))
+    {
         return Err("Custom provider not found".into());
     }
     let provider = store
@@ -556,6 +685,25 @@ fn set_provider_visibility(
             .clone()
             .unwrap_or_else(|| "App config store is unavailable".to_string())),
     }
+}
+
+#[tauri::command]
+fn get_model_preferences(
+    app_config: tauri::State<'_, AppConfigState>,
+) -> Result<Option<String>, String> {
+    app_config_store(app_config.inner())?
+        .get_config_value("model_preferences")
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_model_preferences(
+    app_config: tauri::State<'_, AppConfigState>,
+    value: String,
+) -> Result<(), String> {
+    app_config_store(app_config.inner())?
+        .set_config_value("model_preferences", &value)
+        .map_err(|e| e.to_string())
 }
 
 fn app_config_store(app_config: &AppConfigState) -> Result<&AppConfigStore, String> {
@@ -737,7 +885,7 @@ async fn logout_mcp_server_oauth(
     connect_custom_mcp_server(store, mcp_runtime_state.inner(), &id).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_import_mcp_servers(
     app_config: tauri::State<'_, AppConfigState>,
     source_path: String,
@@ -747,7 +895,7 @@ fn preview_import_mcp_servers(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_import_mcp_servers(
     app_config: tauri::State<'_, AppConfigState>,
     request: mcp::McpApplyImportRequest,
@@ -1204,6 +1352,7 @@ struct TauriSessionTurnAdapters<'a> {
     trace_state: &'a TraceState,
     skill_cache: &'a SkillCache,
     agent_cache: &'a AgentCache,
+    on_event: Arc<tauri::ipc::Channel<serde_json::Value>>,
 }
 
 impl session_turn::SessionTurnWorkspace for TauriSessionTurnAdapters<'_> {
@@ -1345,7 +1494,6 @@ impl session_turn::SessionTurnSessions for TauriSessionTurnAdapters<'_> {
             None => Err("session store unavailable".to_string()),
         }
     }
-
 }
 
 impl session_turn::SessionTurnSkills for TauriSessionTurnAdapters<'_> {
@@ -1384,11 +1532,8 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
                     if let (Some(store), Some(sid)) =
                         (&self.session_store_state.store, request.session_id)
                     {
-                        let existing_sid = store
-                            .get_session(sid)
-                            .ok()
-                            .flatten()
-                            .and_then(|detail| {
+                        let existing_sid =
+                            store.get_session(sid).ok().flatten().and_then(|detail| {
                                 detail
                                     .acp_session_id_for_backend(request.provider)
                                     .map(str::to_string)
@@ -1492,7 +1637,7 @@ impl session_turn::SessionTurnEvents for TauriSessionTurnAdapters<'_> {
         }
 
         let ui_event = session_turn::ui_event_payload(event, run_id);
-        let _ = self.app.emit(ui_event.name, ui_event.payload);
+        send_stream_event(&self.on_event, ui_event.name, ui_event.payload);
     }
 
     fn trace_done(
@@ -1540,7 +1685,7 @@ impl session_turn::SessionTurnEvents for TauriSessionTurnAdapters<'_> {
             "response_tokens": response_tokens,
             "tool_calls": tool_calls,
         });
-        let _ = self.app.emit("llm-done", payload);
+        send_stream_event(&self.on_event, "llm-done", payload);
     }
 
     fn emit_error(&self, run_id: &str, error: &LlmError) {
@@ -1550,13 +1695,19 @@ impl session_turn::SessionTurnEvents for TauriSessionTurnAdapters<'_> {
             "code": dto.code,
             "message": dto.message,
         });
-        let _ = self.app.emit("llm-error", payload);
+        send_stream_event(&self.on_event, "llm-error", payload);
     }
 }
 
 impl session_turn::SessionTurnVerification for TauriSessionTurnAdapters<'_> {
     fn schedule_verification(&self, job: session_turn::VerificationJobRequest) {
         let app = self.app.clone();
+        // Register before spawning: worker start and completion order are both arbitrary.
+        let ticket = job
+            .session_id
+            .as_deref()
+            .zip(self.session_store_state.store.as_ref())
+            .map(|(sid, store)| store.begin_verification(sid));
         tauri::async_runtime::spawn(async move {
             let emit_step = |step: subagent::SubagentStep| {
                 let mut ui_event = session_turn::subagent_ui_event_payload(
@@ -1583,22 +1734,13 @@ impl session_turn::SessionTurnVerification for TauriSessionTurnAdapters<'_> {
             )
             .await;
 
-            if let Some(ref sid) = job.session_id {
+            if let Some(ticket) = ticket {
                 let session_store_state = app.state::<SessionStoreState>();
                 if let Some(ref session_store) = session_store_state.store {
-                    let unresolved_notes =
-                        session_store.list_unresolved_notes(sid).unwrap_or_default();
-                    for action in
-                        session_turn::verification_note_actions(&result, &unresolved_notes)
-                    {
-                        match action {
-                            session_turn::VerificationNoteAction::Create { note_type, content } => {
-                                let _ = session_store.create_note(sid, &note_type, &content, None);
-                            }
-                            session_turn::VerificationNoteAction::Resolve { note_id } => {
-                                let _ = session_store.resolve_note(&note_id);
-                            }
-                        }
+                    if let Err(e) = session_store.finish_verification(ticket, |notes| {
+                        session_turn::verification_note_actions(&result, notes)
+                    }) {
+                        tracing::warn!("Failed to update verification notes: {e}");
                     }
                 }
             }
@@ -1614,6 +1756,43 @@ impl session_turn::SessionTurnVerification for TauriSessionTurnAdapters<'_> {
                 }),
             );
         });
+    }
+}
+
+fn llm_cancelled_event(run_id: &str) -> (&'static str, serde_json::Value) {
+    ("llm-cancelled", serde_json::json!({ "runId": run_id }))
+}
+
+// Streaming events travel on the complete_streaming invocation's Channel
+// (ordered, scoped to that invoke) instead of the global event bus. The
+// frontend bridges them into its listener dispatch. App-wide events that
+// outlive an invocation (approvals, verification) still use app.emit.
+fn send_stream_event(
+    channel: &tauri::ipc::Channel<serde_json::Value>,
+    name: &str,
+    payload: serde_json::Value,
+) {
+    let _ = channel.send(serde_json::json!({ "name": name, "payload": payload }));
+}
+
+fn send_cancelled_run(channel: &tauri::ipc::Channel<serde_json::Value>, run_id: &str) {
+    let (event, payload) = llm_cancelled_event(run_id);
+    send_stream_event(channel, event, payload);
+}
+
+/// Persist a user-cancelled turn as a Controlled Stop. The abort handle drops
+/// `run_streaming_turn` before its own success/failure persistence can run, so
+/// without this the prompt and the fact the turn happened vanish from the
+/// saved conversation on the next reload.
+fn persist_cancelled_turn(store: &session_store::SessionStore, session_id: &str, prompt: &str) {
+    if let Err(error) = crate::conversation::Conversation::for_session(store, session_id)
+        .record_failure(conversation::transcript::FailedTurn {
+            display_prompt: prompt,
+            model_prompt: prompt,
+            error: &llm::LlmError::ControlledStop("cancelled by user".to_string()),
+        })
+    {
+        tracing::warn!("Failed to persist cancelled session turn: {}", error);
     }
 }
 
@@ -1636,14 +1815,12 @@ async fn complete_streaming(
     agent_id: Option<String>,
     delegated_agent: Option<session_turn::DelegatedAgentRequest>,
     run_id: String,
+    on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<String, llm::LlmErrorDto> {
-    if providers::is_acp_provider(&provider) && !acp::is_credentialed_sync(&provider) {
-        let _ = acp::probe_auth_status(&provider).await;
-    }
-
     let (delegate_provider, delegate_model, delegate_api_key) =
         resolve_delegate_completion_config(app_config.inner(), &provider, &model);
 
+    let on_event = Arc::new(on_event);
     let adapters = TauriSessionTurnAdapters {
         app: &app,
         app_config: app_config.inner(),
@@ -1651,17 +1828,19 @@ async fn complete_streaming(
         trace_state: trace_state.inner(),
         skill_cache: skill_cache.inner(),
         agent_cache: agent_cache.inner(),
+        on_event: Arc::clone(&on_event),
     };
 
-    // Cancellation is provided by the `Abortable`/`AbortHandle` pair. When a
-    // session id is present, register the handle so cancel can find it;
-    // local-only turns cannot be cancelled but still run to completion. The
-    // command awaits `abortable.await`; it does not return while a turn runs
-    // independently (errors surface via `llm-error` events regardless).
+    // Local-only turns register only their run id: no FIFO wait and no
+    // session mutation exclusion.
     let session_key = session_id.clone();
     let cancelled_run_id = run_id.clone();
+    let registration_run_id = cancelled_run_id.clone();
+    let cancel_on_event = Arc::clone(&on_event);
+    let cancel_prompt = prompt.clone();
+    let probe_provider = provider.clone();
     let memory = session_turn::NoOpMemory;
-    let turn_future = session_turn::run_streaming_turn(
+    let inner_turn = session_turn::run_streaming_turn(
         session_turn::StreamingTurnDependencies {
             store: session_store_state.store.as_ref(),
             workspace: &adapters,
@@ -1690,38 +1869,260 @@ async fn complete_streaming(
         },
     );
 
-    let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
-    if let Some(sid) = &session_key {
-        streaming_handles.insert(sid, &cancelled_run_id, abort_handle);
+    // The probe only refreshes a credential cache and its result is
+    // discarded, so it runs inside the registered turn: before registration
+    // it only widened the window in which cancel_streaming could not find
+    // the run. Preemption never goes through cancel_streaming, so an aborted
+    // turn must tear down its own ACP subprocess here. Run-keyed user Stop
+    // relies on this same teardown; only legacy session-wide Stop may already
+    // have removed the registry entry, making this call a no-op.
+    let acp_runs = Arc::clone(&*app.state::<Arc<acp::turn::AcpRunRegistry>>());
+    let turn_future = async move {
+        if providers::is_acp_provider(&probe_provider)
+            && !acp::is_credentialed_sync(&probe_provider)
+        {
+            let _ = acp::probe_auth_status(&probe_provider).await;
+        }
+        inner_turn.await
+    };
+
+    streaming_handles
+        .run_turn(
+            session_key.as_deref(),
+            &registration_run_id,
+            turn_future,
+            || {
+                // Abortable resolves at most once, and the UI finalizes from this
+                // run-keyed terminal event even when there is no session to persist.
+                send_cancelled_run(&cancel_on_event, &cancelled_run_id);
+                if let Some(sid) = &session_key {
+                    acp_runs.cancel_session(sid);
+                    if let Some(store) = session_store_state.store.as_ref() {
+                        persist_cancelled_turn(store, sid, &cancel_prompt);
+                    }
+                }
+                // The UI finalizes cancellation; don't turn it into a command error.
+                Ok(cancelled_run_id)
+            },
+        )
+        .await
+}
+
+#[cfg(test)]
+mod cancelled_turn_persistence_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn archive_cannot_overtake_cancelled_turn_persistence() {
+        let store = SessionStore::in_memory_for_test().unwrap();
+        let session = store
+            .create_session("Stop", "openai", "gpt-4", None)
+            .unwrap();
+        let sid = session.id.as_str();
+        store.activate_draft_if_needed(sid).unwrap();
+        let handles = StreamingRunHandles::new();
+        let archive = || {
+            handles.mutate_if_idle([sid], || {
+                store.archive_session(sid).map_err(|e| e.to_string())
+            })
+        };
+        let mut turn = Box::pin(handles.run_turn(
+            Some(sid),
+            "run-cancelled-archive",
+            futures::future::pending::<()>(),
+            || {
+                assert!(archive().unwrap_err().contains("in-flight turn"));
+                persist_cancelled_turn(&store, sid, "keep this prompt");
+            },
+        ));
+        assert!(futures::poll!(&mut turn).is_pending());
+        handles.cancel(sid);
+        handles.cancel(sid);
+        assert!(archive().unwrap_err().contains("in-flight turn"));
+        assert!(futures::poll!(&mut turn).is_ready());
+        archive().unwrap();
+        let saved = store.get_archived_session(sid).unwrap().unwrap();
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&saved.display_transcript).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["content"], "keep this prompt");
+        assert_eq!(entries[1]["controlled_stop"], true);
     }
 
-    let abortable = futures::future::Abortable::new(turn_future, abort_registration);
-    let result = abortable.await;
-
-    if let Some(sid) = &session_key {
-        streaming_handles.remove_if_run_matches(sid, &cancelled_run_id);
+    #[tokio::test]
+    async fn replacement_waits_for_stops_in_order_without_blocking_other_sessions() {
+        let handles = StreamingRunHandles::new();
+        let store = SessionStore::in_memory_for_test().unwrap();
+        let session = store
+            .create_session("Replacing", "openai", "gpt-4", None)
+            .unwrap();
+        let sid = session.id.as_str();
+        let pending = |prompt: &'static str, run_id: &'static str| {
+            let store = &store;
+            Box::pin(handles.run_turn(
+                Some(sid),
+                run_id,
+                futures::future::pending::<()>(),
+                move || {
+                    persist_cancelled_turn(store, sid, prompt);
+                },
+            ))
+        };
+        let mut first = pending("first", "run-first");
+        let mut second = pending("second", "run-second");
+        let mut third = Box::pin(handles.run_turn(
+            Some(sid),
+            "run-third",
+            async {
+                let detail = store.get_session(sid).unwrap().unwrap();
+                let entries: Vec<serde_json::Value> =
+                    serde_json::from_str(&detail.display_transcript).unwrap();
+                assert_eq!(entries.len(), 4);
+                assert_eq!(entries[0]["content"], "first");
+                assert_eq!(entries[2]["content"], "second");
+            },
+            || panic!("latest run was aborted"),
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        let mut other =
+            Box::pin(handles.run_turn(Some("other"), "run-other", async {}, || unreachable!()));
+        assert!(futures::poll!(&mut other).is_ready());
+        assert!(futures::poll!(&mut first).is_ready());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut second).is_ready());
+        assert!(futures::poll!(&mut third).is_ready());
+        handles.mutate_if_idle([sid], || Ok(())).unwrap();
     }
 
-    match result {
-        Ok(turn_result) => turn_result,
-        // Cancellation is already finalized by the frontend. Resolve the
-        // original invoke successfully so its caller cannot overwrite the
-        // restored connected state with a generic command error.
-        Err(_) => Ok(cancelled_run_id),
+    #[tokio::test]
+    async fn dropped_waiter_does_not_release_the_next_run_early() {
+        let handles = StreamingRunHandles::new();
+        let pending = |run_id: &'static str| {
+            Box::pin(handles.run_turn(Some("s"), run_id, futures::future::pending::<()>(), || {}))
+        };
+        let mut first = pending("run-first");
+        let mut second = pending("run-second");
+        let mut last =
+            Box::pin(handles.run_turn(Some("s"), "run-last", async {}, || unreachable!()));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut last).is_pending());
+        drop(second);
+        assert!(futures::poll!(&mut last).is_pending());
+        drop(first);
+        assert!(futures::poll!(&mut last).is_ready());
+        handles.mutate_if_idle(["s"], || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn cancelled_event_payload_is_run_keyed() {
+        assert_eq!(
+            llm_cancelled_event("run-42"),
+            ("llm-cancelled", serde_json::json!({ "runId": "run-42" }))
+        );
+    }
+
+    #[tokio::test]
+    async fn tombstoned_waiter_settles_in_fifo_order() {
+        let handles = StreamingRunHandles::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let first_events = Arc::clone(&events);
+        let mut first = Box::pin(handles.run_turn(
+            Some("s"),
+            "run-first",
+            futures::future::pending::<()>(),
+            move || first_events.lock().unwrap().push("first"),
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+
+        handles.cancel_run("run-tombstoned");
+
+        let second_events = Arc::clone(&events);
+        let mut second = Box::pin(handles.run_turn(
+            Some("s"),
+            "run-tombstoned",
+            async { panic!("tombstoned turn executed") },
+            move || second_events.lock().unwrap().push("second"),
+        ));
+        let third_events = Arc::clone(&events);
+        let mut third = Box::pin(handles.run_turn(
+            Some("s"),
+            "run-third",
+            async move {
+                assert_eq!(
+                    *third_events.lock().unwrap(),
+                    vec!["first", "second"],
+                    "cancel callbacks must settle in registration order"
+                );
+            },
+            || panic!("latest run was aborted"),
+        ));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+
+        assert!(futures::poll!(&mut first).is_ready());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut second).is_ready());
+        assert!(futures::poll!(&mut third).is_ready());
+        assert_eq!(*events.lock().unwrap(), vec!["first", "second"]);
+        handles.mutate_if_idle(["s"], || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn cancelled_turn_is_persisted_as_controlled_stop() {
+        let store = session_store::SessionStore::in_memory_for_test().unwrap();
+        let session = store
+            .create_session("Cancel test", "openai", "gpt-4", None)
+            .unwrap();
+
+        persist_cancelled_turn(&store, &session.id, "long running prompt");
+
+        let detail = store.get_session(&session.id).unwrap().unwrap();
+        let transcript: Vec<serde_json::Value> =
+            serde_json::from_str(&detail.display_transcript).unwrap();
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.get("content").and_then(|c| c.as_str())
+                    == Some("long running prompt")),
+            "cancelled prompt must survive in the display transcript: {transcript:?}"
+        );
+        assert!(
+            transcript
+                .iter()
+                .any(|entry| entry.get("controlled_stop").and_then(|v| v.as_bool()) == Some(true)),
+            "transcript must carry a controlled-stop row: {transcript:?}"
+        );
     }
 }
 
-/// Cancel the in-flight streaming turn for the given session id. Idempotent:
-/// returns `Ok(())` if no turn is in flight. Only backend-tracked turns (those
-/// with a session id) can be cancelled.
+/// Cancel an in-flight streaming turn. Idempotent: returns `Ok(())` if no turn
+/// is in flight. A run id targets exactly one registration (including a
+/// sessionless one); without one, cancellation keeps its legacy session-wide
+/// meaning and targets the session's newest run.
 #[tauri::command]
 fn cancel_streaming(
     streaming_handles: tauri::State<'_, StreamingRunHandles>,
     acp_runs: tauri::State<'_, Arc<acp::turn::AcpRunRegistry>>,
-    session_id: String,
+    session_id: Option<String>,
+    run_id: Option<String>,
 ) -> Result<(), String> {
-    acp_runs.cancel_session(&session_id);
-    streaming_handles.cancel(&session_id);
+    if let Some(run_id) = run_id {
+        streaming_handles.cancel_run(&run_id);
+        // ACP processes are session-keyed. Tearing one down here could hit a
+        // newer queued run, so run-keyed cancellation relies on the aborted
+        // run's own on_cancel callback: FIFO ordering performs that teardown
+        // before any successor can start its ACP process.
+    } else if let Some(session_id) = session_id {
+        // Signal the abort before tearing the ACP session down: once the flag
+        // is set the turn future cannot resolve `ControlledStop` first, so a
+        // user stop cannot be misreported as an `llm-error`.
+        streaming_handles.cancel(&session_id);
+        acp_runs.cancel_session(&session_id);
+    }
     Ok(())
 }
 
@@ -2032,7 +2433,7 @@ fn get_active_workspace(
     get_active_workspace_response(app_config.inner(), session_store.inner())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_workspace_git_context(
     app_config: tauri::State<'_, AppConfigState>,
     workspace_id: String,
@@ -2104,7 +2505,7 @@ fn read_harness_plan(
     Ok(plan)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_skills(
     app_config: tauri::State<'_, AppConfigState>,
     skill_cache: tauri::State<'_, SkillCache>,
@@ -2118,7 +2519,7 @@ fn list_skills(
     Ok(skills.iter().map(skills::SkillSummary::from).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reload_skills(
     app_config: tauri::State<'_, AppConfigState>,
     skill_cache: tauri::State<'_, SkillCache>,
@@ -2136,7 +2537,7 @@ fn reload_skills(
     Ok(skills.iter().map(skills::SkillSummary::from).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_agents(
     app_config: tauri::State<'_, AppConfigState>,
     agent_cache: tauri::State<'_, AgentCache>,
@@ -2150,17 +2551,13 @@ fn list_agents(
     Ok(agents.iter().map(agents::AgentSummary::from).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_bounty_findings(
     app_config: tauri::State<'_, AppConfigState>,
     run_id: Option<String>,
 ) -> Result<bounty::findings::BountyFindings, String> {
     let workspace_path = match &app_config.store {
-        Some(store) => store
-            .get_workspace_path()
-            .ok()
-            .flatten()
-            .map(PathBuf::from),
+        Some(store) => store.get_workspace_path().ok().flatten().map(PathBuf::from),
         None => None,
     };
     let Some(workspace_path) = workspace_path else {
@@ -2189,11 +2586,7 @@ fn set_bounty_verdict(
     rationale: Option<String>,
 ) -> Result<(), String> {
     let workspace_path = match &app_config.store {
-        Some(store) => store
-            .get_workspace_path()
-            .ok()
-            .flatten()
-            .map(PathBuf::from),
+        Some(store) => store.get_workspace_path().ok().flatten().map(PathBuf::from),
         None => None,
     };
     let Some(workspace_path) = workspace_path else {
@@ -2215,20 +2608,13 @@ fn approve_bounty_checkpoint(
     run_id: String,
 ) -> Result<(), String> {
     let workspace_path = match &app_config.store {
-        Some(store) => store
-            .get_workspace_path()
-            .ok()
-            .flatten()
-            .map(PathBuf::from),
+        Some(store) => store.get_workspace_path().ok().flatten().map(PathBuf::from),
         None => None,
     };
     let Some(workspace_path) = workspace_path else {
         return Err("no active workspace".to_string());
     };
-    bounty::checkpoint::approve_checkpoint(&bounty::http_tool::run_dir(
-        &workspace_path,
-        &run_id,
-    ))
+    bounty::checkpoint::approve_checkpoint(&bounty::http_tool::run_dir(&workspace_path, &run_id))
 }
 
 #[tauri::command]
@@ -2241,7 +2627,7 @@ fn delete_bounty_secret(name: String) -> Result<(), String> {
     keychain::delete_bounty_secret(&name).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reload_agents(
     app_config: tauri::State<'_, AppConfigState>,
     agent_cache: tauri::State<'_, AgentCache>,
@@ -2289,7 +2675,7 @@ fn harvest_workspace_skill_tasks(
             return Err(app_config
                 .init_warning
                 .clone()
-                .unwrap_or_else(|| "App config store is unavailable".to_string()))
+                .unwrap_or_else(|| "App config store is unavailable".to_string()));
         }
     };
 
@@ -2301,7 +2687,7 @@ fn harvest_workspace_skill_tasks(
             return Err(session_store
                 .init_warning
                 .clone()
-                .unwrap_or_else(|| "Session store is unavailable".to_string()))
+                .unwrap_or_else(|| "Session store is unavailable".to_string()));
         }
     };
 
@@ -2329,7 +2715,7 @@ fn harvest_workspace_skill_tasks(
     Ok((PathBuf::from(workspace.path), train, selection))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn harvest_skill_optimization_tasks(
     app_config: tauri::State<'_, AppConfigState>,
     session_store: tauri::State<'_, SessionStoreState>,
@@ -2501,7 +2887,7 @@ fn record_rejected_skill_edits(
             return Err(app_config
                 .init_warning
                 .clone()
-                .unwrap_or_else(|| "App config store is unavailable".to_string()))
+                .unwrap_or_else(|| "App config store is unavailable".to_string()));
         }
     };
 
@@ -2533,7 +2919,7 @@ fn stage_optimized_skill(
             return Err(app_config
                 .init_warning
                 .clone()
-                .unwrap_or_else(|| "App config store is unavailable".to_string()))
+                .unwrap_or_else(|| "App config store is unavailable".to_string()));
         }
     };
 
@@ -2571,7 +2957,7 @@ fn conclude_skill_optimization(
             return Err(app_config
                 .init_warning
                 .clone()
-                .unwrap_or_else(|| "App config store is unavailable".to_string()))
+                .unwrap_or_else(|| "App config store is unavailable".to_string()));
         }
     };
 
@@ -2622,7 +3008,7 @@ fn list_staged_skills(
             return Err(app_config
                 .init_warning
                 .clone()
-                .unwrap_or_else(|| "App config store is unavailable".to_string()))
+                .unwrap_or_else(|| "App config store is unavailable".to_string()));
         }
     };
 
@@ -2646,7 +3032,7 @@ fn adopt_staged_skill(
             return Err(app_config
                 .init_warning
                 .clone()
-                .unwrap_or_else(|| "App config store is unavailable".to_string()))
+                .unwrap_or_else(|| "App config store is unavailable".to_string()));
         }
     };
 
@@ -2809,9 +3195,11 @@ async fn generate_session_title(
     // persisted excerpt if credentials, the provider, or the deadline fail.
     let generated = if providers::is_acp_provider(&detail.provider) {
         match providers::fallback_rig_credentials() {
-            Some((provider, model, api_key)) => llm::generate_session_title(&provider, &model, &api_key, &prompt)
-                .await
-                .unwrap_or_else(|_| fallback.clone()),
+            Some((provider, model, api_key)) => {
+                llm::generate_session_title(&provider, &model, &api_key, &prompt)
+                    .await
+                    .unwrap_or_else(|_| fallback.clone())
+            }
             None => fallback.clone(),
         }
     } else {
@@ -2830,9 +3218,11 @@ async fn generate_session_title(
         .map_err(|error| error.to_string())
 }
 
-use crate::conversation::ExportFormat;
 #[cfg(test)]
-use crate::conversation::projection::{project_debug, project_transcript, slice_display_transcript};
+use crate::conversation::projection::{
+    project_debug, project_transcript, slice_display_transcript,
+};
+use crate::conversation::ExportFormat;
 
 /// A page of a session's Display Transcript. `transcript_start` is the index of
 /// the first returned entry within the full transcript; `transcript_total` is
@@ -2843,6 +3233,9 @@ pub struct SessionTranscriptPage {
     pub display_transcript: String,
     pub transcript_start: usize,
     pub transcript_total: usize,
+    /// Full transcript's user-turn count; unlike a page window, safe to use
+    /// as the optimistic freshness count for message actions.
+    pub user_turn_total: usize,
 }
 
 #[tauri::command]
@@ -2865,7 +3258,7 @@ fn get_session(
     let detail = authorized_session_detail(store, &session_id, app_config.inner())?;
 
     let conversation = crate::conversation::Conversation::for_session(store, &session_id);
-    let (display_transcript, transcript_start, transcript_total) = conversation
+    let (display_transcript, transcript_start, transcript_total, user_turn_total) = conversation
         .transcript_page(tail, before)
         .map_err(|error| error.to_string())?;
     Ok(SessionTranscriptPage {
@@ -2873,6 +3266,7 @@ fn get_session(
         display_transcript,
         transcript_start,
         transcript_total,
+        user_turn_total,
     })
 }
 
@@ -2881,34 +3275,32 @@ fn run_session_message_action_in(
     app_config: &AppConfigState,
     streaming_handles: &StreamingRunHandles,
     request: session_actions::MessageActionRequest,
-) -> Result<SessionDetail, String> {
+) -> Result<(SessionDetail, bool), String> {
     streaming_handles.mutate_if_idle([request.session_id.as_str()], || {
         // Workspace authorization stays at the command layer; the
         // Conversation owns every history-shaped consequence of the action.
         validate_session_access(store, &request.session_id, app_config)?;
-        let conversation = crate::conversation::Conversation::for_session(store, &request.session_id);
+        let conversation =
+            crate::conversation::Conversation::for_session(store, &request.session_id);
         if request.fork {
-            let prompt_index = request
-                .turn_count
-                .checked_sub(1)
-                .ok_or("No user turn to fork")?;
-            conversation
+            let outcome = conversation
                 .fork(crate::conversation::ForkTarget {
-                    prompt_index,
+                    prompt_transcript_index: request.prompt_transcript_index,
                     expected_user_turns: request.expected_user_turns,
                     response_text: &request.response_text,
-                })
-                .map_err(|error| error.to_string())
-        } else {
-            let detail = conversation
-                .retry(crate::conversation::RetryTarget {
-                    prompt_index: request.turn_count,
-                    expected_user_turns: request.expected_user_turns,
-                    failed_response: request.failed_response,
                     prompt: &request.retry_prompt,
                 })
                 .map_err(|error| error.to_string())?;
-            Ok(detail)
+            Ok((outcome.detail, outcome.is_latest))
+        } else {
+            let detail = conversation
+                .retry(crate::conversation::RetryTarget {
+                    prompt_transcript_index: request.prompt_transcript_index,
+                    expected_user_turns: request.expected_user_turns,
+                    prompt: &request.retry_prompt,
+                })
+                .map_err(|error| error.to_string())?;
+            Ok((detail, false))
         }
     })
 }
@@ -2929,9 +3321,7 @@ async fn run_session_message_action(
     } else {
         None
     };
-    let is_latest_fork =
-        request.fork && request.turn_count == request.expected_user_turns;
-    let forked = run_session_message_action_in(
+    let (forked, is_latest_fork) = run_session_message_action_in(
         store,
         app_config.inner(),
         streaming_handles.inner(),
@@ -3114,7 +3504,7 @@ fn get_archive_stats(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn run_archive_maintenance(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3133,6 +3523,102 @@ fn run_archive_maintenance(
             deleted_count: 0,
         }),
     }
+}
+
+fn concise_batch_validation_reason(error: String, not_found_reason: &str) -> String {
+    let lowercase = error.to_lowercase();
+    if lowercase.contains("workspace") {
+        "workspace mismatch".to_string()
+    } else if lowercase.contains("not found") {
+        not_found_reason.to_string()
+    } else {
+        error
+    }
+}
+
+fn validate_batch_access(
+    session_ids: &[String],
+    not_found_reason: &str,
+    validate: impl Fn(&str) -> Result<(), String>,
+) -> (Vec<String>, Vec<SessionBatchFailure>) {
+    let mut eligible = Vec::new();
+    let mut failed = Vec::new();
+    for session_id in session_ids {
+        match validate(session_id) {
+            Ok(()) => eligible.push(session_id.clone()),
+            Err(error) => failed.push(SessionBatchFailure {
+                id: session_id.clone(),
+                reason: concise_batch_validation_reason(error, not_found_reason),
+            }),
+        }
+    }
+    (eligible, failed)
+}
+
+fn archive_sessions_in(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    streaming_handles: &StreamingRunHandles,
+    session_ids: &[String],
+) -> ArchiveSessionsBatchResult {
+    let (eligible_ids, validation_failures) =
+        validate_batch_access(session_ids, "session not found", |session_id| {
+            validate_session_access(store, session_id, app_config)
+        });
+    let mut result = streaming_handles.mutate_excluding_in_flight(|in_flight| {
+        let mut result = ArchiveSessionsBatchResult::default();
+        let mut runnable_ids = Vec::new();
+        for session_id in eligible_ids {
+            if in_flight.contains(&session_id) {
+                result.failed.push(SessionBatchFailure {
+                    id: session_id,
+                    reason: "session is running".to_string(),
+                });
+            } else {
+                runnable_ids.push(session_id);
+            }
+        }
+        let mut store_result = store.archive_sessions_by_ids(&runnable_ids);
+        result.archived.append(&mut store_result.archived);
+        result.failed.append(&mut store_result.failed);
+        result
+    });
+    let mut failed = validation_failures;
+    failed.extend(result.failed);
+    result.failed = failed;
+    result
+}
+
+fn restore_archived_sessions_in(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    session_ids: &[String],
+) -> RestoreArchivedSessionsBatchResult {
+    let (eligible_ids, validation_failures) =
+        validate_batch_access(session_ids, "archived session not found", |session_id| {
+            validate_archived_session_access(store, session_id, app_config)
+        });
+    let mut result = store.restore_archived_sessions_by_ids(&eligible_ids);
+    let mut failed = validation_failures;
+    failed.extend(result.failed);
+    result.failed = failed;
+    result
+}
+
+fn delete_archived_sessions_in(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    session_ids: &[String],
+) -> DeleteArchivedSessionsBatchResult {
+    let (eligible_ids, validation_failures) =
+        validate_batch_access(session_ids, "archived session not found", |session_id| {
+            validate_archived_session_access(store, session_id, app_config)
+        });
+    let mut result = store.delete_archived_sessions_by_ids(&eligible_ids);
+    let mut failed = validation_failures;
+    failed.extend(result.failed);
+    result.failed = failed;
+    result
 }
 
 #[tauri::command]
@@ -3158,24 +3644,20 @@ fn archive_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn archive_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
     streaming_handles: tauri::State<'_, StreamingRunHandles>,
     session_ids: Vec<String>,
-) -> Result<Vec<ArchivedSessionRecord>, String> {
+) -> Result<ArchiveSessionsBatchResult, String> {
     match &session_store.store {
-        Some(store) => {
-            for session_id in &session_ids {
-                validate_session_access(store, session_id, app_config.inner())?;
-            }
-            streaming_handles.mutate_if_idle(session_ids.iter().map(String::as_str), || {
-                store
-                    .archive_sessions_by_ids(&session_ids)
-                    .map_err(|e| e.to_string())
-            })
-        }
+        Some(store) => Ok(archive_sessions_in(
+            store,
+            app_config.inner(),
+            streaming_handles.inner(),
+            &session_ids,
+        )),
         None => Err(session_store
             .init_warning
             .clone()
@@ -3203,21 +3685,18 @@ fn restore_archived_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
     session_ids: Vec<String>,
-) -> Result<Vec<SessionRecord>, String> {
+) -> Result<RestoreArchivedSessionsBatchResult, String> {
     match &session_store.store {
-        Some(store) => {
-            for session_id in &session_ids {
-                validate_archived_session_access(store, session_id, app_config.inner())?;
-            }
-            store
-                .restore_archived_sessions_by_ids(&session_ids)
-                .map_err(|e| e.to_string())
-        }
+        Some(store) => Ok(restore_archived_sessions_in(
+            store,
+            app_config.inner(),
+            &session_ids,
+        )),
         None => Err(session_store
             .init_warning
             .clone()
@@ -3245,21 +3724,18 @@ fn delete_archived_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
     session_ids: Vec<String>,
-) -> Result<usize, String> {
+) -> Result<DeleteArchivedSessionsBatchResult, String> {
     match &session_store.store {
-        Some(store) => {
-            for session_id in &session_ids {
-                validate_archived_session_access(store, session_id, app_config.inner())?;
-            }
-            store
-                .delete_archived_sessions_by_ids(&session_ids)
-                .map_err(|e| e.to_string())
-        }
+        Some(store) => Ok(delete_archived_sessions_in(
+            store,
+            app_config.inner(),
+            &session_ids,
+        )),
         None => Err(session_store
             .init_warning
             .clone()
@@ -3267,7 +3743,7 @@ fn delete_archived_sessions(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_expired_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3324,7 +3800,7 @@ fn cleanup_stale_drafts(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_session(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3378,7 +3854,7 @@ fn export_session(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3423,7 +3899,7 @@ fn import_archived_sessions_checked(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_archived_sessions(
     session_store: tauri::State<'_, SessionStoreState>,
     app_config: tauri::State<'_, AppConfigState>,
@@ -3563,6 +4039,9 @@ fn validate_registered_workspace_id(
     }
 }
 
+const SESSIONS_AUTO_ARCHIVED_EVENT: &str = "sessions-auto-archived";
+const AUTO_ARCHIVE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Archive maintenance archives and permanently deletes sessions, so listing
 /// only runs it for the active workspace (or the unscoped list). Other
 /// registered workspaces are listed without being modified.
@@ -3578,6 +4057,41 @@ fn run_list_archive_maintenance(
         return None;
     }
     store.run_archive_maintenance(workspace_id, in_flight).ok()
+}
+
+/// Auto-archives stale live sessions across every registered workspace and
+/// unscoped history using each scope's effective archive policy.
+fn run_app_wide_auto_archive(
+    store: &SessionStore,
+    app_config: &AppConfigState,
+    in_flight: &HashSet<String>,
+) -> usize {
+    let workspace_ids: Vec<String> = app_config
+        .store
+        .as_ref()
+        .and_then(|config| config.list_workspaces().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ws| ws.id)
+        .collect();
+    let mut scopes: Vec<Option<&str>> = Vec::with_capacity(workspace_ids.len() + 1);
+    scopes.push(None);
+    scopes.extend(workspace_ids.iter().map(|id| Some(id.as_str())));
+    match store.auto_archive_stale_sessions_for_workspaces(&scopes, in_flight) {
+        Ok(count) => {
+            if count > 0 {
+                tracing::info!(
+                    archived_count = count,
+                    "auto-archived stale sessions across workspaces"
+                );
+            }
+            count
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to auto-archive stale sessions");
+            0
+        }
+    }
 }
 
 fn validate_workspace_id_access(
@@ -3655,6 +4169,20 @@ fn validate_note_access(
     validate_session_access(store, &session_id, app_config)
 }
 
+pub(crate) fn app_data_dir() -> PathBuf {
+    resolve_app_data_dir(std::env::var_os("GOSPEL_DATA_DIR"))
+}
+
+fn resolve_app_data_dir(override_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match override_dir.filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => dirs::data_local_dir()
+            .or_else(dirs::data_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("gospel"),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cli = Cli::parse();
@@ -3725,10 +4253,169 @@ pub fn run() {
     let mut trace_state = TraceState::new();
     trace_state.init();
 
-    tauri::Builder::default()
-        .manage(app_config_state)
-        .manage(session_store_state)
-        .manage(trace_state)
+    let states = AppStates {
+        app_config: app_config_state,
+        session_store: session_store_state,
+        trace: trace_state,
+    };
+
+    core_builder(tauri::Builder::default(), states)
+        .invoke_handler(dispatch_invoke(
+            core_invoke_handler(),
+            Some(wry_only_invoke_handler()),
+        ))
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+struct AppStates {
+    app_config: AppConfigState,
+    session_store: SessionStoreState,
+    trace: TraceState,
+}
+
+/// Commands whose signatures take a concrete Wry `AppHandle` (browser OAuth,
+/// native folder dialog, streaming turn adapters). Only callable in the real
+/// runtime; MockRuntime IPC tests cover `core_invoke_handler`.
+const WRY_ONLY_COMMANDS: [&str; 4] = [
+    "complete_streaming",
+    "start_provider_oauth",
+    "pick_workspace_directory",
+    "start_mcp_server_oauth",
+];
+
+type InvokeHandler<R> = Box<dyn Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static>;
+
+fn core_invoke_handler<R: tauri::Runtime>() -> InvokeHandler<R> {
+    Box::new(tauri::generate_handler![
+        set_api_key,
+        delete_api_key,
+        get_model_availability,
+        set_provider_visibility,
+        get_model_preferences,
+        set_model_preferences,
+        list_mcp_servers,
+        create_mcp_server,
+        update_mcp_server,
+        delete_mcp_server,
+        set_mcp_server_enabled,
+        trust_mcp_server,
+        revoke_trust_mcp_server,
+        refresh_mcp_server,
+        list_custom_providers,
+        save_custom_provider,
+        delete_custom_provider,
+        logout_mcp_server_oauth,
+        preview_import_mcp_servers,
+        apply_import_mcp_servers,
+        cancel_streaming,
+        is_provider_authenticated,
+        list_oauth_providers,
+        logout_provider_oauth,
+        resolve_approval_request,
+        get_approval_policy,
+        set_autonomy_mode,
+        add_approval_allow_rule,
+        add_approval_reject_rule,
+        remove_approval_rule,
+        clear_approval_rules,
+        list_workspaces,
+        add_workspace,
+        remove_workspace,
+        set_active_workspace,
+        get_active_workspace,
+        get_workspace_git_context,
+        list_skills,
+        reload_skills,
+        list_agents,
+        list_bounty_findings,
+        set_bounty_verdict,
+        approve_bounty_checkpoint,
+        store_bounty_secret,
+        delete_bounty_secret,
+        reload_agents,
+        harvest_skill_optimization_tasks,
+        run_skill_selection_replay,
+        optimize_skill_from_sessions,
+        apply_skill_edits,
+        evaluate_skill_selection_gate,
+        record_rejected_skill_edits,
+        stage_optimized_skill,
+        prepare_student_skill_turn,
+        conclude_skill_optimization,
+        score_skill_replay,
+        list_staged_skills,
+        adopt_staged_skill,
+        create_session,
+        update_session_model_selection,
+        update_session_title,
+        get_session_agent,
+        set_session_agent,
+        generate_session_title,
+        get_session,
+        run_session_message_action,
+        list_sessions,
+        list_archived_sessions,
+        get_archive_policy,
+        set_archive_policy,
+        clear_workspace_archive_policy,
+        get_archive_stats,
+        run_archive_maintenance,
+        archive_session,
+        archive_sessions,
+        restore_archived_session,
+        restore_archived_sessions,
+        delete_archived_session,
+        delete_archived_sessions,
+        delete_expired_archived_sessions,
+        delete_session_cmd,
+        cleanup_stale_drafts,
+        export_session,
+        export_archived_sessions,
+        import_archived_sessions,
+        get_workspace_session_count,
+        create_session_note,
+        list_session_notes,
+        resolve_session_note,
+        gospel_reject_review_comment,
+        gospel_record_review_outcome,
+        read_harness_plan,
+    ])
+}
+
+fn wry_only_invoke_handler() -> InvokeHandler<tauri::Wry> {
+    Box::new(tauri::generate_handler![
+        complete_streaming,
+        start_provider_oauth,
+        pick_workspace_directory,
+        start_mcp_server_oauth
+    ])
+}
+
+fn dispatch_invoke<R: tauri::Runtime>(
+    core: InvokeHandler<R>,
+    wry_only: Option<InvokeHandler<R>>,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if WRY_ONLY_COMMANDS.contains(&invoke.message.command()) {
+            match &wry_only {
+                Some(handler) => handler(invoke),
+                None => false,
+            }
+        } else {
+            core(invoke)
+        }
+    }
+}
+
+fn core_builder<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    states: AppStates,
+) -> tauri::Builder<R> {
+    let builder = builder
+        .manage(states.app_config)
+        .manage(states.session_store)
+        .manage(states.trace)
         .manage(SkillCache::new())
         .manage(AgentCache::new())
         .manage(ApprovalBrokerState::new())
@@ -3737,137 +4424,80 @@ pub fn run() {
         .manage(mcp_runtime::McpRuntime::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .invoke_handler(tauri::generate_handler![
-            set_api_key,
-            delete_api_key,
-            get_model_availability,
-            set_provider_visibility,
-            list_mcp_servers,
-            create_mcp_server,
-            update_mcp_server,
-            delete_mcp_server,
-            set_mcp_server_enabled,
-            trust_mcp_server,
-            revoke_trust_mcp_server,
-            refresh_mcp_server,
-            list_custom_providers,
-            save_custom_provider,
-            delete_custom_provider,
-            start_mcp_server_oauth,
-            logout_mcp_server_oauth,
-            preview_import_mcp_servers,
-            apply_import_mcp_servers,
-            complete_streaming,
-            cancel_streaming,
-            start_provider_oauth,
-            is_provider_authenticated,
-            list_oauth_providers,
-            logout_provider_oauth,
-            pick_workspace_directory,
-            resolve_approval_request,
-            get_approval_policy,
-            set_autonomy_mode,
-            add_approval_allow_rule,
-            add_approval_reject_rule,
-            remove_approval_rule,
-            clear_approval_rules,
-            list_workspaces,
-            add_workspace,
-            remove_workspace,
-            set_active_workspace,
-            get_active_workspace,
-            get_workspace_git_context,
-            list_skills,
-            reload_skills,
-            list_agents,
-            list_bounty_findings,
-            set_bounty_verdict,
-            approve_bounty_checkpoint,
-            store_bounty_secret,
-            delete_bounty_secret,
-            reload_agents,
-            harvest_skill_optimization_tasks,
-            run_skill_selection_replay,
-            optimize_skill_from_sessions,
-            apply_skill_edits,
-            evaluate_skill_selection_gate,
-            record_rejected_skill_edits,
-            stage_optimized_skill,
-            prepare_student_skill_turn,
-            conclude_skill_optimization,
-            score_skill_replay,
-            list_staged_skills,
-            adopt_staged_skill,
-            create_session,
-            update_session_model_selection,
-            update_session_title,
-            get_session_agent,
-            set_session_agent,
-            generate_session_title,
-            get_session,
-            run_session_message_action,
-            list_sessions,
-            list_archived_sessions,
-            get_archive_policy,
-            set_archive_policy,
-            clear_workspace_archive_policy,
-            get_archive_stats,
-            run_archive_maintenance,
-            archive_session,
-            archive_sessions,
-            restore_archived_session,
-            restore_archived_sessions,
-            delete_archived_session,
-            delete_archived_sessions,
-            delete_expired_archived_sessions,
-            delete_session_cmd,
-            cleanup_stale_drafts,
-            export_session,
-            export_archived_sessions,
-            import_archived_sessions,
-            get_workspace_session_count,
-            create_session_note,
-            list_session_notes,
-            resolve_session_note,
-            gospel_reject_review_comment,
-            gospel_record_review_outcome,
-            read_harness_plan,
-        ])
-        .setup(|app| {
-            let emitter = Arc::new(TauriApprovalEventEmitter {
-                app: app.handle().clone(),
-            });
-            let broker = Arc::new(ApprovalBroker::new(emitter));
-            app.state::<ApprovalBrokerState>().install(broker);
+        .plugin(tauri_plugin_clipboard_manager::init());
+    #[cfg(feature = "e2e")]
+    let builder = builder
+        .plugin(tauri_plugin_wdio::init())
+        .plugin(tauri_plugin_wdio_webdriver::init());
 
-            // Reconnect previously enabled + approved custom MCP servers in
-            // the background; each connect updates its own diagnostics row.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let app_config = handle.state::<AppConfigState>();
-                let Some(store) = app_config.store.as_ref() else {
+    builder.setup(|app| {
+        let emitter = Arc::new(TauriApprovalEventEmitter {
+            app: app.handle().clone(),
+        });
+        let broker = Arc::new(ApprovalBroker::new(emitter));
+        app.state::<ApprovalBrokerState>().install(broker);
+
+        // Reconnect previously enabled + approved custom MCP servers in
+        // the background; each connect updates its own diagnostics row.
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            let app_config = handle.state::<AppConfigState>();
+            let Some(store) = app_config.store.as_ref() else {
+                return;
+            };
+            let servers = match store.list_mcp_servers() {
+                Ok(servers) => servers,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to list MCP servers on startup");
                     return;
-                };
-                let servers = match store.list_mcp_servers() {
-                    Ok(servers) => servers,
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to list MCP servers on startup");
-                        return;
-                    }
-                };
-                let runtime = handle.state::<mcp_runtime::McpRuntime>();
-                for server in servers {
-                    if server.kind != mcp::MCP_KIND_CUSTOM || !server.enabled || !server.trusted {
-                        continue;
-                    }
-                    let _ = runtime.connect_and_report(store, &server.id).await;
                 }
-            });
-            Ok(())
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+            };
+            let runtime = handle.state::<mcp_runtime::McpRuntime>();
+            for server in servers {
+                if server.kind != mcp::MCP_KIND_CUSTOM || !server.enabled || !server.trusted {
+                    continue;
+                }
+                let _ = runtime.connect_and_report(store, &server.id).await;
+            }
+        });
+
+        let sweep_handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            // Initial pass runs here, off the main thread, instead of
+            // blocking Builder startup before the first window.
+            {
+                let session_store = sweep_handle.state::<SessionStoreState>();
+                if let Some(store) = session_store.store.as_ref() {
+                    let app_config = sweep_handle.state::<AppConfigState>();
+                    let archived_count =
+                        run_app_wide_auto_archive(store, app_config.inner(), &HashSet::new());
+                    if archived_count > 0 {
+                        let _ = sweep_handle.emit(SESSIONS_AUTO_ARCHIVED_EVENT, archived_count);
+                    }
+                }
+            }
+            let mut interval = tokio::time::interval(AUTO_ARCHIVE_SWEEP_INTERVAL);
+            // The initial pass above replaces the startup pass; wait a
+            // full interval before the first periodic sweep.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let session_store = sweep_handle.state::<SessionStoreState>();
+                let Some(store) = session_store.store.as_ref() else {
+                    continue;
+                };
+                let app_config = sweep_handle.state::<AppConfigState>();
+                let streaming_handles = sweep_handle.state::<StreamingRunHandles>();
+                let archived_count = streaming_handles.mutate_excluding_in_flight(|in_flight| {
+                    run_app_wide_auto_archive(store, app_config.inner(), in_flight)
+                });
+                if archived_count > 0 {
+                    let _ = sweep_handle.emit(SESSIONS_AUTO_ARCHIVED_EVENT, archived_count);
+                }
+            }
+        });
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -4100,51 +4730,90 @@ mod streaming_run_handles_tests {
     }
 
     #[test]
-    fn remove_if_run_matches_with_no_in_flight_handle_is_idempotent() {
-        let handles = StreamingRunHandles::new();
-        handles.remove_if_run_matches("never-streamed", "run-1");
-        assert!(handles.inner.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn insert_then_cancel_aborts_and_clears() {
+    fn dropping_the_only_registration_clears_the_session() {
         let handles = StreamingRunHandles::new();
         let (abort_handle, _reg) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-1", abort_handle);
+        let probe = abort_handle.clone();
+        let guard = handles.register(Some("session-1"), "run-session-1", abort_handle);
         assert!(handles.inner.lock().unwrap().contains_key("session-1"));
-        handles.cancel("session-1");
-        assert!(!handles.inner.lock().unwrap().contains_key("session-1"));
+
+        // A run that completes without cancellation is not aborted.
+        drop(guard);
+        assert!(handles.inner.lock().unwrap().is_empty());
+        assert!(!probe.is_aborted());
     }
 
     #[test]
-    fn older_run_cleanup_retains_newer_handle() {
+    fn cancel_signals_but_stays_in_flight_until_the_registration_drops() {
+        let handles = StreamingRunHandles::new();
+        let (abort_handle, _reg) = futures::future::AbortHandle::new_pair();
+        let probe = abort_handle.clone();
+        let guard = handles.register(Some("session-1"), "run-session-1", abort_handle);
+
+        handles.cancel("session-1");
+        // The cancellation signal fires, but the key still covers the
+        // session while its stop is settling.
+        assert!(probe.is_aborted());
+        assert!(handles.inner.lock().unwrap().contains_key("session-1"));
+        assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_err());
+
+        // A duplicate cancel neither errors nor releases the session early.
+        handles.cancel("session-1");
+        assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_err());
+
+        drop(guard);
+        assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn replacement_aborts_the_old_run_whose_cleanup_retains_the_newer() {
         let handles = StreamingRunHandles::new();
         let (old_handle, old_registration) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-1", old_handle);
+        let old_probe = old_handle.clone();
+        let old_guard = handles.register(Some("session-1"), "run-old", old_handle);
 
         let (new_handle, _new_registration) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-2", new_handle);
-        handles.remove_if_run_matches("session-1", "run-1");
+        let new_probe = new_handle.clone();
+        let new_guard = handles.register(Some("session-1"), "run-new", new_handle);
 
-        assert_eq!(
-            handles.inner.lock().unwrap().get("session-1").unwrap().0,
-            "run-2"
-        );
+        // Registering the replacement aborts the previous run but keeps its
+        // queue entry until its own registration drops.
+        assert!(old_probe.is_aborted());
+        assert!(!new_probe.is_aborted());
         assert!(futures::executor::block_on(futures::future::Abortable::new(
             futures::future::pending::<()>(),
             old_registration,
         ))
         .is_err());
 
-        handles.remove_if_run_matches("session-1", "run-2");
-        assert!(!handles.inner.lock().unwrap().contains_key("session-1"));
+        // The stale run's completion neither removes nor aborts the newer run.
+        drop(old_guard);
+        assert!(handles.inner.lock().unwrap().contains_key("session-1"));
+        assert!(!new_probe.is_aborted());
+
+        drop(new_guard);
+        assert!(handles.inner.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn registrations_on_one_session_do_not_affect_another() {
+        let handles = StreamingRunHandles::new();
+        let (handle_1, _reg_1) = futures::future::AbortHandle::new_pair();
+        let (handle_2, _reg_2) = futures::future::AbortHandle::new_pair();
+        let probe_2 = handle_2.clone();
+        let guard_1 = handles.register(Some("session-1"), "run-session-1", handle_1);
+        let _guard_2 = handles.register(Some("session-2"), "run-session-2", handle_2);
+        handles.cancel("session-1");
+        assert!(!probe_2.is_aborted());
+        drop(guard_1);
+        assert!(handles.inner.lock().unwrap().contains_key("session-2"));
     }
 
     #[test]
     fn mutate_if_idle_refuses_in_flight_sessions_without_mutating() {
         let handles = StreamingRunHandles::new();
         let (handle, _reg) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-1", handle);
+        let guard = handles.register(Some("session-1"), "run-session-1", handle);
 
         let mut mutated = false;
         let err = handles
@@ -4159,7 +4828,7 @@ mod streaming_run_handles_tests {
         let result = handles.mutate_if_idle(["session-2"], || Ok("archived"));
         assert_eq!(result.unwrap(), "archived");
 
-        handles.cancel("session-1");
+        drop(guard);
         assert!(handles.mutate_if_idle(["session-1"], || Ok(())).is_ok());
     }
 
@@ -4185,12 +4854,100 @@ mod streaming_run_handles_tests {
 
         let (handle_1, _reg_1) = futures::future::AbortHandle::new_pair();
         let (handle_2, _reg_2) = futures::future::AbortHandle::new_pair();
-        handles.insert("session-1", "run-1", handle_1);
-        handles.insert("session-2", "run-2", handle_2);
+        let guard_1 = handles.register(Some("session-1"), "run-session-1", handle_1);
+        let _guard_2 = handles.register(Some("session-2"), "run-session-2", handle_2);
+        // A cancelled turn is still excluded while its registration lives.
         handles.cancel("session-1");
 
         let in_flight = handles.mutate_excluding_in_flight(|in_flight| in_flight.clone());
+        assert_eq!(
+            in_flight,
+            HashSet::from(["session-1".to_string(), "session-2".to_string()])
+        );
+
+        drop(guard_1);
+        let in_flight = handles.mutate_excluding_in_flight(|in_flight| in_flight.clone());
         assert_eq!(in_flight, HashSet::from(["session-2".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn cancel_run_aborts_only_the_targeted_run() {
+        let handles = StreamingRunHandles::new();
+        let mut older = Box::pin(handles.run_turn(
+            Some("session-1"),
+            "run-older",
+            futures::future::pending::<()>(),
+            || (),
+        ));
+        let mut newest = Box::pin(handles.run_turn(
+            Some("session-1"),
+            "run-newest",
+            async { "newest ran" },
+            || "newest cancelled",
+        ));
+        assert!(futures::poll!(&mut older).is_pending());
+        assert!(futures::poll!(&mut newest).is_pending());
+
+        handles.cancel_run("run-older");
+
+        assert!(futures::poll!(&mut older).is_ready());
+        match futures::poll!(&mut newest) {
+            futures::task::Poll::Ready(result) => assert_eq!(result, "newest ran"),
+            futures::task::Poll::Pending => panic!("newest run remained queued"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tombstoned_registration_is_aborted_on_arrival() {
+        let handles = StreamingRunHandles::new();
+        handles.cancel_run("run-tombstoned");
+
+        let result = handles
+            .run_turn(
+                Some("session-1"),
+                "run-tombstoned",
+                async { panic!("tombstoned turn executed") },
+                || "cancelled",
+            )
+            .await;
+
+        assert_eq!(result, "cancelled");
+        assert!(!handles
+            .inner
+            .lock()
+            .unwrap()
+            .tombstones
+            .contains("run-tombstoned"));
+        handles.mutate_if_idle(["session-1"], || Ok(())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sessionless_run_can_be_cancelled_by_id() {
+        let handles = StreamingRunHandles::new();
+        let mut turn = Box::pin(handles.run_turn(
+            None,
+            "run-local",
+            futures::future::pending::<&'static str>(),
+            || "cancelled",
+        ));
+        assert!(futures::poll!(&mut turn).is_pending());
+        let mut other =
+            Box::pin(handles.run_turn(None, "run-local-other", async { "ran" }, || "cancelled"));
+        match futures::poll!(&mut other) {
+            futures::task::Poll::Ready(result) => assert_eq!(result, "ran"),
+            futures::task::Poll::Pending => panic!("sessionless run waited on a FIFO permit"),
+        }
+
+        handles.mutate_excluding_in_flight(|in_flight| assert!(in_flight.is_empty()));
+        handles.mutate_if_idle(["any-session"], || Ok(())).unwrap();
+
+        handles.cancel_run("run-local");
+
+        match futures::poll!(&mut turn) {
+            futures::task::Poll::Ready(result) => assert_eq!(result, "cancelled"),
+            futures::task::Poll::Pending => panic!("sessionless run was not aborted"),
+        }
+        assert!(handles.inner.lock().unwrap().is_empty());
     }
 }
 
@@ -4243,37 +5000,37 @@ mod session_export {
 
     #[test]
     fn slice_display_transcript_returns_tail_and_earlier_pages() {
-        let raw = serde_json::json!([
+        let entries = serde_json::json!([
             {"role": "user", "content": "e0"},
             {"role": "assistant", "content": "e1"},
             {"role": "user", "content": "e2"},
             {"role": "assistant", "content": "e3"},
             {"role": "user", "content": "e4"},
-        ])
-        .to_string();
+        ]);
+        let transcript_entries = entries.as_array().unwrap();
 
         // First page: the last two entries.
-        let (page, start, total) = slice_display_transcript(&raw, Some(2), None);
+        let (page, start, total) = slice_display_transcript(transcript_entries, Some(2), None);
         assert_eq!((start, total), (3, 5));
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries[0]["content"], "e3");
         assert_eq!(entries[1]["content"], "e4");
 
         // Earlier page: the two entries before index 3.
-        let (page, start, total) = slice_display_transcript(&raw, Some(2), Some(3));
+        let (page, start, total) = slice_display_transcript(transcript_entries, Some(2), Some(3));
         assert_eq!((start, total), (1, 5));
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries[0]["content"], "e1");
         assert_eq!(entries[1]["content"], "e2");
 
         // Tail larger than the range clamps to the start of the transcript.
-        let (page, start, _) = slice_display_transcript(&raw, Some(50), Some(1));
+        let (page, start, _) = slice_display_transcript(transcript_entries, Some(50), Some(1));
         assert_eq!(start, 0);
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries.len(), 1);
 
         // No paging returns everything.
-        let (page, start, total) = slice_display_transcript(&raw, None, None);
+        let (page, start, total) = slice_display_transcript(transcript_entries, None, None);
         assert_eq!((start, total), (0, 5));
         let entries: Vec<serde_json::Value> = serde_json::from_str(&page).unwrap();
         assert_eq!(entries.len(), 5);
@@ -4497,6 +5254,23 @@ mod session_access {
         )
     }
 
+    fn archivable_session(store: &SessionStore, title: &str, workspace_id: &str) -> SessionRecord {
+        let session = store
+            .create_session(title, "openai", "gpt-4", Some(workspace_id))
+            .unwrap();
+        store.update_status(&session.id, "active").unwrap();
+        session
+    }
+
+    fn failure_reason<'a>(failures: &'a [SessionBatchFailure], id: &str) -> &'a str {
+        failures
+            .iter()
+            .find(|failure| failure.id == id)
+            .unwrap_or_else(|| panic!("missing itemized failure for {id}"))
+            .reason
+            .as_str()
+    }
+
     #[test]
     fn validate_optional_workspace_id_rejects_inactive_workspace() {
         let (_root, app_state, _session_store, first_id, second_id) = setup();
@@ -4579,6 +5353,61 @@ mod session_access {
     }
 
     #[test]
+    fn app_wide_auto_archive_archives_stale_sessions_across_registered_workspaces_and_unscoped() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+
+        let first_stale = store
+            .create_session("First stale", "openai", "gpt-4", Some(&first_id))
+            .unwrap();
+        let second_stale = store
+            .create_session("Second stale", "openai", "gpt-4", Some(&second_id))
+            .unwrap();
+        let second_recent = store
+            .create_session("Second recent", "openai", "gpt-4", Some(&second_id))
+            .unwrap();
+        let second_in_flight = store
+            .create_session("Second streaming", "openai", "gpt-4", Some(&second_id))
+            .unwrap();
+        let unscoped_stale = store
+            .create_session("Unscoped stale", "openai", "gpt-4", None)
+            .unwrap();
+
+        for id in [
+            &first_stale.id,
+            &second_stale.id,
+            &second_recent.id,
+            &second_in_flight.id,
+            &unscoped_stale.id,
+        ] {
+            store.persist_turn(id, "[]", None).unwrap();
+        }
+        store.set_updated_at_for_test(&first_stale.id, "-8 days");
+        store.set_updated_at_for_test(&second_stale.id, "-8 days");
+        store.set_updated_at_for_test(&second_recent.id, "-6 days");
+        store.set_updated_at_for_test(&second_in_flight.id, "-8 days");
+        store.set_updated_at_for_test(&unscoped_stale.id, "-8 days");
+
+        let in_flight = HashSet::from([second_in_flight.id.clone()]);
+        let archived_count = run_app_wide_auto_archive(&store, &app_state, &in_flight);
+
+        assert_eq!(archived_count, 3);
+        assert!(store
+            .get_archived_session(&first_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_archived_session(&second_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_archived_session(&unscoped_stale.id)
+            .unwrap()
+            .is_some());
+        assert!(store.get_session(&second_recent.id).unwrap().is_some());
+        assert!(store.get_session(&second_in_flight.id).unwrap().is_some());
+    }
+
+    #[test]
     fn session_lists_reject_unknown_workspaces_and_unavailable_config() {
         let (_root, app_state, _store, first_id, _) = setup();
         assert!(validate_registered_workspace_id(Some("unknown"), &app_state).is_err());
@@ -4654,6 +5483,197 @@ mod session_access {
     }
 
     #[test]
+    fn archive_batch_itemizes_failures_and_continues() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+        let valid = archivable_session(&store, "Valid", &first_id);
+        let draft = store
+            .create_session("Draft", "openai", "gpt-4", Some(&first_id))
+            .unwrap();
+        let mismatched = archivable_session(&store, "Wrong workspace", &second_id);
+        let last = archivable_session(&store, "Last", &first_id);
+        let streaming_handles = StreamingRunHandles::new();
+
+        let result = archive_sessions_in(
+            &store,
+            &app_state,
+            &streaming_handles,
+            &[
+                valid.id.clone(),
+                draft.id.clone(),
+                mismatched.id.clone(),
+                last.id.clone(),
+            ],
+        );
+
+        assert_eq!(
+            result
+                .archived
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![valid.id.as_str(), last.id.as_str()]
+        );
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            failure_reason(&result.failed, &draft.id),
+            "session is a draft"
+        );
+        assert_eq!(
+            failure_reason(&result.failed, &mismatched.id),
+            "workspace mismatch"
+        );
+        assert!(store.get_session(&draft.id).unwrap().is_some());
+        assert!(store.get_session(&mismatched.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn archive_batch_itemizes_cancelled_in_flight_sessions_without_overtaking_persistence() {
+        let (_root, app_state, store, first_id, _second_id) = setup();
+        let running = archivable_session(&store, "Running", &first_id);
+        let idle = archivable_session(&store, "Idle", &first_id);
+        let streaming_handles = StreamingRunHandles::new();
+        let (abort_handle, _registration) = futures::future::AbortHandle::new_pair();
+        let guard = streaming_handles.register(Some(&running.id), "run-running", abort_handle);
+        streaming_handles.cancel(&running.id);
+
+        let result = archive_sessions_in(
+            &store,
+            &app_state,
+            &streaming_handles,
+            &[running.id.clone(), idle.id.clone()],
+        );
+
+        assert_eq!(result.archived.len(), 1);
+        assert_eq!(result.archived[0].id, idle.id);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(
+            failure_reason(&result.failed, &running.id),
+            "session is running"
+        );
+        assert!(store.get_session(&running.id).unwrap().is_some());
+
+        drop(guard);
+        let next_pass = archive_sessions_in(
+            &store,
+            &app_state,
+            &streaming_handles,
+            std::slice::from_ref(&running.id),
+        );
+        assert_eq!(next_pass.archived.len(), 1);
+        assert!(next_pass.failed.is_empty());
+        assert!(store.get_archived_session(&running.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_batch_itemizes_failures_and_continues() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+        let first = archivable_session(&store, "First", &first_id);
+        let mismatched = archivable_session(&store, "Wrong workspace", &second_id);
+        let last = archivable_session(&store, "Last", &first_id);
+        for id in [&first.id, &mismatched.id, &last.id] {
+            store.archive_session(id).unwrap();
+        }
+
+        let result = restore_archived_sessions_in(
+            &store,
+            &app_state,
+            &[
+                first.id.clone(),
+                "missing".to_string(),
+                mismatched.id.clone(),
+                last.id.clone(),
+            ],
+        );
+
+        assert_eq!(
+            result
+                .restored
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![first.id.as_str(), last.id.as_str()]
+        );
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            failure_reason(&result.failed, "missing"),
+            "archived session not found"
+        );
+        assert_eq!(
+            failure_reason(&result.failed, &mismatched.id),
+            "workspace mismatch"
+        );
+        assert!(store.get_session(&first.id).unwrap().is_some());
+        assert!(store.get_session(&last.id).unwrap().is_some());
+        assert!(store
+            .get_archived_session(&mismatched.id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn delete_batch_itemizes_failures_and_continues() {
+        let (_root, app_state, store, first_id, second_id) = setup();
+        let first = archivable_session(&store, "First", &first_id);
+        let mismatched = archivable_session(&store, "Wrong workspace", &second_id);
+        let last = archivable_session(&store, "Last", &first_id);
+        for id in [&first.id, &mismatched.id, &last.id] {
+            store.archive_session(id).unwrap();
+        }
+
+        let result = delete_archived_sessions_in(
+            &store,
+            &app_state,
+            &[
+                first.id.clone(),
+                "missing".to_string(),
+                mismatched.id.clone(),
+                last.id.clone(),
+            ],
+        );
+
+        assert_eq!(result.deleted_count, 2);
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            failure_reason(&result.failed, "missing"),
+            "archived session not found"
+        );
+        assert_eq!(
+            failure_reason(&result.failed, &mismatched.id),
+            "workspace mismatch"
+        );
+        assert!(store.get_archived_session(&first.id).unwrap().is_none());
+        assert!(store.get_archived_session(&last.id).unwrap().is_none());
+        assert!(store
+            .get_archived_session(&mismatched.id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn batch_results_serialize_itemized_failures() {
+        let archive_result = ArchiveSessionsBatchResult {
+            archived: Vec::new(),
+            failed: vec![SessionBatchFailure {
+                id: "session-1".to_string(),
+                reason: "session is running".to_string(),
+            }],
+        };
+        let wire = serde_json::to_value(&archive_result).unwrap();
+        assert!(wire.get("archived").is_some());
+        assert_eq!(wire["failed"][0]["id"], "session-1");
+        assert_eq!(wire["failed"][0]["reason"], "session is running");
+
+        let delete_result = DeleteArchivedSessionsBatchResult {
+            deleted_count: 2,
+            failed: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&delete_result).unwrap()["deleted_count"],
+            2
+        );
+    }
+
+    #[test]
     fn authorized_session_detail_rejects_other_workspace_before_returning_data() {
         let (_root, app_state, session_store, _first_id, second_id) = setup();
         let second_session = session_store
@@ -4704,13 +5724,9 @@ mod session_access {
             .unwrap();
         session_store.delete_archived_session(&s.id).unwrap();
 
-        let imported_active = import_archived_sessions_checked(
-            &session_store,
-            &app_state,
-            &export,
-            Some(&first_id),
-        )
-        .unwrap();
+        let imported_active =
+            import_archived_sessions_checked(&session_store, &app_state, &export, Some(&first_id))
+                .unwrap();
         assert_eq!(imported_active.len(), 1);
         assert_eq!(
             imported_active[0].workspace_id.as_deref(),
@@ -4817,7 +5833,9 @@ mod custom_provider_command_tests {
             )
             .unwrap();
         assert!(!renamed.provider.has_api_key);
-        assert!(!provider_credentials::has_api_key(&keyed.provider.provider.id));
+        assert!(!provider_credentials::has_api_key(
+            &keyed.provider.provider.id
+        ));
     }
 
     #[test]
@@ -4867,9 +5885,12 @@ mod custom_provider_command_tests {
             .unwrap();
         let id = saved.provider.provider.id;
 
-        let snapshot =
-            build_model_availability([(id.clone(), true)].into_iter().collect(), Vec::new(), false)
-                .await;
+        let snapshot = build_model_availability(
+            [(id.clone(), true)].into_iter().collect(),
+            Vec::new(),
+            false,
+        )
+        .await;
         let custom = snapshot
             .providers
             .iter()
@@ -4936,21 +5957,77 @@ mod session_message_action_tests {
             &streaming_handles,
             session_actions::MessageActionRequest {
                 session_id: session.id.clone(),
-                turn_count: 1,
+                prompt_transcript_index: 2,
                 fork: false,
                 response_text: "answer 2".to_string(),
                 expected_user_turns: 2,
-                failed_response: false,
                 retry_prompt: "second".to_string(),
             },
         )
         .unwrap();
+        let (detail, _) = detail;
 
         assert_eq!(detail.id, session.id);
         assert_eq!(
             conversation::parse_model_history(detail.model_history.as_deref().unwrap()).unwrap(),
             full_history[..2],
             "the retried turn and everything after it leave Model History"
+        );
+    }
+
+    #[test]
+    fn twenty_one_pair_paginated_retry_of_the_latest_turn_is_not_stale() {
+        let session_store = SessionStore::in_memory_for_test().unwrap();
+        let app_config = AppConfigState {
+            store: Some(AppConfigStore::in_memory_for_test().unwrap()),
+            init_warning: None,
+        };
+        let streaming_handles = StreamingRunHandles::new();
+        let session = session_store
+            .create_session("Chat", "openai", "gpt-4", None)
+            .unwrap();
+        let mut transcript = Vec::new();
+        let mut history = Vec::new();
+        for turn in 0..21 {
+            transcript
+                .push(serde_json::json!({"role": "user", "content": format!("prompt {turn}")}));
+            transcript.push(serde_json::json!({"role": "assistant", "content": format!("answer {turn}"), "blocks": []}));
+            history.push(Message::user(format!("prompt {turn}")));
+            history.push(Message::assistant(format!("answer {turn}")));
+        }
+        session_store
+            .persist_turn(
+                &session.id,
+                &serde_json::to_string(&transcript).unwrap(),
+                Some(&serde_json::to_string(&history).unwrap()),
+            )
+            .unwrap();
+
+        // The first UI page contains only the last 40 entries: 20 of the 21
+        // user turns. The request nevertheless carries the prompt's absolute
+        // transcript position and the full conversation's user-turn count.
+        let detail = run_session_message_action_in(
+            &session_store,
+            &app_config,
+            &streaming_handles,
+            session_actions::MessageActionRequest {
+                session_id: session.id.clone(),
+                prompt_transcript_index: 40,
+                fork: false,
+                response_text: "answer 20".to_string(),
+                expected_user_turns: 21,
+                retry_prompt: "prompt 20".to_string(),
+            },
+        )
+        .unwrap();
+        let (detail, _) = detail;
+
+        assert_eq!(
+            conversation::parse_model_history(detail.model_history.as_deref().unwrap())
+                .unwrap()
+                .len(),
+            40,
+            "retrying the latest of 21 turns leaves the first 20 complete pairs"
         );
     }
 }

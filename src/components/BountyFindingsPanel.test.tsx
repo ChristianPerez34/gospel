@@ -5,6 +5,9 @@ import { BountyFindingsPanel } from "./BountyFindingsPanel";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
+  Channel: class {
+    onmessage: ((message: never) => void) | null = null;
+  },
 }));
 
 const findings = {

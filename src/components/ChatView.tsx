@@ -21,6 +21,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { linkSafety } from "./ExternalLinkDialog";
 import { type MessageActionCallbacks, MessageActions } from "./MessageActions";
 import { MessageBlock } from "./MessageBlock";
+import { ThinkingIndicator } from "./ThinkingIndicator";
 
 interface ChatViewProps extends MessageActionCallbacks {
   messages: Message[];
@@ -30,6 +31,7 @@ interface ChatViewProps extends MessageActionCallbacks {
   onResolveApproval?: (id: string, decision: ApprovalDecision) => Promise<void>;
   /** First transcript page still loading; the feed shows skeleton rows. */
   historyLoading?: boolean;
+  onRetryHistory?: () => void;
   /** Older transcript pages exist; a top sentinel loads them on scroll-up. */
   hasMoreHistory?: boolean;
   earlierHistoryLoading?: boolean;
@@ -112,14 +114,14 @@ function isNearBottom(element: HTMLElement) {
 function HistorySkeleton() {
   return (
     <div className="flex flex-col gap-6" data-testid="chat-history-skeleton" aria-hidden="true">
-      <div className="flex flex-col gap-2 max-w-[680px] w-full animate-pulse motion-reduce:animate-none">
+      <div className="flex flex-col gap-2 max-w-[680px] w-full">
         <div className="flex items-center gap-2">
           <span className="w-[22px] h-[22px] rounded-full bg-surface-overlay shrink-0" />
           <span className="h-3.5 w-16 rounded bg-surface-overlay" />
         </div>
         <div className="ml-[30px] h-12 rounded-lg bg-surface-elevated border border-surface-overlay w-[72%]" />
       </div>
-      <div className="flex flex-col gap-2 max-w-[680px] w-full animate-pulse motion-reduce:animate-none [animation-delay:0.15s]">
+      <div className="flex flex-col gap-2 max-w-[680px] w-full">
         <div className="flex items-center gap-2">
           <span className="w-[22px] h-[22px] rounded-[6px] bg-surface-overlay shrink-0" />
           <span className="h-3.5 w-20 rounded bg-surface-overlay" />
@@ -194,9 +196,9 @@ function RunningPill({ toolBlocks }: { toolBlocks: ToolTurnBlock[] }) {
   if (!liveStatus) return null;
 
   return (
-    <div className="running-pill sticky top-2 z-10 inline-flex max-w-full self-start rounded-full border border-surface-overlay bg-surface-base px-2 py-1 text-caption text-text-muted animate-fade-slide-in-fast motion-reduce:animate-none">
+    <div className="running-pill sticky top-2 z-10 inline-flex max-w-full self-start rounded-full border border-surface-overlay bg-surface-base px-2 py-1 text-caption text-text-muted">
       <span
-        className="mr-2 mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent-action animate-pulse motion-reduce:animate-none"
+        className="mr-2 mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent-action"
         aria-hidden="true"
       />
       <span className="truncate font-mono">{liveStatus}</span>
@@ -307,6 +309,7 @@ function ReasoningBlock({ block }: { block: ReasoningTurnBlock }) {
     <div
       className="agent-reasoning-block ml-16 w-[calc(100%-3.25rem)] min-w-0 max-w-[680px] rounded-md border border-dashed border-surface-overlay bg-surface-base/40 px-3 py-2 text-caption text-text-muted font-mono whitespace-pre-wrap [overflow-wrap:anywhere]"
       data-testid={`agent-reasoning-${block.id}`}
+      data-phase={block.phase}
       aria-live="polite"
     >
       {block.text}
@@ -314,7 +317,7 @@ function ReasoningBlock({ block }: { block: ReasoningTurnBlock }) {
   );
 }
 
-function AgentHeader({ timestamp }: { timestamp: Date }) {
+function AgentHeader({ timestamp, thinking = false }: { timestamp: Date; thinking?: boolean }) {
   const timeStr = timestamp.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
@@ -323,7 +326,9 @@ function AgentHeader({ timestamp }: { timestamp: Date }) {
   return (
     <div className="flex items-center gap-2">
       <div
-        className="agent-avatar w-[22px] h-[22px] rounded-full flex items-center justify-center font-body text-caption font-semibold shrink-0 bg-accent-action text-text-inverse"
+        className={`agent-avatar w-[22px] h-[22px] rounded-full flex items-center justify-center font-body text-caption font-semibold shrink-0 bg-accent-action text-text-inverse ${
+          thinking ? "agent-avatar--thinking" : ""
+        }`}
         aria-hidden="true"
       >
         G
@@ -360,33 +365,34 @@ function AgentTurnBlock({
   // pending: drop resolved approvals before segment coalescing and strip any
   // leftover reasoning or approval blocks from finalized messages.
   const blocks = liveBlocks.filter((block) => isRenderedTurnBlock(block, isLive));
-  const visibleBlocks =
-    blocks.length > 0 || !isThinking
-      ? blocks
-      : [{ kind: "text" as const, id: `${turnId}-thinking`, text: "Thinking..." }];
-  const toolBlocks = visibleBlocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
+  const showThinkingIndicator = blocks.length === 0 && isThinking;
+  const toolBlocks = blocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
   const showActions = Boolean(message && !currentTurn);
-  const segments = useMemo(() => coalesceBlocks(visibleBlocks), [visibleBlocks]);
+  const segments = useMemo(() => coalesceBlocks(blocks), [blocks]);
 
   return (
     <div className="agent-turn group flex flex-col gap-2" data-testid={`agent-turn-${turnId}`}>
-      <AgentHeader timestamp={timestamp} />
+      <AgentHeader timestamp={timestamp} thinking={showThinkingIndicator} />
       {isLive && toolBlocks.some((block) => block.status === "calling") && (
         <div className="running-pill-wrap ml-16 flex w-[calc(100%-3.25rem)] max-w-[960px] flex-col">
           <RunningPill toolBlocks={toolBlocks} />
         </div>
       )}
-      {segments.map((segment) =>
-        segment.kind === "text" ? (
-          <AgentTextBlock block={segment.block} live={isLive} key={segment.block.id} />
-        ) : segment.kind === "reasoning" ? (
-          <ReasoningBlock block={segment.block} key={segment.block.id} />
-        ) : (
-          <ToolTimeline
-            blocks={segment.blocks}
-            key={`tools-${segment.blocks[0].id}`}
-            onResolveApproval={onResolveApproval}
-          />
+      {showThinkingIndicator ? (
+        <ThinkingIndicator />
+      ) : (
+        segments.map((segment) =>
+          segment.kind === "text" ? (
+            <AgentTextBlock block={segment.block} live={isLive} key={segment.block.id} />
+          ) : segment.kind === "reasoning" ? (
+            <ReasoningBlock block={segment.block} key={segment.block.id} />
+          ) : (
+            <ToolTimeline
+              blocks={segment.blocks}
+              key={`tools-${segment.blocks[0].id}`}
+              onResolveApproval={onResolveApproval}
+            />
+          )
         )
       )}
       {message && !currentTurn && <VerificationRow message={message} />}
@@ -414,6 +420,7 @@ export function ChatView({
   onFork,
   actionsDisabled,
   historyLoading = false,
+  onRetryHistory,
   hasMoreHistory,
   earlierHistoryLoading = false,
   onLoadEarlier,
@@ -490,7 +497,7 @@ export function ChatView({
     scrollToBottom();
   }, [visibleTurns, scrollToBottom]);
 
-  if (isEmpty) {
+  if (isEmpty && !onRetryHistory) {
     return (
       <main className="chat-view chat-empty-state flex-1 overflow-y-auto overflow-x-hidden flex flex-col items-center justify-center">
         <div className="flex flex-col items-center gap-2">
@@ -517,7 +524,15 @@ export function ChatView({
       onScroll={updateShouldFollow}
     >
       <div className="chat-feed flex-1 flex flex-col gap-5 py-5 px-8 max-w-full">
-        {hasMoreHistory && (
+        {onRetryHistory && (
+          <>
+            <ErrorBlock message="Could not load messages for this task." />
+            <button type="button" className="chat-earlier" onClick={onRetryHistory}>
+              Retry loading messages
+            </button>
+          </>
+        )}
+        {hasMoreHistory && !historyLoading && !onRetryHistory && (
           <EarlierHistorySentinel loading={earlierHistoryLoading} onVisible={onLoadEarlier} />
         )}
         {historyLoading && <HistorySkeleton />}

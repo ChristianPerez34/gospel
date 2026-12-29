@@ -329,11 +329,7 @@ export function ActivityStep({ card, className }: ActivityStepProps) {
         <span
           className={classNames(
             "activity-step-dot h-2 w-2 shrink-0 rounded-full",
-            isRunning
-              ? "bg-accent-action animate-pulse motion-reduce:animate-none"
-              : isDenied
-                ? "bg-status-error"
-                : "bg-text-muted"
+            isRunning ? "bg-accent-action" : isDenied ? "bg-status-error" : "bg-text-muted"
           )}
           aria-hidden="true"
         />

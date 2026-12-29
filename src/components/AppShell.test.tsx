@@ -1,19 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspacesProvider } from "../hooks/useWorkspaces";
+import { deferred } from "../test/deferred";
+import { captureEvents } from "../test/events";
 import { AppShell } from "./AppShell";
 
-let capturedListeners: Record<string, ((event: { payload: unknown }) => void)[]> = {};
-
-function triggerEvent<T>(eventName: string, payload: T) {
-  const listeners = capturedListeners[eventName] ?? [];
-  for (const listener of listeners) {
-    listener({ payload });
-  }
-}
+let triggerEvent: ReturnType<typeof captureEvents>["triggerEvent"];
 
 const sampleWorkspace = {
   id: "ws-1",
@@ -65,6 +59,7 @@ function handleCommonInvoke(
     return ctx?.getActiveWorkspace?.() ?? workspaces[0] ?? sampleWorkspace;
   }
   if (cmd === "get_model_availability") return sampleAvailability;
+  if (cmd === "get_model_preferences") return JSON.stringify({ favorites: [], hidden: [] });
   if (cmd === "get_archive_policy") {
     return { workspaceId: null, retentionDays: 30, autoArchiveHours: 24 };
   }
@@ -105,19 +100,16 @@ async function startTask(message: string) {
   return input;
 }
 
+function openRecentSessionDrawer() {
+  fireEvent.click(screen.getByRole("button", { name: "History & archive" }));
+  const drawer = within(screen.getByRole("dialog", { name: "Session history" }));
+  fireEvent.click(drawer.getByRole("button", { name: "Recent" }));
+  return drawer;
+}
+
 describe("AppShell task flow", () => {
   beforeEach(() => {
-    capturedListeners = {};
-    vi.mocked(listen).mockImplementation(async (eventName, callback) => {
-      const handler = callback as (event: { payload: unknown }) => void;
-      capturedListeners[eventName] ??= [];
-      capturedListeners[eventName].push(handler);
-      return () => {
-        capturedListeners[eventName] = capturedListeners[eventName].filter(
-          (listener) => listener !== handler
-        );
-      };
-    });
+    ({ triggerEvent } = captureEvents());
 
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
       handleCommonInvoke(cmd, args)
@@ -127,6 +119,123 @@ describe("AppShell task flow", () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it("keeps newly synced models when another provider is hidden during sync", async () => {
+    const anthropicProvider = {
+      ...sampleAvailability.providers[0],
+      provider: "anthropic",
+      display_name: "Anthropic",
+    };
+    let hidden = false;
+    let synced = false;
+    let finish!: () => void;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "set_provider_visibility") hidden = !(args as { visible: boolean }).visible;
+      if (cmd === "list_custom_providers") return [];
+      if (cmd !== "get_model_availability") return handleCommonInvoke(cmd, args);
+      // Discovery snapshots visibility before fetching. Ordinary reads can
+      // reuse the old OpenAI cache until the forced fetch finishes.
+      const visible = !hidden;
+      if ((args as { forceRefresh: boolean }).forceRefresh) {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        synced = true;
+      }
+      return {
+        ...sampleAvailability,
+        providers: [
+          { ...sampleAvailability.providers[0], model_count: synced ? 2 : 1 },
+          { ...anthropicProvider, visible, model_count: visible ? 1 : 0 },
+        ],
+        available_models: [
+          ...sampleAvailability.available_models,
+          ...(synced ? [{ provider: "openai", model: "new-model" }] : []),
+          ...(visible ? [{ provider: "anthropic", model: "claude" }] : []),
+        ],
+      };
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Providers & Credentials/i }));
+    const hide = await screen.findByRole("button", { name: "Hide Anthropic from model picker" });
+    fireEvent.click(screen.getByRole("button", { name: "Sync providers" }));
+    await act(async () => fireEvent.click(hide));
+    expect(hidden).toBe(true);
+    await act(async () => finish());
+    expect(screen.getByRole("button", { name: "Show Anthropic in model picker" })).toBeDefined();
+    expect(screen.getByText("2 models")).toBeDefined();
+  });
+
+  it("blocks cleanup after an unconfirmed switch and offers recovery in the picker", async () => {
+    let fail = false;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "set_active_workspace") fail = true;
+      if (cmd === "get_active_workspace" && fail) throw new Error("read failed");
+      return handleCommonInvoke(cmd, args, { workspaces: [sampleWorkspace, otherWorkspace] });
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    const switcher = screen.getByRole("button", { name: "Switch workspace" });
+    await waitFor(() => expect(switcher.textContent).toContain(sampleWorkspace.name));
+    fireEvent.click(switcher);
+    fireEvent.click(await screen.findByRole("button", { name: /^Other Workspace/ }));
+    await screen.findByText("Could not confirm the active workspace.");
+    fireEvent.click(switcher);
+    expect(await screen.findByRole("button", { name: "Retry loading workspaces" })).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Close workspace picker" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Storage & Retention/i }));
+    const cleanup = await screen.findByRole("button", { name: "Run Cleanup" });
+    expect((cleanup as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(cleanup);
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "run_archive_maintenance")).toBe(
+      false
+    );
+  });
+
+  it("ignores expired counts returned late for the previous workspace", async () => {
+    let active = sampleWorkspace;
+    let release!: () => void;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_archive_stats") {
+        const id = (args as { workspaceId: string }).workspaceId;
+        if (id === sampleWorkspace.id) {
+          return new Promise((resolve) => {
+            release = () => resolve({ archived_count: 7, expired_count: 7 });
+          });
+        }
+        if (id === otherWorkspace.id) return { archived_count: 2, expired_count: 0 };
+      }
+      return handleCommonInvoke(cmd, args, {
+        workspaces: [sampleWorkspace, otherWorkspace],
+        getActiveWorkspace: () => active,
+        setActiveWorkspace: () => {
+          active = otherWorkspace;
+        },
+      });
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    await waitFor(() => expect(release).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Other Workspace/ }));
+    fireEvent.click(screen.getByRole("button", { name: "History & archive" }));
+    const drawer = within(screen.getByRole("dialog", { name: "Session history" }));
+    expect(await drawer.findByText(/2 archived .* 0 expired/)).toBeDefined();
+    await act(async () => release());
+    expect(drawer.getByText(/2 archived .* 0 expired/)).toBeDefined();
   });
 
   it("loads archived history across workspaces and refreshes it after restoring a session", async () => {
@@ -152,7 +261,7 @@ describe("AppShell task flow", () => {
       if (cmd === "restore_archived_sessions") {
         restoreWorkspaceId = activeWorkspace.id;
         restored = true;
-        return [record];
+        return { restored: [record], failed: [] };
       }
       return handleCommonInvoke(cmd, args, {
         workspaces: [sampleWorkspace, otherWorkspace],
@@ -180,6 +289,537 @@ describe("AppShell task flow", () => {
     await waitFor(() => expect(drawer.queryByText(record.title)).toBeNull());
     fireEvent.click(drawer.getByRole("button", { name: "Recent" }));
     expect(await drawer.findByText(record.title)).toBeDefined();
+  });
+
+  it.each([
+    false,
+    true,
+  ])("rechecks the workspace for the next archive group (readback failure: %s)", async (failRead) => {
+    let activeWorkspace = sampleWorkspace;
+    const workspaces = [sampleWorkspace, otherWorkspace];
+    const alpha = {
+      id: "alpha-session",
+      title: "Alpha workspace session",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    const beta = {
+      id: "beta-session",
+      title: "Beta workspace session",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: otherWorkspace.id,
+      updated_at: "2026-11-02 15:18:26",
+    };
+    const records = [alpha, beta];
+    const archivedIds = new Set<string>();
+    const archiveCalls: string[][] = [];
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (failRead && cmd === "get_active_workspace" && activeWorkspace === otherWorkspace) {
+        throw new Error("readback failed");
+      }
+      const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+      if (cmd === "list_sessions") {
+        return records.filter(
+          (record) => record.workspace_id === workspaceId && !archivedIds.has(record.id)
+        );
+      }
+      if (cmd === "archive_sessions") {
+        const ids = [...((args as { sessionIds: string[] }).sessionIds ?? [])];
+        archiveCalls.push(ids);
+        const selected = records.filter((record) => ids.includes(record.id));
+        if (selected.some((record) => record.workspace_id !== activeWorkspace.id)) {
+          throw new Error("workspace mismatch");
+        }
+        for (const id of ids) archivedIds.add(id);
+        return {
+          archived: selected.map((record) => ({
+            ...record,
+            archived_at: "2026-11-10 15:18:26",
+          })),
+          failed: [],
+        };
+      }
+      return handleCommonInvoke(cmd, args, {
+        workspaces,
+        getActiveWorkspace: () => activeWorkspace,
+        setActiveWorkspace: (id) => {
+          activeWorkspace = workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
+        },
+      });
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+
+    const drawer = openRecentSessionDrawer();
+    await drawer.findByText(beta.title);
+    fireEvent.click(drawer.getByRole("button", { name: `Select ${beta.title}` }));
+    fireEvent.click(drawer.getByRole("button", { name: `Select ${alpha.title}` }));
+    fireEvent.click(drawer.getByRole("button", { name: "Archive selected" }));
+
+    await waitFor(() =>
+      expect(archiveCalls).toEqual(failRead ? [[alpha.id]] : [[beta.id], [alpha.id]])
+    );
+    const switchIds = vi
+      .mocked(invoke)
+      .mock.calls.filter(([cmd]) => cmd === "set_active_workspace")
+      .map(([, args]) => (args as { id: string }).id);
+    expect(switchIds.slice(-2)).toEqual([otherWorkspace.id, sampleWorkspace.id]);
+    if (failRead) {
+      expect(
+        await screen.findByText(/Archived 1 of 2 sessions.*could not switch workspace/)
+      ).toBeDefined();
+      return;
+    }
+    await waitFor(() => {
+      expect(drawer.queryByText(alpha.title)).toBeNull();
+      expect(drawer.queryByText(beta.title)).toBeNull();
+    });
+    expect(await screen.findByText("2 sessions archived.")).toBeDefined();
+  });
+
+  it("completes a cross-workspace archive export in both workspace directions", async () => {
+    let activeWorkspace = sampleWorkspace;
+    const workspaces = [sampleWorkspace, otherWorkspace];
+    const alpha = {
+      id: "alpha-archived",
+      title: "Alpha archived session",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+      archived_at: "2026-11-03 15:18:26",
+    };
+    const beta = {
+      id: "beta-archived",
+      title: "Beta archived session",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: otherWorkspace.id,
+      updated_at: "2026-11-02 15:18:26",
+      archived_at: "2026-11-04 15:18:26",
+    };
+    const records = [alpha, beta];
+    const exportCalls: string[][] = [];
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+      if (cmd === "list_archived_sessions") {
+        return records.filter((record) => record.workspace_id === workspaceId);
+      }
+      if (cmd === "export_archived_sessions") {
+        const ids = [...((args as { sessionIds: string[] }).sessionIds ?? [])];
+        exportCalls.push(ids);
+        const selected = records.filter((record) => ids.includes(record.id));
+        if (selected.some((record) => record.workspace_id !== activeWorkspace.id)) {
+          throw new Error("workspace mismatch");
+        }
+        return JSON.stringify({
+          version: 1,
+          exported_at: "2026-11-10T15:18:26.000Z",
+          sessions: selected,
+        });
+      }
+      return handleCommonInvoke(cmd, args, {
+        workspaces,
+        getActiveWorkspace: () => activeWorkspace,
+        setActiveWorkspace: (id) => {
+          activeWorkspace = workspaces.find((workspace) => workspace.id === id) ?? activeWorkspace;
+        },
+      });
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "History & archive" }));
+    const drawer = within(screen.getByRole("dialog", { name: "Session history" }));
+    await drawer.findByText(beta.title);
+    fireEvent.click(drawer.getByRole("button", { name: `Select ${beta.title}` }));
+    fireEvent.click(drawer.getByRole("button", { name: `Select ${alpha.title}` }));
+    fireEvent.click(drawer.getByRole("button", { name: "Export selected archived sessions" }));
+
+    await waitFor(() => expect(exportCalls).toEqual([[beta.id], [alpha.id]]));
+    const switchIds = vi
+      .mocked(invoke)
+      .mock.calls.filter(([cmd]) => cmd === "set_active_workspace")
+      .map(([, args]) => (args as { id: string }).id);
+    expect(switchIds.slice(-2)).toEqual([otherWorkspace.id, sampleWorkspace.id]);
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("2 archive exports copied.")).toBeDefined();
+  });
+
+  it("reports itemized archive failures while removing the succeeded sessions", async () => {
+    const first = {
+      id: "archive-succeeds",
+      title: "Archive succeeds",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    const second = {
+      id: "archive-fails",
+      title: "Needs retry",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 14:18:26",
+    };
+    const archivedIds = new Set<string>();
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+      if (cmd === "list_sessions") {
+        return [first, second].filter(
+          (record) => record.workspace_id === workspaceId && !archivedIds.has(record.id)
+        );
+      }
+      if (cmd === "archive_sessions") {
+        archivedIds.add(first.id);
+        return {
+          archived: [{ ...first, archived_at: "2026-11-10 15:18:26" }],
+          failed: [{ id: second.id, reason: "session is running" }],
+        };
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+
+    const drawer = openRecentSessionDrawer();
+    await drawer.findByText(first.title);
+    fireEvent.click(drawer.getByRole("button", { name: "Select visible" }));
+    fireEvent.click(drawer.getByRole("button", { name: "Archive selected" }));
+
+    expect(
+      await screen.findByText(
+        'Archived 1 of 2 sessions. 1 failed: "Needs retry" (session is running)'
+      )
+    ).toBeDefined();
+    await waitFor(() => expect(drawer.queryByText(first.title)).toBeNull());
+    expect(drawer.getByText(second.title)).toBeDefined();
+  });
+
+  it("reloads session history even when an archive batch rejects", async () => {
+    const record = {
+      id: "archive-rejects",
+      title: "Archive rejects",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+      if (cmd === "list_sessions") {
+        return workspaceId === record.workspace_id ? [record] : [];
+      }
+      if (cmd === "archive_sessions") throw new Error("database unavailable");
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+
+    const drawer = openRecentSessionDrawer();
+    await drawer.findByText(record.title);
+    const listCallsBefore = vi
+      .mocked(invoke)
+      .mock.calls.filter(([cmd]) => cmd === "list_sessions").length;
+    fireEvent.click(drawer.getByRole("button", { name: `Archive ${record.title}` }));
+
+    await waitFor(() => {
+      const listCalls = vi
+        .mocked(invoke)
+        .mock.calls.filter(([cmd]) => cmd === "list_sessions").length;
+      expect(listCalls).toBeGreaterThan(listCallsBefore);
+    });
+    expect(
+      await screen.findByText(
+        'Archived 0 of 1 session. 1 failed: "Archive rejects" (database unavailable)'
+      )
+    ).toBeDefined();
+  });
+
+  it("disables and guards archive actions while a batch is in flight", async () => {
+    const record = {
+      id: "archive-pending",
+      title: "Archive pending",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    let archiveCalls = 0;
+    let finishArchive: ((value: unknown) => void) | undefined;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+      if (cmd === "list_sessions") {
+        return workspaceId === record.workspace_id ? [record] : [];
+      }
+      if (cmd === "archive_sessions") {
+        archiveCalls += 1;
+        return new Promise((resolve) => {
+          finishArchive = resolve;
+        });
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+
+    const drawer = openRecentSessionDrawer();
+    await drawer.findByText(record.title);
+    const archiveWorkspace = drawer.getByRole("button", { name: "Archive workspace" });
+    await waitFor(() => expect((archiveWorkspace as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(archiveWorkspace);
+    fireEvent.click(archiveWorkspace);
+
+    await waitFor(() => expect(archiveCalls).toBe(1));
+    await waitFor(() =>
+      expect(
+        (drawer.getByRole("button", { name: "Archive workspace" }) as HTMLButtonElement).disabled
+      ).toBe(true)
+    );
+    finishArchive?.({
+      archived: [],
+      failed: [{ id: record.id, reason: "database unavailable" }],
+    });
+    await waitFor(() =>
+      expect(
+        (drawer.getByRole("button", { name: "Archive workspace" }) as HTMLButtonElement).disabled
+      ).toBe(false)
+    );
+  });
+
+  it("shows both identical replies after archiving and restoring a completed task", async () => {
+    const record = {
+      id: "repeat",
+      title: "Repeated answers",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    const archivedRecord = { ...record, archived_at: "2026-11-01 16:18:26" };
+    const transcript = [
+      { role: "user", content: "First question" },
+      { role: "assistant", content: "Same answer" },
+    ];
+    let archived = false;
+    let runId: string | undefined;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "list_sessions") return archived ? [] : [record];
+      if (cmd === "list_archived_sessions") return archived ? [archivedRecord] : [];
+      if (cmd === "get_session")
+        return {
+          id: record.id,
+          display_transcript: JSON.stringify(transcript),
+          transcript_start: 0,
+          transcript_total: transcript.length,
+          user_turn_total: transcript.length / 2,
+        };
+      if (cmd === "complete_streaming") runId = (args as { runId: string }).runId;
+      if (cmd === "archive_sessions") {
+        archived = true;
+        return { archived: [archivedRecord], failed: [] };
+      }
+      if (cmd === "restore_archived_sessions") {
+        archived = false;
+        return { restored: [record], failed: [] };
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    fireEvent.click(await within(screen.getByTestId("task-rail")).findByText(record.title));
+    const chat = () => within(screen.getByRole("main"));
+    await chat().findByText("Same answer");
+    fireEvent.change(screen.getByRole("textbox", { name: "Message input" }), {
+      target: { value: "Second question" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(runId).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Gospel command center" }));
+    await act(async () => triggerEvent("sessions-auto-archived", 1));
+    fireEvent.click(within(screen.getByTestId("task-rail")).getByText(record.title));
+    expect(chat().getByText("Second question")).toBeDefined();
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "get_session")).toHaveLength(1);
+    transcript.push(
+      { role: "user", content: "Second question" },
+      { role: "assistant", content: "Same answer" }
+    );
+    await act(async () => triggerEvent("llm-done", { runId, response: "Same answer" }));
+    expect(chat().getAllByText("Same answer")).toHaveLength(2);
+
+    const drawer = openRecentSessionDrawer();
+    fireEvent.click(drawer.getByRole("button", { name: `Archive ${record.title}` }));
+    await waitFor(() => expect(drawer.queryByText(record.title)).toBeNull());
+    fireEvent.click(drawer.getByRole("button", { name: "Archived" }));
+    fireEvent.click(await drawer.findByRole("button", { name: `Restore ${record.title}` }));
+    await waitFor(() => expect(drawer.queryByText(record.title)).toBeNull());
+    fireEvent.click(drawer.getByRole("button", { name: "Recent" }));
+    fireEvent.click(await drawer.findByText(record.title));
+    await chat().findByText("First question");
+    expect(chat().getAllByText("Same answer")).toHaveLength(2);
+    expect(chat().getByText("Second question")).toBeDefined();
+  });
+
+  it("keeps an unreadable task blocked until retry loads its transcript", async () => {
+    let reads = 0;
+    let listed = true;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "list_sessions") {
+        if (!listed) return [];
+        return [
+          {
+            id: "existing",
+            title: "Existing task",
+            provider: "openai",
+            model: "gpt-4o",
+            status: "active",
+            workspace_id: sampleWorkspace.id,
+            updated_at: "2026-11-01 15:18:26",
+          },
+        ];
+      }
+      if (cmd === "get_session") {
+        if (++reads === 1) throw new Error("read failed");
+        return {
+          id: "existing",
+          display_transcript: JSON.stringify([{ role: "user", content: "Prior question" }]),
+          transcript_start: 0,
+          transcript_total: 1,
+          user_turn_total: 1,
+        };
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    const rail = screen.getByTestId("task-rail");
+    fireEvent.click(await within(rail).findByText("Existing task"));
+    const input = (await screen.findByRole("textbox", {
+      name: "Message input",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(reads).toBe(1));
+    listed = false;
+    await act(async () => triggerEvent("sessions-auto-archived", 1));
+    await waitFor(() => expect(within(rail).queryByText("Existing task")).toBeNull());
+    expect(screen.queryByText("What can I help you with?")).toBeNull();
+    expect(input.disabled).toBe(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry loading messages" }));
+    await screen.findByText("Prior question");
+    expect(input.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: "follow up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: "existing", prompt: "follow up" })
+      )
+    );
+  });
+
+  it("refreshes history and closes an open session when sessions-auto-archived fires", async () => {
+    let archived = false;
+    const staleRecord = {
+      id: "stale-session",
+      title: "Stale conversation",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "active",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    const archivedRecord = {
+      ...staleRecord,
+      archived_at: "2026-11-10 15:18:26",
+    };
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const workspaceId = (args as { workspaceId?: string } | undefined)?.workspaceId;
+      if (cmd === "list_sessions") {
+        return workspaceId === sampleWorkspace.id && !archived ? [staleRecord] : [];
+      }
+      if (cmd === "list_archived_sessions") {
+        return workspaceId === sampleWorkspace.id && archived ? [archivedRecord] : [];
+      }
+      if (cmd === "get_session") {
+        return {
+          id: staleRecord.id,
+          title: staleRecord.title,
+          provider: staleRecord.provider,
+          model: staleRecord.model,
+          status: staleRecord.status,
+          workspace_id: staleRecord.workspace_id,
+          display_transcript: JSON.stringify([{ role: "user", content: "Old question" }]),
+          transcript_start: 0,
+          transcript_total: 1,
+          created_at: staleRecord.updated_at,
+          updated_at: staleRecord.updated_at,
+        };
+      }
+      return handleCommonInvoke(cmd, args);
+    });
+
+    render(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+
+    const rail = screen.getByTestId("task-rail");
+    fireEvent.click(await within(rail).findByText(staleRecord.title));
+    expect(await screen.findByText("Old question")).toBeDefined();
+
+    archived = true;
+    await act(async () => {
+      triggerEvent("sessions-auto-archived", 1);
+    });
+
+    await waitFor(() => expect(within(rail).queryByText(staleRecord.title)).toBeNull());
+    expect(screen.queryByText("Old question")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "History & archive" }));
+    const drawer = within(screen.getByRole("dialog", { name: "Session history" }));
+    fireEvent.click(drawer.getByRole("button", { name: "Archived" }));
+    expect(await drawer.findByText(staleRecord.title)).toBeDefined();
   });
 
   it("reports history load failures instead of silently leaving an empty drawer", async () => {
@@ -222,6 +862,48 @@ describe("AppShell task flow", () => {
 
     expect(await screen.findByText(/Failed to load session history/)).toBeDefined();
     expect((await screen.findAllByText(record.title)).length).toBeGreaterThan(0);
+  });
+
+  it("orders a live task ahead of older backend sessions using their UTC timestamps", async () => {
+    vi.stubEnv("TZ", "America/Puerto_Rico");
+    try {
+      const record = {
+        id: "older-backend-session",
+        title: "Older backend task",
+        provider: "openai",
+        model: "gpt-4o",
+        status: "active",
+        workspace_id: sampleWorkspace.id,
+        updated_at: new Date(Date.now() - 3 * 60 * 60 * 1000)
+          .toISOString()
+          .slice(0, 19)
+          .replace("T", " "),
+      };
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "list_sessions") return [record];
+        if (cmd === "create_session") return { id: "fresh-task" };
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      await screen.findByRole("textbox", { name: "Message input" });
+
+      const rows = within(screen.getByRole("list", { name: "Recent" })).getAllByRole("button");
+      expect(rows.map((row) => row.getAttribute("title"))).toEqual([
+        "New chat — Test Workspace",
+        "Older backend task — Test Workspace",
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps variant commands for the active model after hiding it", async () => {
@@ -1333,6 +2015,53 @@ describe("AppShell task flow", () => {
       });
     });
 
+    it("keeps the active draft and its pending selection when a history refresh omits drafts", async () => {
+      const save = deferred<void>();
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "get_model_availability") return twoModelAvailability;
+        if (cmd === "create_session") return { id: "active-draft" };
+        if (cmd === "list_sessions") return [];
+        if (cmd === "update_session_model_selection") return save.promise;
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      const input = screen.getByRole("textbox", { name: "Message input" });
+      fireEvent.change(input, { target: { value: "draft prompt" } });
+      fireEvent.click(screen.getByRole("button", { name: "Select model" }));
+      fireEvent.click(screen.getByRole("option", { name: /claude-sonnet/ }));
+      expect(invoke).toHaveBeenCalledWith(
+        "update_session_model_selection",
+        expect.objectContaining({ sessionId: "active-draft" })
+      );
+      vi.mocked(invoke).mockClear();
+      await act(async () => triggerEvent("sessions-auto-archived", 1));
+      expect(invoke).toHaveBeenCalledWith("list_sessions", { workspaceId: "ws-1" });
+      expect(screen.getByRole("button", { name: "Select model" }).textContent).toContain(
+        "claude-sonnet"
+      );
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.getByDisplayValue("draft prompt")).toBeTruthy();
+      expect(invoke).not.toHaveBeenCalledWith("complete_streaming", expect.anything());
+      await act(async () => save.resolve());
+      await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({
+          sessionId: "active-draft",
+          model: "claude-sonnet",
+          prompt: "draft prompt",
+        })
+      );
+    });
+
     it("rolls back workspace last model memory when update_session_model_selection fails", async () => {
       vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "get_model_availability") return twoModelAvailability;
@@ -1368,6 +2097,108 @@ describe("AppShell task flow", () => {
         model: "gpt-4o",
         variant: null,
       });
+    });
+
+    const reviewer = {
+      name: "reviewer",
+      description: "Review",
+      source: "Workspace",
+      tools: [],
+      skills: [],
+      network: false,
+    };
+
+    it("keeps a confirmed agent clear when an older session list arrives late", async () => {
+      const record = {
+        id: "existing",
+        title: "Review task",
+        agent_id: "reviewer",
+        provider: "openai",
+        model: "gpt-4o",
+        workspace_id: sampleWorkspace.id,
+        status: "active",
+        updated_at: "2026-11-01 15:18:26",
+      };
+      let delayed = false;
+      let release!: () => void;
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "list_sessions") {
+          if (delayed)
+            return new Promise((resolve) => {
+              release = () => resolve([{ ...record, title: "Updated title" }]);
+            });
+          return [record];
+        }
+        if (cmd === "get_session")
+          return {
+            id: record.id,
+            display_transcript: "[]",
+            transcript_start: 0,
+            transcript_total: 0,
+            user_turn_total: 0,
+          };
+        if (cmd === "list_agents") return [reviewer];
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      const rail = within(screen.getByTestId("task-rail"));
+      fireEvent.click(await rail.findByText(record.title));
+      const select = (await screen.findByLabelText("Select agent")) as HTMLSelectElement;
+      await waitFor(() => expect(select.disabled).toBe(false));
+      expect(select.value).toBe("reviewer");
+      delayed = true;
+      await act(async () => triggerEvent("sessions-auto-archived", 1));
+      await act(async () => fireEvent.change(select, { target: { value: "" } }));
+      expect(invoke).toHaveBeenCalledWith("set_session_agent", {
+        sessionId: record.id,
+        agentId: null,
+      });
+      await act(async () => release());
+      await rail.findByText("Updated title");
+      expect(select.value).toBe("");
+    });
+
+    it("sends with the last saved agent after a rejected change", async () => {
+      let rejectChange!: () => void;
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "list_agents") return [reviewer];
+        if (cmd === "create_session") return { id: "agent-task" };
+        if (cmd === "set_session_agent" && (args as { agentId: string | null }).agentId === null) {
+          return new Promise((_, reject) => {
+            rejectChange = () => reject(new Error("write failed"));
+          });
+        }
+        return handleCommonInvoke(cmd, args);
+      });
+      render(
+        <WorkspacesProvider>
+          <AppShell />
+        </WorkspacesProvider>
+      );
+      await openTaskSetup();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Continue to chat" }))
+      );
+      const select = (await screen.findByLabelText("Select agent")) as HTMLSelectElement;
+      const input = screen.getByRole("textbox", { name: "Message input" }) as HTMLTextAreaElement;
+      await act(async () => fireEvent.change(select, { target: { value: "reviewer" } }));
+      expect(select.value).toBe("reviewer");
+      fireEvent.change(select, { target: { value: "" } });
+      const blocked = input.disabled;
+      await act(async () => rejectChange());
+      await screen.findByText(/Failed to save agent selection/);
+      fireEvent.change(input, { target: { value: "hello" } });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: "agent-task", agentId: "reviewer" })
+      );
+      expect(select.value).toBe("reviewer");
+      expect(blocked).toBe(true);
     });
 
     it("displays discovered agents when typing @ in chat and delegates on send", async () => {

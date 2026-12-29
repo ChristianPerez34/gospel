@@ -14,6 +14,9 @@ const mockState = vi.hoisted(() => ({
 
 vi.mock("@tauri-apps/api/core", () => {
   return {
+    Channel: class {
+      onmessage: ((message: never) => void) | null = null;
+    },
     invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "get_approval_policy") return mockState.policy;
       if (cmd === "set_autonomy_mode") {

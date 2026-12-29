@@ -16,6 +16,10 @@ default-run = "gospel"
 name = "gospel_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+e2e = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -24,7 +28,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+yaml_serde = "0.10"
 rig = { version = "0.47", default-features = false, features = ["reqwest", "agent", "derive", "rustls", "rmcp"] }
 rmcp = { version = "3.9", features = [
     "client",
@@ -54,6 +58,11 @@ shell-words = "1"
 agent-client-protocol = { version = "=5.5.1", default-features = false, features = ["process", "unstable_auth_status", "unstable_session_fork", "unstable_session_options"] }
 reqwest-rmcp = { package = "reqwest", version = "0.13.2" }
 http = "1"
+tokio-tungstenite = "0.28"
+tauri-plugin-wdio = { version = "=1.5.1", optional = true }
+tauri-plugin-wdio-webdriver = { version = "=1.5.1", optional = true }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 rig = { version = "0.47", default-features = false, features = ["test-utils"] }
+spock_trace = { version = "0.17.0", features = ["tracing"] }

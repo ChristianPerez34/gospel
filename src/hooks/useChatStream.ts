@@ -1,6 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { RunLifecycle } from "../runLifecycle";
 import {
   applySubagentStepToTurn,
   applyVerificationStep,
@@ -111,6 +112,24 @@ interface LlmErrorPayload {
   message: string;
 }
 
+interface LlmCancelledPayload {
+  runId?: string;
+}
+
+type FinalizeOutcome =
+  | { kind: "done"; response?: string }
+  | { kind: "error"; code?: string; message?: string }
+  | { kind: "cancelled" };
+
+/** Tauri serializes a backend `LlmErrorDto` rejection as a plain object with
+ * string `code` and `message` fields. Transport/IPC failures do not have that
+ * shape. */
+export function isBackendStreamError(error: unknown): error is { code: string; message: string } {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { code?: unknown; message?: unknown };
+  return typeof candidate.code === "string" && typeof candidate.message === "string";
+}
+
 interface LlmSubagentPayload {
   runId?: string;
   /** Parent tool call; null for verification, which runs after the turn. */
@@ -128,10 +147,6 @@ interface LlmVerificationPayload {
 
 /** Buffered sub-agent report text for one session, by parent tool call. */
 type PendingSubagentText = Map<string, { agent: SubagentKind; text: string }>;
-
-/** Verification arrives after its run finishes; remember enough recent runs
- * to route it to the reply it checks. */
-const MAX_COMPLETED_RUNS = 50;
 
 function appendTextToTurn(turn: CurrentTurn, text: string): CurrentTurn {
   const blocks = [...turn.blocks];
@@ -293,13 +308,10 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     turn: CurrentTurn;
   } | null>(null);
   const currentTurnRef = useRef<CurrentTurn | null>(null);
-  const activeRunIdRef = useRef<string | null>(null);
-  /** All in-flight run ids (control-plane: multiple tasks may run at once). */
-  const activeRunIdsRef = useRef<Set<string>>(new Set());
-  /** runId -> sessionId captured at startStream time (events carry runId
-   * only). Maps to the frontend Session.id so every run — including
-   * local-only ones with no backend session — routes to a real session. */
-  const runSessionMapRef = useRef<Map<string, string | null>>(new Map());
+  /** Control-plane truth for every in-flight run, keyed by runId. The owner
+   * makes terminal transitions exactly-once; focus only chooses where blocks
+   * are rendered, never whether a run finalizes. */
+  const [lifecycle] = useState(() => new RunLifecycle());
   /** Live turns for background (non-focused) sessions, keyed by sessionId. */
   const backgroundTurnsRef = useRef<Map<string | null, CurrentTurn>>(new Map());
   // Buffered streamed text per session: accepted `llm-token` events append to
@@ -314,13 +326,13 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   // Sub-agent report text streams token by token too; it is buffered and
   // flushed alongside the session's main text.
   const pendingSubagentTextRef = useRef<Map<string | null, PendingSubagentText>>(new Map());
-  /** runId -> finalized reply, kept after the run ends for verification. */
-  const completedRunsRef = useRef<Map<string, { sessionId: string | null; messageId: string }>>(
-    new Map()
-  );
   const prevFocusedSessionRef = useRef(focusedSessionId);
   const turnSequenceRef = useRef(0);
   const optionsRef = useRef(options);
+  const streamHandlersRef = useRef<Map<string, (event: { payload: unknown }) => void>>(new Map());
+  const pendingVerificationRef = useRef<
+    Map<string, { steps: SubagentStep[]; outcome?: LlmVerificationPayload }>
+  >(new Map());
   useLayoutEffect(() => {
     optionsRef.current = options;
   }, [options]);
@@ -366,16 +378,16 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   const clearCurrentTurn = useCallback(() => {
     clearPendingForSession(getFocusedSession());
     currentTurnRef.current = null;
-    activeRunIdRef.current = null;
     setFocusedTurn(null);
   }, [clearPendingForSession, getFocusedSession]);
 
   const sessionForRun = useCallback(
     (runId: unknown): string | null => {
       if (typeof runId !== "string") return getFocusedSession();
-      return runSessionMapRef.current.get(runId) ?? getFocusedSession();
+      const mapped = lifecycle.sessionOf(runId);
+      return mapped === undefined ? getFocusedSession() : mapped;
     },
-    [getFocusedSession]
+    [getFocusedSession, lifecycle]
   );
 
   const emitStatus = useCallback(
@@ -424,18 +436,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     [clearPendingForSession, getFocusedSession, updateCurrentTurn, updateBackgroundTurn]
   );
 
-  const clearRun = useCallback((runId: string | null) => {
-    if (runId) {
-      activeRunIdsRef.current.delete(runId);
-      runSessionMapRef.current.delete(runId);
-    }
-    if (activeRunIdRef.current && runId === activeRunIdRef.current) {
-      const remaining = Array.from(activeRunIdsRef.current);
-      activeRunIdRef.current =
-        remaining.length > 0 ? (remaining[remaining.length - 1] ?? null) : null;
-    }
-  }, []);
-
   // The rendered turn is checked against its owner even on the first commit
   // after a switch. Move the turns and their buffers only once focus commits.
   useLayoutEffect(() => {
@@ -448,9 +448,9 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     currentTurnRef.current = incoming;
     setFocusedTurn(incoming ? { sessionId: focusedSessionId, turn: incoming } : null);
 
-    const previousIsRunning = Array.from(runSessionMapRef.current.entries()).some(
-      ([runId, mapped]) => mapped === previous && activeRunIdsRef.current.has(runId)
-    );
+    const previousIsRunning = lifecycle
+      .activeRuns()
+      .some((runId) => lifecycle.sessionOf(runId) === previous);
     if (previousIsRunning) {
       if (outgoing) backgroundTurnsRef.current.set(previous, outgoing);
       if (!flushPendingForSession(previous) && outgoing) {
@@ -460,7 +460,159 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       clearPendingForSession(previous);
     }
     flushPendingForSession(focusedSessionId);
-  }, [clearPendingForSession, flushPendingForSession, focusedSessionId]);
+  }, [clearPendingForSession, flushPendingForSession, focusedSessionId, lifecycle]);
+
+  // A runId-less completion is legacy/test traffic. When exactly one session
+  // is in flight it still belongs to that session; undefined means there is
+  // no unique owner and the legacy focused path applies. Null is a real
+  // session key here, not the absence of a match.
+  const singleActiveSession = useCallback((): string | null | undefined => {
+    const sessions = new Set<string | null>();
+    for (const runId of lifecycle.activeRuns()) {
+      const mapped = lifecycle.sessionOf(runId);
+      if (mapped !== undefined) sessions.add(mapped);
+    }
+    return sessions.size === 1 ? Array.from(sessions)[0] : undefined;
+  }, [lifecycle]);
+
+  /** Finalize whichever turn object renders this session. The session is
+   * already resolved by the lifecycle owner; focus only decides whether the
+   * blocks live in currentTurnRef or the background stash. */
+  const finalizeSessionTurn = useCallback(
+    (sessionId: string | null, outcome: FinalizeOutcome, runId: string | null): boolean => {
+      flushPendingForSession(sessionId);
+      const focused = getFocusedSession();
+      const unroutedStandaloneView = optionsRef.current.sessionId === undefined;
+      const useVisibleTurn = sessionId === focused || unroutedStandaloneView;
+      const finalTurn = useVisibleTurn
+        ? currentTurnRef.current
+        : (backgroundTurnsRef.current.get(sessionId) ?? null);
+      const rawBlocks = finalTurn?.blocks ?? [];
+      const blocks =
+        outcome.kind === "done" ? finalizedTurnBlocks(rawBlocks) : cancelledTurnBlocks(rawBlocks);
+      const derivedContent = joinTextBlocks(blocks);
+      const messageId = finalTurn?.id ?? generateTurnId();
+      let message: Message | null = null;
+
+      if (outcome.kind === "done") {
+        const payloadContent = outcome.response ?? "";
+        const content = payloadContent || derivedContent || "";
+        if (content || blocks.length > 0) {
+          message = {
+            id: messageId,
+            role: "agent",
+            content: content || "Completed.",
+            timestamp: new Date(),
+            blocks: blocks.length > 0 ? blocks : undefined,
+          };
+        }
+      } else if (outcome.kind === "error") {
+        if (outcome.message || derivedContent || blocks.length > 0) {
+          message = {
+            id: messageId,
+            role: "agent",
+            content: derivedContent || "",
+            timestamp: new Date(),
+            error: outcome.message || "Completion failed.",
+            blocks: blocks.length > 0 ? blocks : undefined,
+          };
+        }
+      } else {
+        message = {
+          id: messageId,
+          role: "agent",
+          content: derivedContent || "Stream cancelled by user.",
+          timestamp: new Date(),
+          blocks: blocks.length > 0 ? blocks : undefined,
+        };
+      }
+
+      if (message) {
+        const finalizedMessage = message;
+        if (optionsRef.current.onMessagesForSession) {
+          optionsRef.current.onMessagesForSession(sessionId, (prev) => [...prev, finalizedMessage]);
+        } else {
+          optionsRef.current.onMessages?.((prev) => [...prev, finalizedMessage]);
+        }
+        if (outcome.kind === "done" && runId) {
+          lifecycle.complete(runId, sessionId, finalizedMessage.id);
+        }
+      }
+
+      // Only the focused session owns the visible turn. Background sessions
+      // clean their stash without discarding an unrelated in-progress view.
+      if (sessionId === focused || unroutedStandaloneView) {
+        clearCurrentTurn();
+      }
+      backgroundTurnsRef.current.delete(sessionId);
+      clearPendingForSession(sessionId);
+      optionsRef.current.onLiveTurnForSession?.(sessionId, null);
+      emitStatus(sessionId, outcome.kind === "error" ? "error" : "connected");
+
+      if (outcome.kind === "error") {
+        if (outcome.code === "API_KEY_MISSING" || outcome.code === "ENTITLEMENT_FAILED") {
+          optionsRef.current.onErrorToast?.(outcome.message || "Completion failed.", {
+            label: "Open Settings",
+            onClick: optionsRef.current.onOpenSettings ?? (() => {}),
+          });
+        } else if (outcome.code === "AUTH_EXPIRED") {
+          optionsRef.current.onErrorToast?.(outcome.message || "Completion failed.", {
+            label: "Sign in again",
+            onClick: optionsRef.current.onOpenSettings ?? (() => {}),
+          });
+        } else {
+          optionsRef.current.onErrorToast?.(outcome.message || "Completion failed.", {
+            label: "Retry",
+            onClick: optionsRef.current.onRetry ?? (() => {}),
+          });
+        }
+      }
+      return true;
+    },
+    [
+      clearCurrentTurn,
+      clearPendingForSession,
+      emitStatus,
+      flushPendingForSession,
+      generateTurnId,
+      getFocusedSession,
+      lifecycle,
+    ]
+  );
+
+  /** Exactly-once terminal transition for one run. The owner is terminated
+   * before rendering side effects so duplicate terminal events are absorbed
+   * even if a callback reenters the hook. */
+  const finalizeRun = useCallback(
+    (runId: string | null, outcome: FinalizeOutcome): boolean => {
+      let sessionId: string | null;
+      if (typeof runId === "string") {
+        const mapped = lifecycle.sessionOf(runId);
+        if (mapped === undefined) return false;
+        if (!lifecycle.terminate(runId)) return false;
+        sessionId = mapped;
+      } else {
+        const single = singleActiveSession();
+        sessionId = single === undefined ? getFocusedSession() : single;
+        if (single !== undefined) lifecycle.terminateSession(single);
+      }
+      if (outcome.kind !== "done" && runId) {
+        pendingVerificationRef.current.delete(runId);
+      }
+      return finalizeSessionTurn(sessionId, outcome, runId);
+    },
+    [finalizeSessionTurn, getFocusedSession, lifecycle, singleActiveSession]
+  );
+
+  const hasLiveTurnForSession = useCallback(
+    (sessionId: string | null): boolean => {
+      const hasPendingText = (pendingBySessionRef.current.get(sessionId) ?? "") !== "";
+      return sessionId === getFocusedSession()
+        ? currentTurnRef.current != null || hasPendingText
+        : backgroundTurnsRef.current.has(sessionId) || hasPendingText;
+    },
+    [getFocusedSession]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -479,6 +631,16 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           return u;
         });
 
+      // Channel messages dispatch synchronously to these handlers in send
+      // order; global listen() subscriptions stay registered below so app.emit
+      // events (approvals, verification) and dev fixtures still reach them.
+      const streamHandlers = new Map<string, (event: { payload: unknown }) => void>();
+      streamHandlersRef.current = streamHandlers;
+      const listenStream = <T>(name: string, callback: (event: { payload: T }) => void) => {
+        streamHandlers.set(name, (event) => callback({ payload: event.payload as T }));
+        return track(listen<T>(name, callback));
+      };
+
       // Stale-event guard: ignore events whose runId is not in the active
       // set. Multiple tasks may run concurrently, so every started run stays
       // active until done/error/cancel. Events with no runId (e.g. approval-*
@@ -487,8 +649,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       const isStale = (runId: unknown): boolean => {
         if (runId == null) return false;
         if (typeof runId !== "string") return false;
-        if (!runSessionMapRef.current.has(runId)) return true;
-        return !activeRunIdsRef.current.has(runId);
+        return !lifecycle.isActive(runId);
       };
       const isBackground = (runId: unknown): boolean => {
         if (typeof runId !== "string") return false;
@@ -497,65 +658,11 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         // however, means the task picker or overview is open: any run for a
         // saved task must still update that task's own turn.
         if (focused === undefined) return false;
-        const mapped = runSessionMapRef.current.get(runId);
+        const mapped = lifecycle.sessionOf(runId);
         // Defensive-only: every string-runId caller checks isStale first,
         // which drops unmapped ids, so this is unreachable in practice.
         if (mapped === undefined) return false;
         return mapped !== focused;
-      };
-      // When a completion arrives without a runId (legacy/test payloads)
-      // while no task is focused, attribute it to the single in-flight run
-      // so background completions still land in the right transcript.
-      const singleActiveSession = (): string | null => {
-        const sessions = new Set<string | null>();
-        for (const [runId, mapped] of runSessionMapRef.current.entries()) {
-          if (activeRunIdsRef.current.has(runId)) sessions.add(mapped);
-        }
-        if (sessions.size === 1) {
-          const only = Array.from(sessions)[0];
-          return only ?? null;
-        }
-        return null;
-      };
-      const clearRunsForSession = (sessionId: string | null) => {
-        for (const [runId, mapped] of Array.from(runSessionMapRef.current.entries())) {
-          if (mapped === sessionId && activeRunIdsRef.current.has(runId)) {
-            activeRunIdsRef.current.delete(runId);
-            runSessionMapRef.current.delete(runId);
-            if (activeRunIdRef.current === runId) activeRunIdRef.current = null;
-          }
-        }
-        if (activeRunIdsRef.current.size > 0 && !activeRunIdRef.current) {
-          const remaining = Array.from(activeRunIdsRef.current);
-          activeRunIdRef.current = remaining[remaining.length - 1] ?? null;
-        }
-      };
-      // Resolve which session a completion (done/error) belongs to: the run's
-      // own session, or — for legacy/test payloads with no runId — the single
-      // in-flight run's session, so it cannot corrupt the focused view. Also
-      // flushes that session's buffered text and picks the authoritative final
-      // turn: its stashed turn when background, the visible turn when focused.
-      const resolveCompletionSession = (
-        runId: string | null
-      ): {
-        session: string | null;
-        fallbackSingle: string | null;
-        finalTurn: CurrentTurn | null;
-      } => {
-        const eventSession = sessionForRun(runId);
-        flushPendingForSession(eventSession);
-        const focusedBefore = getFocusedSession();
-        const fallbackSingle = runId == null ? singleActiveSession() : null;
-        const session = fallbackSingle ?? eventSession;
-        if (session !== eventSession) {
-          flushPendingForSession(session);
-        }
-        const isBackgroundCompletion =
-          session !== focusedBefore && backgroundTurnsRef.current.has(session);
-        const finalTurn = isBackgroundCompletion
-          ? (backgroundTurnsRef.current.get(session) ?? null)
-          : currentTurnRef.current;
-        return { session, fallbackSingle, finalTurn };
       };
       const scheduleSessionFlush = (sessionId: string | null) => {
         if (pendingFrameBySessionRef.current.has(sessionId)) return;
@@ -565,21 +672,9 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         });
         pendingFrameBySessionRef.current.set(sessionId, handle);
       };
-      const rememberCompletedRun = (
-        runId: unknown,
-        sessionId: string | null,
-        messageId: string
-      ) => {
-        if (typeof runId !== "string") return;
-        const runs = completedRunsRef.current;
-        runs.set(runId, { sessionId, messageId });
-        if (runs.size > MAX_COMPLETED_RUNS) {
-          runs.delete(runs.keys().next().value!);
-        }
-      };
       const updateCompletedRunMessage = (runId: unknown, update: (message: Message) => Message) => {
         if (typeof runId !== "string") return;
-        const target = completedRunsRef.current.get(runId);
+        const target = lifecycle.completedTarget(runId);
         if (!target) return;
         const options = optionsRef.current;
         if (options.onMessageUpdateForSession) {
@@ -588,284 +683,97 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           options.onMessages?.((prev) => updateMessageById(prev, target.messageId, update));
         }
       };
+      const flushBufferedVerification = (runId: string) => {
+        const pending = pendingVerificationRef.current.get(runId);
+        if (!pending) return;
+        pendingVerificationRef.current.delete(runId);
+        // Steps must be applied before the verdict: applyVerificationStep ignores
+        // steps once verification status is no longer "running".
+        for (const bufferedStep of pending.steps) {
+          updateCompletedRunMessage(runId, (message) => ({
+            ...message,
+            verification: applyVerificationStep(message.verification, bufferedStep),
+          }));
+        }
+        if (pending.outcome) {
+          const outcome = pending.outcome;
+          updateCompletedRunMessage(runId, (message) => ({
+            ...message,
+            verification: completeVerification(message.verification, outcome),
+          }));
+          lifecycle.forgetCompleted(runId);
+        }
+      };
       try {
         await Promise.all([
-          track(
-            listen<LlmRetryResetPayload>("llm-retry-reset", ({ payload }) => {
-              if (isStale(payload.runId)) return;
-              const sessionId = sessionForRun(payload.runId);
+          listenStream<LlmRetryResetPayload>("llm-retry-reset", ({ payload }) => {
+            if (isStale(payload.runId)) return;
+            const sessionId = sessionForRun(payload.runId);
+            flushPendingForSession(sessionId);
+            const reset = (turn: CurrentTurn): CurrentTurn => {
+              let remaining = payload.text.length;
+              const failedReasoning = new Set(payload.reasoningIds);
+              const blocks = turn.blocks.flatMap((block): TurnBlock[] => {
+                if (block.kind === "reasoning" && failedReasoning.has(block.id)) return [];
+                if (block.kind !== "text") return [block];
+                const text = block.text.slice(0, remaining);
+                remaining = Math.max(0, remaining - block.text.length);
+                return text ? [{ ...block, text }] : [];
+              });
+              return { ...turn, blocks };
+            };
+            if (isBackground(payload.runId)) updateBackgroundTurn(sessionId, reset);
+            else updateCurrentTurn(reset);
+          }),
+          listenStream<LlmTokenPayload>("llm-token", (event) => {
+            const payload = event.payload;
+            const token = typeof payload === "string" ? payload : payload?.token;
+            const runId = typeof payload === "string" ? null : payload?.runId;
+            if (isStale(runId)) return;
+            if (!token) return;
+            // Buffer under the run's own session — never a shared buffer —
+            // so a token can never be attributed to the wrong session. The
+            // scheduled flush routes to the visible turn only while that
+            // session is still focused.
+            const sessionId = sessionForRun(runId);
+            const prev = pendingBySessionRef.current.get(sessionId) ?? "";
+            pendingBySessionRef.current.set(sessionId, prev + token);
+            scheduleSessionFlush(sessionId);
+            if (sessionId !== getFocusedSession()) {
+              emitStatus(sessionId, "thinking");
+            }
+          }),
+          listenStream<LlmDonePayload>("llm-done", (event) => {
+            const payload = event.payload;
+            const runId = typeof payload === "string" ? null : (payload?.runId ?? null);
+            const finalized = finalizeRun(runId, {
+              kind: "done",
+              response: typeof payload === "string" ? payload : payload?.response,
+            });
+            if (finalized && runId) {
+              flushBufferedVerification(runId);
+            }
+          }),
+          listenStream<LlmErrorPayload>("llm-error", (event) => {
+            const err = event.payload;
+            finalizeRun(err?.runId ?? null, {
+              kind: "error",
+              code: err?.code,
+              message: err?.message,
+            });
+          }),
+          listenStream<LlmCancelledPayload>("llm-cancelled", (event) => {
+            const runId = event.payload?.runId;
+            if (typeof runId !== "string") return;
+            finalizeRun(runId, { kind: "cancelled" });
+          }),
+          listenStream<LlmToolCallPayload>("llm-tool-call", (event) => {
+            const payload = event.payload;
+            if (isStale(payload?.runId)) return;
+            if (isBackground(payload?.runId)) {
+              const sessionId = sessionForRun(payload?.runId);
               flushPendingForSession(sessionId);
-              const reset = (turn: CurrentTurn): CurrentTurn => {
-                let remaining = payload.text.length;
-                const failedReasoning = new Set(payload.reasoningIds);
-                const blocks = turn.blocks.flatMap((block): TurnBlock[] => {
-                  if (block.kind === "reasoning" && failedReasoning.has(block.id)) return [];
-                  if (block.kind !== "text") return [block];
-                  const text = block.text.slice(0, remaining);
-                  remaining = Math.max(0, remaining - block.text.length);
-                  return text ? [{ ...block, text }] : [];
-                });
-                return { ...turn, blocks };
-              };
-              if (isBackground(payload.runId)) updateBackgroundTurn(sessionId, reset);
-              else updateCurrentTurn(reset);
-            })
-          ),
-          track(
-            listen<LlmTokenPayload>("llm-token", (event) => {
-              const payload = event.payload;
-              const token = typeof payload === "string" ? payload : payload?.token;
-              const runId = typeof payload === "string" ? null : payload?.runId;
-              if (isStale(runId)) return;
-              if (!token) return;
-              // Buffer under the run's own session — never a shared buffer —
-              // so a token can never be attributed to the wrong session. The
-              // scheduled flush routes to the visible turn only while that
-              // session is still focused.
-              const sessionId = sessionForRun(runId);
-              const prev = pendingBySessionRef.current.get(sessionId) ?? "";
-              pendingBySessionRef.current.set(sessionId, prev + token);
-              scheduleSessionFlush(sessionId);
-              if (sessionId !== getFocusedSession()) {
-                emitStatus(sessionId, "thinking");
-              }
-            })
-          ),
-          track(
-            listen<LlmDonePayload>("llm-done", (event) => {
-              const payload = event.payload;
-              if (typeof payload !== "string" && isStale(payload?.runId)) return;
-              const runId = typeof payload === "string" ? null : (payload?.runId ?? null);
-              if (runId != null && isBackground(runId)) {
-                const sessionId = sessionForRun(runId);
-                flushPendingForSession(sessionId);
-                const finalTurn = backgroundTurnsRef.current.get(sessionId);
-                const payloadContent =
-                  typeof payload === "string" ? payload : (payload?.response ?? "");
-                const rawBlocks = finalTurn?.blocks ?? [];
-                const blocks = finalizedTurnBlocks(rawBlocks);
-                const derivedContent = joinTextBlocks(blocks);
-                const content = payloadContent || derivedContent || "";
-                const messageId = finalTurn?.id ?? generateTurnId();
-                if (content || blocks.length > 0) {
-                  const message: Message = {
-                    id: messageId,
-                    role: "agent",
-                    content: content || "Completed.",
-                    timestamp: new Date(),
-                    blocks: blocks.length > 0 ? blocks : undefined,
-                  };
-                  if (optionsRef.current.onMessagesForSession) {
-                    optionsRef.current.onMessagesForSession(sessionId, (prev) => [
-                      ...prev,
-                      message,
-                    ]);
-                  } else {
-                    optionsRef.current.onMessages?.((prev) => [...prev, message]);
-                  }
-                  rememberCompletedRun(runId, sessionId, messageId);
-                }
-                backgroundTurnsRef.current.delete(sessionId);
-                pendingBySessionRef.current.delete(sessionId);
-                optionsRef.current.onLiveTurnForSession?.(sessionId, null);
-                emitStatus(sessionId, "connected");
-                clearRun(typeof runId === "string" ? runId : null);
-                return;
-              }
-              const {
-                session: completionSession,
-                fallbackSingle,
-                finalTurn,
-              } = resolveCompletionSession(runId);
-              const payloadContent =
-                typeof payload === "string" ? payload : (payload?.response ?? "");
-              const rawBlocks = finalTurn?.blocks ?? [];
-              // Reasoning blocks and pending approvals are ephemeral: do not
-              // let them leak into the finalized message content or blocks.
-              const blocks = finalizedTurnBlocks(rawBlocks);
-              const derivedContent = joinTextBlocks(blocks);
-              // Prefer the backend's authoritative response text when present;
-              // otherwise fall back to streamed text blocks.
-              const content = payloadContent || derivedContent || "";
-              const messageId = finalTurn?.id ?? generateTurnId();
-
-              if (content || blocks.length > 0) {
-                const message: Message = {
-                  id: messageId,
-                  role: "agent",
-                  content: content || "Completed.",
-                  timestamp: new Date(),
-                  blocks: blocks.length > 0 ? blocks : undefined,
-                };
-                if (optionsRef.current.onMessagesForSession) {
-                  optionsRef.current.onMessagesForSession(completionSession, (prev) => [
-                    ...prev,
-                    message,
-                  ]);
-                } else {
-                  optionsRef.current.onMessages?.((prev) => [...prev, message]);
-                }
-                rememberCompletedRun(runId, completionSession, messageId);
-              }
-
-              // Clear the visible turn only when the completion belongs to
-              // the focused session; a completion routed elsewhere must not
-              // discard an in-progress visible turn.
-              if (completionSession === getFocusedSession()) {
-                clearCurrentTurn();
-              }
-              if (typeof runId === "string") {
-                clearRun(runId);
-              } else if (fallbackSingle != null) {
-                clearRunsForSession(fallbackSingle);
-              }
-              const focusedDone = completionSession;
-              // Clear any stashed background turn for the completed session
-              // so a later switch does not resurrect it.
-              backgroundTurnsRef.current.delete(focusedDone);
-              pendingBySessionRef.current.delete(focusedDone);
-              optionsRef.current.onLiveTurnForSession?.(focusedDone, null);
-              emitStatus(focusedDone, "connected");
-            })
-          ),
-          track(
-            listen<LlmErrorPayload>("llm-error", (event) => {
-              const err = event.payload;
-              if (isStale(err?.runId)) return;
-              const runId = err?.runId ?? null;
-              if (typeof runId === "string" && isBackground(runId)) {
-                const sessionId = sessionForRun(runId);
-                flushPendingForSession(sessionId);
-                const finalTurn = backgroundTurnsRef.current.get(sessionId);
-                const messageId = finalTurn?.id ?? generateTurnId();
-                const rawBlocks = finalTurn?.blocks ?? [];
-                const blocks = cancelledTurnBlocks(rawBlocks);
-                const derivedContent = joinTextBlocks(blocks);
-                if (err?.message || derivedContent || blocks.length > 0) {
-                  const message: Message = {
-                    id: messageId,
-                    role: "agent",
-                    content: derivedContent || "",
-                    timestamp: new Date(),
-                    error: err?.message || "Completion failed.",
-                    blocks: blocks.length > 0 ? blocks : undefined,
-                  };
-                  if (optionsRef.current.onMessagesForSession) {
-                    optionsRef.current.onMessagesForSession(sessionId, (prev) => [
-                      ...prev,
-                      message,
-                    ]);
-                  } else {
-                    optionsRef.current.onMessages?.((prev) => [...prev, message]);
-                  }
-                }
-                backgroundTurnsRef.current.delete(sessionId);
-                optionsRef.current.onLiveTurnForSession?.(sessionId, null);
-                emitStatus(sessionId, "error");
-                clearRun(runId);
-                if (err?.code === "API_KEY_MISSING") {
-                  optionsRef.current.onErrorToast?.(err.message, {
-                    label: "Open Settings",
-                    onClick: optionsRef.current.onOpenSettings ?? (() => {}),
-                  });
-                } else {
-                  optionsRef.current.onErrorToast?.(err?.message || "Completion failed.", {
-                    label: "Retry",
-                    onClick: optionsRef.current.onRetry ?? (() => {}),
-                  });
-                }
-                return;
-              }
-              const {
-                session: completionSession,
-                fallbackSingle,
-                finalTurn,
-              } = resolveCompletionSession(runId);
-              const messageId = finalTurn?.id ?? generateTurnId();
-              const rawBlocks = finalTurn?.blocks ?? [];
-              const blocks = cancelledTurnBlocks(rawBlocks);
-              const derivedContent = joinTextBlocks(blocks);
-
-              if (err?.message || derivedContent || blocks.length > 0) {
-                const message: Message = {
-                  id: messageId,
-                  role: "agent",
-                  content: derivedContent || "",
-                  timestamp: new Date(),
-                  error: err?.message || "Completion failed.",
-                  blocks: blocks.length > 0 ? blocks : undefined,
-                };
-                if (optionsRef.current.onMessagesForSession) {
-                  optionsRef.current.onMessagesForSession(completionSession, (prev) => [
-                    ...prev,
-                    message,
-                  ]);
-                } else {
-                  optionsRef.current.onMessages?.((prev) => [...prev, message]);
-                }
-              }
-
-              // Clear the visible turn only when the failure belongs to the
-              // focused session; a failure routed elsewhere must not discard
-              // an in-progress visible turn.
-              if (completionSession === getFocusedSession()) {
-                clearCurrentTurn();
-              }
-              if (typeof runId === "string") {
-                clearRun(runId);
-              } else if (fallbackSingle != null) {
-                clearRunsForSession(fallbackSingle);
-              }
-              backgroundTurnsRef.current.delete(completionSession);
-              pendingBySessionRef.current.delete(completionSession);
-              optionsRef.current.onLiveTurnForSession?.(completionSession, null);
-              emitStatus(completionSession, "error");
-
-              if (err?.code === "API_KEY_MISSING" || err?.code === "ENTITLEMENT_FAILED") {
-                optionsRef.current.onErrorToast?.(err.message, {
-                  label: "Open Settings",
-                  onClick: optionsRef.current.onOpenSettings ?? (() => {}),
-                });
-              } else if (err?.code === "AUTH_EXPIRED") {
-                optionsRef.current.onErrorToast?.(err.message, {
-                  label: "Sign in again",
-                  onClick: optionsRef.current.onOpenSettings ?? (() => {}),
-                });
-              } else {
-                optionsRef.current.onErrorToast?.(err?.message || "Completion failed.", {
-                  label: "Retry",
-                  onClick: optionsRef.current.onRetry ?? (() => {}),
-                });
-              }
-            })
-          ),
-          track(
-            listen<LlmToolCallPayload>("llm-tool-call", (event) => {
-              const payload = event.payload;
-              if (isStale(payload?.runId)) return;
-              if (isBackground(payload?.runId)) {
-                const sessionId = sessionForRun(payload?.runId);
-                flushPendingForSession(sessionId);
-                updateBackgroundTurn(sessionId, (turn) => ({
-                  ...turn,
-                  blocks: [
-                    ...turn.blocks,
-                    {
-                      kind: "tool",
-                      id: payload.id,
-                      name: payload.name,
-                      arguments: payload.arguments,
-                      status: "calling" as const,
-                    },
-                  ],
-                }));
-                emitStatus(sessionId, "acting");
-                return;
-              }
-              // Flush buffered text before appending a tool block so the
-              // visible timeline keeps text before tool calls.
-              flushPendingForSession(sessionForRun(payload?.runId));
-              updateCurrentTurn((turn) => ({
+              updateBackgroundTurn(sessionId, (turn) => ({
                 ...turn,
                 blocks: [
                   ...turn.blocks,
@@ -878,54 +786,34 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
                   },
                 ],
               }));
-              emitStatus(getFocusedSession(), "acting");
-            })
-          ),
-          track(
-            listen<LlmToolResultPayload>("llm-tool-result", (event) => {
-              const payload = event.payload;
-              if (isStale(payload?.runId)) return;
-              if (isBackground(payload?.runId)) {
-                const sessionId = sessionForRun(payload?.runId);
-                flushPendingForSession(sessionId);
-                updateBackgroundTurn(sessionId, (turn) => {
-                  const idx = turn.blocks.findIndex(
-                    (b): b is TurnBlock & { kind: "tool" } =>
-                      b.kind === "tool" && b.id === payload.id
-                  );
-                  if (idx >= 0) {
-                    const blocks = [...turn.blocks];
-                    const existing = blocks[idx];
-                    if (existing.kind === "tool") {
-                      blocks[idx] = {
-                        ...existing,
-                        result: payload.result,
-                        status: "completed",
-                      };
-                    }
-                    return { ...turn, blocks };
-                  }
-                  return {
-                    ...turn,
-                    blocks: [
-                      ...turn.blocks,
-                      {
-                        kind: "tool",
-                        id: payload.id,
-                        name: payload.name,
-                        result: payload.result,
-                        status: "completed" as const,
-                      },
-                    ],
-                  };
-                });
-                emitStatus(sessionId, "acting");
-                return;
-              }
-              // Flush buffered text before pairing a tool result so a late
-              // text token cannot interleave between a tool call and result.
-              flushPendingForSession(sessionForRun(payload?.runId));
-              updateCurrentTurn((turn) => {
+              emitStatus(sessionId, "acting");
+              return;
+            }
+            // Flush buffered text before appending a tool block so the
+            // visible timeline keeps text before tool calls.
+            flushPendingForSession(sessionForRun(payload?.runId));
+            updateCurrentTurn((turn) => ({
+              ...turn,
+              blocks: [
+                ...turn.blocks,
+                {
+                  kind: "tool",
+                  id: payload.id,
+                  name: payload.name,
+                  arguments: payload.arguments,
+                  status: "calling" as const,
+                },
+              ],
+            }));
+            emitStatus(getFocusedSession(), "acting");
+          }),
+          listenStream<LlmToolResultPayload>("llm-tool-result", (event) => {
+            const payload = event.payload;
+            if (isStale(payload?.runId)) return;
+            if (isBackground(payload?.runId)) {
+              const sessionId = sessionForRun(payload?.runId);
+              flushPendingForSession(sessionId);
+              updateBackgroundTurn(sessionId, (turn) => {
                 const idx = turn.blocks.findIndex(
                   (b): b is TurnBlock & { kind: "tool" } => b.kind === "tool" && b.id === payload.id
                 );
@@ -941,10 +829,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
                   }
                   return { ...turn, blocks };
                 }
-                console.warn(
-                  `[useChatStream] Received llm-tool-result for id "${payload.id}" with no matching llm-tool-call; appending as completed.`,
-                  { name: payload.name }
-                );
                 return {
                   ...turn,
                   blocks: [
@@ -959,64 +843,60 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
                   ],
                 };
               });
-              emitStatus(getFocusedSession(), "acting");
-            })
-          ),
-          track(
-            listen<LlmReasoningPayload>("llm-reasoning", (event) => {
-              const { runId, id, text, phase } = event.payload;
-              if (isStale(runId)) return;
-              if (isBackground(runId)) {
-                const sessionId = sessionForRun(runId);
-                flushPendingForSession(sessionId);
-                updateBackgroundTurn(sessionId, (turn) => {
-                  const idx = turn.blocks.findIndex(
-                    (b): b is Extract<TurnBlock, { kind: "reasoning" }> =>
-                      b.kind === "reasoning" && b.id === id
-                  );
-                  if (phase === "complete") {
-                    if (idx >= 0) {
-                      const blocks = [...turn.blocks];
-                      blocks[idx] = { kind: "reasoning", id, text, phase: "complete" };
-                      return { ...turn, blocks };
-                    }
-                    return {
-                      ...turn,
-                      blocks: [...turn.blocks, { kind: "reasoning", id, text, phase: "complete" }],
-                    };
-                  }
-                  if (idx >= 0) {
-                    const blocks = [...turn.blocks];
-                    const existing = blocks[idx];
-                    if (existing.kind === "reasoning") {
-                      blocks[idx] = {
-                        ...existing,
-                        text: existing.text + text,
-                        phase: "delta",
-                      };
-                    }
-                    return { ...turn, blocks };
-                  }
-                  return {
-                    ...turn,
-                    blocks: [...turn.blocks, { kind: "reasoning", id, text, phase: "delta" }],
+              emitStatus(sessionId, "acting");
+              return;
+            }
+            // Flush buffered text before pairing a tool result so a late
+            // text token cannot interleave between a tool call and result.
+            flushPendingForSession(sessionForRun(payload?.runId));
+            updateCurrentTurn((turn) => {
+              const idx = turn.blocks.findIndex(
+                (b): b is TurnBlock & { kind: "tool" } => b.kind === "tool" && b.id === payload.id
+              );
+              if (idx >= 0) {
+                const blocks = [...turn.blocks];
+                const existing = blocks[idx];
+                if (existing.kind === "tool") {
+                  blocks[idx] = {
+                    ...existing,
+                    result: payload.result,
+                    status: "completed",
                   };
-                });
-                return;
+                }
+                return { ...turn, blocks };
               }
-              // Flush buffered text before appending/mutating a reasoning
-              // block so reasoning does not appear before trailing text.
-              flushPendingForSession(sessionForRun(runId));
-              updateCurrentTurn((turn) => {
+              console.warn(
+                `[useChatStream] Received llm-tool-result for id "${payload.id}" with no matching llm-tool-call; appending as completed.`,
+                { name: payload.name }
+              );
+              return {
+                ...turn,
+                blocks: [
+                  ...turn.blocks,
+                  {
+                    kind: "tool",
+                    id: payload.id,
+                    name: payload.name,
+                    result: payload.result,
+                    status: "completed" as const,
+                  },
+                ],
+              };
+            });
+            emitStatus(getFocusedSession(), "acting");
+          }),
+          listenStream<LlmReasoningPayload>("llm-reasoning", (event) => {
+            const { runId, id, text, phase } = event.payload;
+            if (isStale(runId)) return;
+            if (isBackground(runId)) {
+              const sessionId = sessionForRun(runId);
+              flushPendingForSession(sessionId);
+              updateBackgroundTurn(sessionId, (turn) => {
                 const idx = turn.blocks.findIndex(
                   (b): b is Extract<TurnBlock, { kind: "reasoning" }> =>
                     b.kind === "reasoning" && b.id === id
                 );
                 if (phase === "complete") {
-                  // A complete event replaces accumulated deltas with the
-                  // provider's authoritative text for the same id. A new
-                  // burst with the same id always starts here, so a
-                  // previously-completed block is overwritten.
                   if (idx >= 0) {
                     const blocks = [...turn.blocks];
                     blocks[idx] = { kind: "reasoning", id, text, phase: "complete" };
@@ -1044,66 +924,116 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
                   blocks: [...turn.blocks, { kind: "reasoning", id, text, phase: "delta" }],
                 };
               });
-            })
-          ),
-          track(
-            listen<LlmSubagentPayload>("llm-subagent-event", ({ payload }) => {
-              const step = payload?.step;
-              if (!step) return;
-              const { agent, parentId, runId } = payload;
-              if (parentId == null) {
-                if (agent === "verification") {
+              return;
+            }
+            // Flush buffered text before appending/mutating a reasoning
+            // block so reasoning does not appear before trailing text.
+            flushPendingForSession(sessionForRun(runId));
+            updateCurrentTurn((turn) => {
+              const idx = turn.blocks.findIndex(
+                (b): b is Extract<TurnBlock, { kind: "reasoning" }> =>
+                  b.kind === "reasoning" && b.id === id
+              );
+              if (phase === "complete") {
+                // A complete event replaces accumulated deltas with the
+                // provider's authoritative text for the same id. A new
+                // burst with the same id always starts here, so a
+                // previously-completed block is overwritten.
+                if (idx >= 0) {
+                  const blocks = [...turn.blocks];
+                  blocks[idx] = { kind: "reasoning", id, text, phase: "complete" };
+                  return { ...turn, blocks };
+                }
+                return {
+                  ...turn,
+                  blocks: [...turn.blocks, { kind: "reasoning", id, text, phase: "complete" }],
+                };
+              }
+              if (idx >= 0) {
+                const blocks = [...turn.blocks];
+                const existing = blocks[idx];
+                if (existing.kind === "reasoning") {
+                  blocks[idx] = {
+                    ...existing,
+                    text: existing.text + text,
+                    phase: "delta",
+                  };
+                }
+                return { ...turn, blocks };
+              }
+              return {
+                ...turn,
+                blocks: [...turn.blocks, { kind: "reasoning", id, text, phase: "delta" }],
+              };
+            });
+          }),
+          listenStream<LlmSubagentPayload>("llm-subagent-event", ({ payload }) => {
+            const step = payload?.step;
+            if (!step) return;
+            const { agent, parentId, runId } = payload;
+            if (parentId == null) {
+              if (agent === "verification" && typeof runId === "string") {
+                if (lifecycle.completedTarget(runId)) {
                   updateCompletedRunMessage(runId, (message) => ({
                     ...message,
                     verification: applyVerificationStep(message.verification, step),
                   }));
+                } else if (lifecycle.isActive(runId)) {
+                  const entry = pendingVerificationRef.current.get(runId) ?? { steps: [] };
+                  if (entry.steps.length < 100) {
+                    entry.steps.push(step);
+                  }
+                  pendingVerificationRef.current.set(runId, entry);
                 }
-                return;
               }
-              if (isStale(runId)) return;
-              const sessionId = sessionForRun(runId);
-              if (step.type === "text") {
-                const bySession: PendingSubagentText =
-                  pendingSubagentTextRef.current.get(sessionId) ?? new Map();
-                const prev = bySession.get(parentId)?.text ?? "";
-                bySession.set(parentId, { agent, text: prev + step.text });
-                pendingSubagentTextRef.current.set(sessionId, bySession);
-                scheduleSessionFlush(sessionId);
-                return;
-              }
-              // Buffered report text must land before a reset or a later step.
-              flushPendingForSession(sessionId);
-              const apply = (turn: CurrentTurn) =>
-                applySubagentStepToTurn(turn, parentId, agent, step);
-              if (isBackground(runId)) {
-                if (!backgroundTurnsRef.current.has(sessionId)) return;
-                updateBackgroundTurn(sessionId, apply);
-                return;
-              }
-              if (!currentTurnRef.current) return;
-              updateCurrentTurn(apply);
-            })
-          ),
+              return;
+            }
+            if (isStale(runId)) return;
+            const sessionId = sessionForRun(runId);
+            if (step.type === "text") {
+              const bySession: PendingSubagentText =
+                pendingSubagentTextRef.current.get(sessionId) ?? new Map();
+              const prev = bySession.get(parentId)?.text ?? "";
+              bySession.set(parentId, { agent, text: prev + step.text });
+              pendingSubagentTextRef.current.set(sessionId, bySession);
+              scheduleSessionFlush(sessionId);
+              return;
+            }
+            // Buffered report text must land before a reset or a later step.
+            flushPendingForSession(sessionId);
+            const apply = (turn: CurrentTurn) =>
+              applySubagentStepToTurn(turn, parentId, agent, step);
+            if (isBackground(runId)) {
+              if (!backgroundTurnsRef.current.has(sessionId)) return;
+              updateBackgroundTurn(sessionId, apply);
+              return;
+            }
+            if (!currentTurnRef.current) return;
+            updateCurrentTurn(apply);
+          }),
           track(
             listen<LlmVerificationPayload>("llm-verification", ({ payload }) => {
-              if (!payload?.status) return;
-              updateCompletedRunMessage(payload.runId, (message) => ({
-                ...message,
-                verification: completeVerification(message.verification, payload),
-              }));
-              if (typeof payload.runId === "string") {
-                completedRunsRef.current.delete(payload.runId);
+              if (!payload?.status || typeof payload.runId !== "string") return;
+              const runId = payload.runId;
+              if (lifecycle.completedTarget(runId)) {
+                updateCompletedRunMessage(runId, (message) => ({
+                  ...message,
+                  verification: completeVerification(message.verification, payload),
+                }));
+                lifecycle.forgetCompleted(runId);
+              } else if (lifecycle.isActive(runId)) {
+                const entry = pendingVerificationRef.current.get(runId) ?? { steps: [] };
+                entry.outcome = payload;
+                pendingVerificationRef.current.set(runId, entry);
               }
             })
           ),
-          track(
-            listen<ModelVariantWarningPayload>("llm-model-variant-warning", (event) => {
-              optionsRef.current.onErrorToast?.(
-                event.payload.message || "Model variant was not available; using Default."
-              );
-              optionsRef.current.onModelVariantWarning?.(event.payload);
-            })
-          ),
+          listenStream<ModelVariantWarningPayload>("llm-model-variant-warning", (event) => {
+            optionsRef.current.onErrorToast?.(
+              event.payload.message || "Model variant was not available; using Default."
+            );
+            optionsRef.current.onModelVariantWarning?.(event.payload);
+          }),
           track(
             listen<ApprovalRequest>("approval-requested", (event) => {
               // Route the card to the run's owning session; payloads without
@@ -1154,6 +1084,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         ]);
       } catch (error) {
         cancelled = true;
+        streamHandlers.clear();
         unlisteners.forEach((unlisten) => {
           unlisten();
         });
@@ -1161,6 +1092,8 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       }
 
       cleanup = () => {
+        streamHandlers.clear();
+        pendingVerificationRef.current.clear();
         unlisteners.forEach((unlisten) => {
           unlisten();
         });
@@ -1182,29 +1115,28 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       pendingFrameBySessionRef.current.clear();
       pendingBySessionRef.current.clear();
       pendingSubagentTextRef.current.clear();
+      streamHandlersRef.current.clear();
+      pendingVerificationRef.current.clear();
       cleanup?.();
     };
   }, [
     updateCurrentTurn,
-    generateTurnId,
-    clearCurrentTurn,
-    clearRun,
+    finalizeRun,
     flushPendingForSession,
     updateBackgroundTurn,
     emitStatus,
     sessionForRun,
     getFocusedSession,
+    lifecycle,
   ]);
 
   const startStream = useCallback(
     async (opts: StartStreamOptions) => {
       const runId = crypto.randomUUID();
-      activeRunIdRef.current = runId;
-      activeRunIdsRef.current.add(runId);
       // Route events by the frontend Session.id so local-only sessions map
       // to a real session instead of null.
       const runSessionId = opts.runSessionId ?? opts.sessionId ?? null;
-      runSessionMapRef.current.set(runId, runSessionId);
+      lifecycle.start(runId, runSessionId);
       // Starting a new turn for the focused session clears any stashed
       // background turn for that session so a stale live view cannot resurface.
       if (runSessionId === getFocusedSession()) {
@@ -1212,106 +1144,74 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         clearPendingForSession(runSessionId);
         optionsRef.current.onLiveTurnForSession?.(runSessionId, null);
       }
-      await invoke<string>("complete_streaming", {
-        provider: opts.provider,
-        prompt: opts.prompt,
-        model: opts.model,
-        variant: opts.variant ?? null,
-        sessionId: opts.sessionId ?? null,
-        invokedSkill: opts.invokedSkill ?? null,
-        agentId: opts.agentId ?? null,
-        delegatedAgent: opts.delegatedAgent ?? null,
-        runId,
-      });
+      // Stream events arrive on this invocation's Channel in send order; dispatch
+      // straight to the handlers instead of re-emitting onto the global event bus
+      // (which spawns independent async tasks and can reorder terminal events).
+      // Global listeners stay registered for app.emit events and dev fixtures.
+      const onEvent = new Channel<{ name: string; payload: unknown }>();
+      onEvent.onmessage = (message) => {
+        streamHandlersRef.current.get(message.name)?.({ payload: message.payload });
+      };
+      try {
+        await invoke<string>("complete_streaming", {
+          provider: opts.provider,
+          prompt: opts.prompt,
+          model: opts.model,
+          variant: opts.variant ?? null,
+          sessionId: opts.sessionId ?? null,
+          invokedSkill: opts.invokedSkill ?? null,
+          agentId: opts.agentId ?? null,
+          delegatedAgent: opts.delegatedAgent ?? null,
+          runId,
+          onEvent,
+        });
+      } catch (error) {
+        // Transport failures produce no terminal event, so ownership must end
+        // here rather than orphaning the run. Backend LlmErrorDto rejections
+        // are paired with llm-error; that event is the terminal transition.
+        if (!isBackendStreamError(error)) lifecycle.terminate(runId);
+        throw error;
+      }
       return runId;
     },
-    [clearPendingForSession, getFocusedSession]
+    [clearPendingForSession, getFocusedSession, lifecycle]
   );
 
   const cancelStreamForSession = useCallback(
     async (targetSessionId: string | null) => {
       const sid = targetSessionId ?? optionsRef.current.sessionId ?? null;
-      // Find the latest run for this session.
-      let targetRun: string | null = null;
-      for (const [runId, mapped] of runSessionMapRef.current.entries()) {
-        if (mapped === sid && activeRunIdsRef.current.has(runId)) targetRun = runId;
-      }
-      const isFocused = sid === getFocusedSession();
-      const hasLiveTurn = isFocused
-        ? currentTurnRef.current != null || (pendingBySessionRef.current.get(sid) ?? "") !== ""
-        : backgroundTurnsRef.current.has(sid) ||
-          (pendingBySessionRef.current.get(sid) ?? "") !== "";
+      const targetRun = lifecycle.latestRunForSession(sid);
       // No active run and no live turn: no-op (preserve legacy behavior).
-      if (!targetRun && !hasLiveTurn) return;
-      if (sid) {
-        try {
-          await invoke<void>("cancel_streaming", { sessionId: sid });
-        } catch {
-          // best-effort; the backend may already have finalized
+      if (!targetRun && !hasLiveTurnForSession(sid)) return;
+
+      if (!targetRun) {
+        // Rare legacy edge: a visible/stashed turn exists without a run id
+        // (runId-less legacy traffic). There is no lifecycle key for the
+        // llm-cancelled event to target, so keep the old local finalizer.
+        if (sid) {
+          try {
+            await invoke<void>("cancel_streaming", { sessionId: sid });
+          } catch {
+            // best-effort; local finalization below is the fallback
+          }
         }
-      }
-      if (isFocused) {
-        flushPendingForSession(sid);
-        const finalTurn = currentTurnRef.current;
-        const rawBlocks = finalTurn?.blocks ?? [];
-        const blocks = cancelledTurnBlocks(rawBlocks);
-        const derivedContent = joinTextBlocks(blocks);
-        const messageId = finalTurn?.id ?? generateTurnId();
-        const cancelContent = derivedContent ? derivedContent : "Stream cancelled by user.";
-        const message: Message = {
-          id: messageId,
-          role: "agent",
-          content: cancelContent,
-          timestamp: new Date(),
-          blocks: blocks.length > 0 ? blocks : undefined,
-        };
-        if (optionsRef.current.onMessagesForSession) {
-          optionsRef.current.onMessagesForSession(sid, (prev) => [...prev, message]);
-        } else {
-          optionsRef.current.onMessages?.((prev) => [...prev, message]);
+        if (hasLiveTurnForSession(sid)) {
+          finalizeSessionTurn(sid, { kind: "cancelled" }, null);
         }
-        clearCurrentTurn();
-        backgroundTurnsRef.current.delete(sid);
-        optionsRef.current.onLiveTurnForSession?.(sid, null);
-        if (targetRun) clearRun(targetRun);
-        emitStatus(sid, "connected");
         return;
       }
-      // Background cancel: finalize into that session's transcript.
-      flushPendingForSession(sid);
-      const finalTurn = backgroundTurnsRef.current.get(sid);
-      const rawBlocks = finalTurn?.blocks ?? [];
-      const blocks = cancelledTurnBlocks(rawBlocks);
-      const derivedContent = joinTextBlocks(blocks);
-      const messageId = finalTurn?.id ?? generateTurnId();
-      const cancelContent = derivedContent ? derivedContent : "Stream cancelled by user.";
-      const message: Message = {
-        id: messageId,
-        role: "agent",
-        content: cancelContent,
-        timestamp: new Date(),
-        blocks: blocks.length > 0 ? blocks : undefined,
-      };
-      if (optionsRef.current.onMessagesForSession) {
-        optionsRef.current.onMessagesForSession(sid, (prev) => [...prev, message]);
-      } else {
-        optionsRef.current.onMessages?.((prev) => [...prev, message]);
+
+      try {
+        await invoke<void>("cancel_streaming", { sessionId: sid, runId: targetRun });
+        // Success is deliberately thin: the backend's run-keyed llm-cancelled
+        // event performs finalization, wherever focus moves meanwhile.
+      } catch {
+        // If the cancel command never reached the backend there will be no
+        // llm-cancelled event. The owner absorbs a duplicate if one raced in.
+        finalizeRun(targetRun, { kind: "cancelled" });
       }
-      backgroundTurnsRef.current.delete(sid);
-      pendingBySessionRef.current.delete(sid);
-      pendingSubagentTextRef.current.delete(sid);
-      optionsRef.current.onLiveTurnForSession?.(sid, null);
-      if (targetRun) clearRun(targetRun);
-      emitStatus(sid, "connected");
     },
-    [
-      clearCurrentTurn,
-      generateTurnId,
-      flushPendingForSession,
-      clearRun,
-      emitStatus,
-      getFocusedSession,
-    ]
+    [finalizeRun, finalizeSessionTurn, hasLiveTurnForSession, lifecycle]
   );
 
   const cancelStream = useCallback(async () => {

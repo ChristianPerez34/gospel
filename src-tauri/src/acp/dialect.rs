@@ -101,14 +101,18 @@ impl DialectSessionSetup {
             .map(|options| {
                 options
                     .iter()
-                    .filter_map(|option| serde_json::from_value::<DialectConfigOption>(option.clone()).ok())
+                    .filter_map(|option| {
+                        serde_json::from_value::<DialectConfigOption>(option.clone()).ok()
+                    })
                     .collect()
             })
             .unwrap_or_default();
         let models = value
             .get("models")
             .filter(|models| !models.is_null())
-            .and_then(|models| serde_json::from_value::<DialectModelsMetadata>(models.clone()).ok());
+            .and_then(|models| {
+                serde_json::from_value::<DialectModelsMetadata>(models.clone()).ok()
+            });
         let session_id = value
             .get("sessionId")
             .and_then(Value::as_str)
@@ -212,12 +216,16 @@ pub fn extract_auth_challenge_from_value(value: &Value) -> Option<ExtractedAuthC
 pub fn extract_auth_challenge_from_text(line: &str) -> Option<ExtractedAuthChallenge> {
     let url = line
         .split_whitespace()
-        .map(|tok| tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ')' | '(' | '<' | '>')))
+        .map(|tok| {
+            tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ')' | '(' | '<' | '>'))
+        })
         .find(|tok| tok.starts_with("https://") || tok.starts_with("http://"))?
         .to_string();
     let user_code = line
         .split_whitespace()
-        .map(|tok| tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ')' | '(' | ':')))
+        .map(|tok| {
+            tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ')' | '(' | ':'))
+        })
         .find(|tok| is_device_code_token(tok))
         .map(str::to_string);
     match user_code {
@@ -257,9 +265,7 @@ fn find_string_field(value: &Value, keys: &[&str]) -> Option<String> {
             }
             None
         }
-        Value::Array(items) => items
-            .iter()
-            .find_map(|item| find_string_field(item, keys)),
+        Value::Array(items) => items.iter().find_map(|item| find_string_field(item, keys)),
         _ => None,
     }
 }
@@ -291,7 +297,10 @@ mod tests {
         assert_eq!(model_opt.all_choices().len(), 2);
         let models = setup.models.unwrap();
         assert_eq!(models.available_models.len(), 1);
-        assert_eq!(models.available_models[0].supported_reasoning_efforts(), vec!["none"]);
+        assert_eq!(
+            models.available_models[0].supported_reasoning_efforts(),
+            vec!["none"]
+        );
     }
 
     #[test]

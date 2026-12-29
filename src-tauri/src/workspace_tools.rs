@@ -5,6 +5,7 @@ use rig::tool::{RegisteredTool, Tool, ToolContext, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::io::Write;
@@ -12,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Mutex as StdMutex;
 use thiserror::Error;
 
 pub const WORKSPACE_TOOLS_SYSTEM_PROMPT: &str = r#"
@@ -1571,6 +1573,15 @@ impl Tool for SourceEditTool {
             }
         };
 
+        // Serialize the whole read/match/write sequence against every other
+        // Gospel writer of this file: a concurrent edit either applies first
+        // (and this read observes it, surfacing anchor conflicts as no_match
+        // or ambiguous_match) or waits, so neither replacement is lost. The
+        // critical section below is fully synchronous — no `.await` happens
+        // while the std mutex guard is held.
+        let write_lock = workspace_write_lock(&resolved.absolute_path);
+        let _write_guard = write_lock.lock();
+
         if !resolved.exists {
             return Ok(source_edit_failure(
                 "not_found",
@@ -1679,7 +1690,7 @@ impl Tool for SourceEditTool {
         write_atomic_replacement(
             &resolved.absolute_path,
             edited.as_bytes(),
-            metadata.permissions(),
+            Some(metadata.permissions()),
         )
         .map_err(|e| WorkspaceToolError::Internal(format!("Failed to write file: {}", e)))?;
 
@@ -1780,6 +1791,10 @@ impl Tool for WriteHarnessFileTool {
             ));
         }
 
+        if let Some(reason) = harness_control_write_block_reason(Path::new(&relative_str)) {
+            return Ok(harness_failure("blocked", reason));
+        }
+
         if args.content.len() > HARNESS_CONTENT_BYTES_CAP {
             return Ok(harness_failure(
                 "oversized",
@@ -1819,6 +1834,39 @@ impl Tool for WriteHarnessFileTool {
             }
         };
 
+        // Compute prospective canonical target without creating directories so
+        // control-path guards run before any filesystem side effects (a directory
+        // named checkpoint.approved would satisfy checkpoint_state's .exists()).
+        let prospective_rel = match resolved.absolute_path.strip_prefix(&access.canonical_root) {
+            Ok(rel) => rel,
+            Err(_) => {
+                return Ok(harness_failure(
+                    "blocked",
+                    "Write target escapes workspace root.",
+                ));
+            }
+        };
+        let mut prospective_canonical = access.canonical_root.clone();
+        for component in prospective_rel.components() {
+            prospective_canonical.push(component.as_os_str());
+            if fs::symlink_metadata(&prospective_canonical).is_ok() {
+                match fs::canonicalize(&prospective_canonical) {
+                    Ok(resolved_component) => prospective_canonical = resolved_component,
+                    Err(e) => {
+                        return Ok(harness_failure(
+                            "io_error",
+                            &format!("Failed to canonicalize write target component: {}", e),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Ok(canonical_rel) = prospective_canonical.strip_prefix(&access.canonical_root) {
+            if let Some(reason) = harness_control_write_block_reason(canonical_rel) {
+                return Ok(harness_failure("blocked", reason));
+            }
+        }
+
         if let Some(parent) = resolved.absolute_path.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
                 return Ok(harness_failure(
@@ -1851,48 +1899,32 @@ impl Tool for WriteHarnessFileTool {
                 "Resolved path escapes .gospel/ via symlink.",
             ));
         }
-        let write_result = (|| -> Result<(), String> {
-            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let count = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-
-            let parent_dir = resolved
-                .absolute_path
-                .parent()
-                .ok_or_else(|| "Write target has no parent directory.".to_string())?;
-            let file_name = resolved
-                .absolute_path
-                .file_name()
-                .unwrap_or_default()
-                .to_os_string();
-            let mut temp_name = std::ffi::OsString::from(".");
-            temp_name.push(&file_name);
-            temp_name.push(format!(".tmp.{}.{}", std::process::id(), count));
-            let temp_path = parent_dir.join(temp_name);
-
-            let mut file = fs::File::create(&temp_path)
-                .map_err(|e| format!("Failed to create temp file for atomic write: {}", e))?;
-            file.write_all(args.content.as_bytes()).map_err(|e| {
-                let _ = fs::remove_file(&temp_path);
-                format!("Failed to write content to temp file: {}", e)
-            })?;
-            file.sync_all().map_err(|e| {
-                let _ = fs::remove_file(&temp_path);
-                format!("Failed to sync temp file: {}", e)
-            })?;
-            drop(file);
-
-            fs::rename(&temp_path, &resolved.absolute_path).map_err(|e| {
-                let _ = fs::remove_file(&temp_path);
-                format!("Failed to rename temp file to target: {}", e)
-            })?;
-
-            if let Ok(dir_handle) = fs::File::open(parent_dir) {
-                let _ = dir_handle.sync_all();
+        let canonical_target = if resolved.exists {
+            resolved.absolute_path.clone()
+        } else if let Some(name) = write_target.file_name() {
+            canonical_parent.join(name)
+        } else {
+            return Ok(harness_failure("blocked", "Write target has no file name."));
+        };
+        if let Ok(canonical_rel) = canonical_target.strip_prefix(&access.canonical_root) {
+            if let Some(reason) = harness_control_write_block_reason(canonical_rel) {
+                return Ok(harness_failure("blocked", reason));
             }
-
-            Ok(())
-        })();
+        }
+        // Serialize the write sequence against other Gospel writers of this
+        // path. Fully synchronous critical section — no `.await` while the
+        // std mutex guard is held.
+        let write_lock = workspace_write_lock(&resolved.absolute_path);
+        let _write_guard = write_lock.lock();
+        let permissions = fs::metadata(&resolved.absolute_path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.permissions());
+        let write_result = write_atomic_replacement(
+            &resolved.absolute_path,
+            args.content.as_bytes(),
+            permissions,
+        );
 
         if let Err(e) = write_result {
             return Ok(harness_failure(
@@ -1917,6 +1949,31 @@ impl Tool for WriteHarnessFileTool {
 
 pub fn create_write_harness_file_tool(workspace_root: PathBuf) -> WriteHarnessFileTool {
     WriteHarnessFileTool { workspace_root }
+}
+
+fn harness_control_write_block_reason(relative: &Path) -> Option<&'static str> {
+    let rendered = path_to_slash(relative).to_ascii_lowercase();
+    if rendered == ".gospel/bounty/scope.yaml" || rendered == ".gospel/bounty/scope.yml" {
+        return Some(
+            "Bounty scope files are human authorization and cannot be modified by write_harness_file.",
+        );
+    }
+    if rendered == ".gospel/skill-opt" || rendered.starts_with(".gospel/skill-opt/") {
+        return Some(
+            ".gospel/skill-opt is managed by the skill optimization pipeline and cannot be modified by write_harness_file.",
+        );
+    }
+    if rendered.starts_with(".gospel/bounty/")
+        && rendered
+            .split('/')
+            .skip(2)
+            .any(|segment| segment == "checkpoint.approved" || segment == "checkpoint.pending")
+    {
+        return Some(
+            "Bounty checkpoint markers are managed by bounty_checkpoint and human approval, not write_harness_file.",
+        );
+    }
+    None
 }
 
 fn validate_harness_write_target(
@@ -1948,7 +2005,12 @@ fn validate_harness_write_target(
                     ));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.kind() == std::io::ErrorKind::NotADirectory =>
+            {
+                break
+            }
             Err(error) => {
                 return Err(AccessFailure::Io(format!(
                     "Failed to inspect harness path component {}: {}",
@@ -2132,10 +2194,98 @@ fn is_generated_file(path: &Path) -> bool {
         || lower.ends_with("_pb2.py")
 }
 
-fn write_atomic_replacement(
+// ============================================================================
+// Process-wide workspace write serialization
+// ============================================================================
+//
+// Writers serialize per canonical target path across sessions and tools, so a
+// read/modify/write edit cannot interleave with a concurrent write to the
+// same file and silently discard the loser's content. Every tool call locks
+// exactly one path — there is no lock nesting, so no lock-ordering discipline
+// is needed and deadlock between path locks is impossible by construction.
+// Coordination is advisory and intra-Gospel only: shell commands, human
+// editors, and other processes do not participate.
+static WORKSPACE_WRITE_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn lock_write_lock_registry() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<StdMutex<()>>>>
+{
+    // Recover a poisoned registry like StreamingRunHandles does: mutations
+    // are short and non-panicking, so the map stays consistent even if a
+    // panic unwound through a lock holder.
+    WORKSPACE_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Best-effort canonical key for a write target. An existing target resolves
+/// fully, so writes reaching the same file through different symlink
+/// spellings share one lock. For a target that does not exist yet, the
+/// canonical parent is joined with the file name.
+fn workspace_write_lock_key(target: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(target) {
+        return canonical;
+    }
+    match (
+        target.parent().and_then(|p| fs::canonicalize(p).ok()),
+        target.file_name(),
+    ) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => target.to_path_buf(),
+    }
+}
+
+/// RAII handle for one path's write lock. Dropping it evicts the registry
+/// entry when no other holder or waiter exists, keeping the map bounded.
+pub(crate) struct WorkspaceWriteLock {
+    key: PathBuf,
+    mutex: Arc<StdMutex<()>>,
+}
+
+impl WorkspaceWriteLock {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutex.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for WorkspaceWriteLock {
+    fn drop(&mut self) {
+        // The path mutex guard always drops before this handle because it
+        // borrows from `mutex`, so the critical section has ended here. The
+        // count check cannot race with clone creation because clones are only
+        // made under the registry mutex: count 2 means the registry and this
+        // handle are the sole owners, and eviction cannot strand a waiter.
+        let mut registry = lock_write_lock_registry();
+        if Arc::strong_count(&self.mutex) == 2
+            && registry
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.mutex))
+        {
+            registry.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) fn workspace_write_lock(target: &Path) -> WorkspaceWriteLock {
+    let key = workspace_write_lock_key(target);
+    let mut registry = lock_write_lock_registry();
+    let mutex = Arc::clone(
+        registry
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(StdMutex::new(()))),
+    );
+    WorkspaceWriteLock { key, mutex }
+}
+
+// Atomically replace `target` with `content`: write a temp file in the same
+// directory, fsync it, rename over the target, then fsync the directory.
+// `Some(permissions)` preserves a pre-existing file's mode exactly; `None` is
+// for new files, which keep umask-default permissions (matching File::create)
+// instead of tempfile's restrictive 0600 default.
+pub(crate) fn write_atomic_replacement(
     target: &Path,
     content: &[u8],
-    permissions: fs::Permissions,
+    permissions: Option<fs::Permissions>,
 ) -> Result<(), String> {
     let parent_dir = target
         .parent()
@@ -2145,14 +2295,25 @@ fn write_atomic_replacement(
     prefix.push(file_name);
     prefix.push(".tmp.");
 
-    let mut temp_file = tempfile::Builder::new()
-        .prefix(&prefix)
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix);
+    #[cfg(unix)]
+    if permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        // Creation-time permissions are masked by the process umask, so 0666
+        // reproduces the mode File::create would have produced.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+
+    let mut temp_file = builder
         .tempfile_in(parent_dir)
         .map_err(|e| format!("Failed to create temp file for atomic edit: {}", e))?;
-    temp_file
-        .as_file()
-        .set_permissions(permissions)
-        .map_err(|e| format!("Failed to preserve file permissions: {}", e))?;
+    if let Some(permissions) = permissions {
+        temp_file
+            .as_file()
+            .set_permissions(permissions)
+            .map_err(|e| format!("Failed to preserve file permissions: {}", e))?;
+    }
     temp_file
         .write_all(content)
         .map_err(|e| format!("Failed to write edited content: {}", e))?;
@@ -3759,6 +3920,247 @@ mod tests {
         assert_eq!(oversized.reason.as_deref(), Some("oversized"));
     }
 
+    #[test]
+    fn source_edit_concurrent_non_overlapping_edits_both_survive() {
+        // Two writers editing the same file through distinct anchors must not
+        // lose each other's replacement. std threads + a barrier force true
+        // parallelism: the tool call body is fully synchronous, so a threaded
+        // runner is required for the read/modify/write sequences to interleave.
+        let iterations = 60;
+        let mut lost_iterations = 0;
+
+        for iteration in 0..iterations {
+            let dir = tempdir().unwrap();
+            let file_path = dir.path().join("src/main.rs");
+            let padding = "x".repeat(256 * 1024);
+            let initial =
+                format!("// header\n{padding}\nAAA-ANCHOR\n{padding}\nBBB-ANCHOR\n// footer\n");
+            write_file(&file_path, initial.as_bytes());
+
+            let root = dir.path().to_path_buf();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for (old_text, new_text) in [("AAA-ANCHOR", "AAA-DONE"), ("BBB-ANCHOR", "BBB-DONE")] {
+                let root = root.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let tool = create_source_edit_tool(root);
+                    barrier.wait();
+                    futures::executor::block_on(tool.call(
+                        &mut ToolContext::default(),
+                        SourceEditArgs {
+                            path: "src/main.rs".to_string(),
+                            old_text: old_text.to_string(),
+                            new_text: new_text.to_string(),
+                        },
+                    ))
+                }));
+            }
+
+            for handle in handles {
+                let output = handle
+                    .join()
+                    .expect("edit thread panicked")
+                    .expect("edit call errored");
+                assert!(
+                    output.success,
+                    "iteration {iteration}: edit failed with reason {:?}",
+                    output.reason
+                );
+            }
+
+            let final_content = fs::read_to_string(&file_path).unwrap();
+            if !(final_content.contains("AAA-DONE") && final_content.contains("BBB-DONE")) {
+                lost_iterations += 1;
+            }
+        }
+
+        assert_eq!(
+            lost_iterations, 0,
+            "concurrent non-overlapping edits were lost in {lost_iterations}/{iterations} iterations"
+        );
+    }
+
+    #[test]
+    fn source_edit_concurrent_overlapping_edits_report_conflict() {
+        // Two writers racing on the SAME anchor must not both silently apply:
+        // serialized, the loser observes the winner's content and reports
+        // no_match instead of losing content or double-applying.
+        for iteration in 0..10 {
+            let dir = tempdir().unwrap();
+            let file_path = dir.path().join("src/lib.rs");
+            write_file(&file_path, b"alpha\nSHARED-ANCHOR\nomega\n");
+
+            let root = dir.path().to_path_buf();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for new_text in ["WINNER-ONE", "WINNER-TWO"] {
+                let root = root.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let tool = create_source_edit_tool(root);
+                    barrier.wait();
+                    futures::executor::block_on(tool.call(
+                        &mut ToolContext::default(),
+                        SourceEditArgs {
+                            path: "src/lib.rs".to_string(),
+                            old_text: "SHARED-ANCHOR".to_string(),
+                            new_text: new_text.to_string(),
+                        },
+                    ))
+                    .expect("edit call errored")
+                }));
+            }
+
+            let outcomes: Vec<SourceEditOutput> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("edit thread panicked"))
+                .collect();
+            let successes = outcomes.iter().filter(|output| output.success).count();
+            let conflicts = outcomes
+                .iter()
+                .filter(|output| !output.success && output.reason.as_deref() == Some("no_match"))
+                .count();
+            assert_eq!(
+                (successes, conflicts),
+                (1, 1),
+                "iteration {iteration}: expected exactly one success and one no_match, got {:?}",
+                outcomes
+                    .iter()
+                    .map(|output| (output.success, output.reason.clone()))
+                    .collect::<Vec<_>>()
+            );
+
+            let final_content = fs::read_to_string(&file_path).unwrap();
+            let winner_count = ["WINNER-ONE", "WINNER-TWO"]
+                .iter()
+                .filter(|winner| final_content.contains(*winner))
+                .count();
+            assert_eq!(
+                winner_count, 1,
+                "iteration {iteration}: exactly one winner must survive in {final_content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_lock_reuses_one_mutex_per_canonical_path() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("src/shared.rs");
+        write_file(&file_path, b"fn main() {}\n");
+        let other_path = dir.path().join("src/other.rs");
+        write_file(&other_path, b"fn other() {}\n");
+
+        let direct = workspace_write_lock(&file_path);
+        let again = workspace_write_lock(&file_path);
+        assert!(
+            Arc::ptr_eq(&direct.mutex, &again.mutex),
+            "the same canonical path must resolve to the same lock"
+        );
+
+        let other = workspace_write_lock(&other_path);
+        assert!(
+            !Arc::ptr_eq(&direct.mutex, &other.mutex),
+            "distinct paths must resolve to distinct locks"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("src/linked.rs");
+            symlink(&file_path, &link).unwrap();
+            let via_link = workspace_write_lock(&link);
+            assert!(
+                Arc::ptr_eq(&direct.mutex, &via_link.mutex),
+                "a symlinked spelling of the same file must share its lock"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_lock_excludes_concurrent_threaded_holder() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("src/exclusive.rs");
+        write_file(&file_path, b"x\n");
+
+        let holder = workspace_write_lock(&file_path);
+        let guard = holder.lock();
+
+        // The probe thread runs its try_lock entirely before joining, so the
+        // attempt is guaranteed to happen while this thread still holds the
+        // mutex: a true result would prove exclusion is broken.
+        let probe_path = file_path.clone();
+        let acquired_while_held = std::thread::spawn(move || {
+            let probe = workspace_write_lock(&probe_path);
+            let acquired = probe.mutex.try_lock().is_ok();
+            acquired
+        })
+        .join()
+        .expect("probe thread panicked");
+        assert!(
+            !acquired_while_held,
+            "a second holder must not acquire the lock while it is held"
+        );
+
+        drop(guard);
+
+        let probe_path = file_path.clone();
+        let acquired_after_release = std::thread::spawn(move || {
+            let probe = workspace_write_lock(&probe_path);
+            let acquired = probe.mutex.try_lock().is_ok();
+            acquired
+        })
+        .join()
+        .expect("probe thread panicked");
+        assert!(
+            acquired_after_release,
+            "the lock must be acquirable once the holder releases it"
+        );
+    }
+
+    #[test]
+    fn workspace_write_lock_evicts_entries_when_unused() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("src/evict.rs");
+        write_file(&file_path, b"x\n");
+        let key = workspace_write_lock_key(&file_path);
+
+        {
+            let lock = workspace_write_lock(&file_path);
+            let _guard = lock.lock();
+            assert!(
+                lock_write_lock_registry().contains_key(&key),
+                "the entry must exist while the path is in use"
+            );
+        }
+        assert!(
+            !lock_write_lock_registry().contains_key(&key),
+            "the entry must be evicted once the last holder drops"
+        );
+
+        // A live handle keeps the entry even while the mutex is unlocked.
+        let lock = workspace_write_lock(&file_path);
+        assert!(lock_write_lock_registry().contains_key(&key));
+        drop(lock);
+        assert!(
+            !lock_write_lock_registry().contains_key(&key),
+            "the entry must be evicted when only the registry would hold it"
+        );
+
+        // A concurrent handle blocks eviction until it drops.
+        let first = workspace_write_lock(&file_path);
+        let second = workspace_write_lock(&file_path);
+        drop(first);
+        assert!(
+            lock_write_lock_registry().contains_key(&key),
+            "the entry must survive while another holder is alive"
+        );
+        drop(second);
+        assert!(
+            !lock_write_lock_registry().contains_key(&key),
+            "the entry must be evicted after the final holder drops"
+        );
+    }
+
     #[tokio::test]
     async fn search_code_handles_invalid_regex_and_safe_scopes() {
         let dir = tempdir().unwrap();
@@ -4021,6 +4423,262 @@ mod tests {
         assert_eq!(output.size_bytes, Some(22));
         let written = fs::read_to_string(dir.path().join(".gospel/PLAN.md")).unwrap();
         assert_eq!(written, "# Plan\n\n## Goal\nTest.\n");
+    }
+
+    #[tokio::test]
+    async fn write_harness_file_blocks_bounty_and_skill_opt_control_files() {
+        let dir = tempdir().unwrap();
+        let sentinels = [
+            (".gospel/bounty/scope.yaml", "sentinel-yaml"),
+            (".gospel/bounty/scope.yml", "sentinel-yml"),
+            (
+                ".gospel/bounty/runs/run-1/checkpoint.pending",
+                "pending-sentinel",
+            ),
+            (".gospel/skill-opt/tdd/SKILL.md", "sentinel-skill"),
+            (
+                ".gospel/skill-opt/tdd/report.json",
+                "{\"current_mean\":0.5}",
+            ),
+            (
+                ".gospel/skill-opt/tdd/rejected.json",
+                "[{\"sentinel\":true}]",
+            ),
+        ];
+        for (rel, content) in sentinels {
+            let full = dir.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, content).unwrap();
+        }
+
+        let tool = create_write_harness_file_tool(dir.path().to_path_buf());
+        let blocked_paths = [
+            ".gospel/bounty/scope.yaml",
+            ".gospel/bounty/scope.yml",
+            ".gospel/bounty/runs/run-1/checkpoint.approved",
+            ".gospel/bounty/runs/run-1/checkpoint.pending",
+            ".gospel/skill-opt/tdd/SKILL.md",
+            ".gospel/skill-opt/tdd/report.json",
+            ".gospel/skill-opt/tdd/rejected.json",
+            ".gospel/notes/../skill-opt/tdd/SKILL.md",
+            ".gospel/bounty/runs/run-1/checkpoint.approved/bypass.md",
+            ".gospel/bounty/runs/run-1/checkpoint.pending/bypass.md",
+            ".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED",
+            ".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED/bypass.md",
+            ".gospel/bounty/SCOPE.YAML",
+            ".gospel/bounty/SCOPE.YML",
+            ".gospel/SKILL-OPT/tdd/SKILL.md",
+            ".gospel/SKILL-OPT/tdd/report.json",
+        ];
+        for path in blocked_paths {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: path.to_string(),
+                        content: "attacker".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!output.success, "expected {path} to be blocked");
+            assert_eq!(
+                output.reason.as_deref(),
+                Some("blocked"),
+                "unexpected reason for {path}"
+            );
+        }
+
+        for (rel, content) in sentinels {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(rel)).unwrap(),
+                content,
+                "sentinel changed for {rel}"
+            );
+        }
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/checkpoint.approved")
+            .exists());
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED")
+            .exists());
+
+        // Fresh workspace where lowercase .gospel/skill-opt does not pre-exist,
+        // since case-insensitive filesystems would alias an existing directory.
+        let fresh = tempdir().unwrap();
+        let fresh_tool = create_write_harness_file_tool(fresh.path().to_path_buf());
+        let output = fresh_tool
+            .call(
+                &mut ToolContext::default(),
+                WriteHarnessFileArgs {
+                    path: ".gospel/SKILL-OPT/tdd/SKILL.md".to_string(),
+                    content: "attacker".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!output.success);
+        assert_eq!(output.reason.as_deref(), Some("blocked"));
+        assert!(!fresh.path().join(".gospel/SKILL-OPT").exists());
+        assert!(!fresh.path().join(".gospel").exists());
+
+        for allowed in [
+            ".gospel/PLAN.md",
+            ".gospel/bounty/runs/run-1/recon.md",
+            ".gospel/skill-opt-notes.md",
+            ".gospel/bounty/runs/run-1/checkpoints-notes/notes.md",
+        ] {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: allowed.to_string(),
+                        content: "allowed".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(output.success, "expected {allowed} to succeed: {output:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_harness_file_blocks_canonical_symlink_alias_to_bounty_control_files() {
+        let dir = tempdir().unwrap();
+        let run_dir = dir.path().join(".gospel/bounty/runs/run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("checkpoint.pending"), "pending-sentinel").unwrap();
+        std::fs::write(
+            dir.path().join(".gospel/bounty/scope.yaml"),
+            "scope-sentinel",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/bounty"),
+            dir.path().join(".gospel/bounty-alias"),
+        )
+        .unwrap();
+
+        let tool = create_write_harness_file_tool(dir.path().to_path_buf());
+        for path in [
+            ".gospel/bounty-alias/runs/run-1/checkpoint.approved",
+            ".gospel/bounty-alias/scope.yaml",
+        ] {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: path.to_string(),
+                        content: "attacker".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!output.success, "expected {path} to be blocked");
+            assert_eq!(
+                output.reason.as_deref(),
+                Some("blocked"),
+                "unexpected reason for {path}"
+            );
+        }
+
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/checkpoint.approved")
+            .exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gospel/bounty/scope.yaml")).unwrap(),
+            "scope-sentinel"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_harness_file_blocks_symlink_aliases_before_creating_control_directories() {
+        let dir = tempdir().unwrap();
+        let run_dir = dir.path().join(".gospel/bounty/runs/run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("checkpoint.pending"), "pending-sentinel").unwrap();
+        std::fs::create_dir_all(dir.path().join(".gospel/skill-opt")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/bounty"),
+            dir.path().join(".gospel/bounty-alias"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/bounty/runs/run-1"),
+            dir.path().join(".gospel/run-alias"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(".gospel/skill-opt"),
+            dir.path().join(".gospel/sa"),
+        )
+        .unwrap();
+
+        let tool = create_write_harness_file_tool(dir.path().to_path_buf());
+        for path in [
+            ".gospel/bounty-alias/runs/run-1/checkpoint.approved/bypass.md",
+            ".gospel/bounty-alias/runs/run-1/checkpoint.pending/bypass.md",
+            ".gospel/bounty-alias/runs/run-1/CHECKPOINT.APPROVED/bypass.md",
+            ".gospel/bounty-alias/newdir/checkpoint.approved/x.md",
+            ".gospel/run-alias/checkpoint.approved/bypass.md",
+            ".gospel/sa/new-skill/SKILL.md",
+        ] {
+            let output = tool
+                .call(
+                    &mut ToolContext::default(),
+                    WriteHarnessFileArgs {
+                        path: path.to_string(),
+                        content: "attacker".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!output.success, "expected {path} to be blocked");
+            assert_eq!(
+                output.reason.as_deref(),
+                Some("blocked"),
+                "unexpected reason for {path}"
+            );
+        }
+
+        assert!(
+            !dir.path()
+                .join(".gospel/bounty/runs/run-1/checkpoint.approved")
+                .exists(),
+            "checkpoint.approved must not exist as file or directory"
+        );
+        assert!(!dir
+            .path()
+            .join(".gospel/bounty/runs/run-1/CHECKPOINT.APPROVED")
+            .exists());
+        assert!(!dir.path().join(".gospel/bounty/newdir").exists());
+        assert!(!dir.path().join(".gospel/skill-opt/new-skill").exists());
+        assert!(run_dir.join("checkpoint.pending").exists());
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("checkpoint.pending")).unwrap(),
+            "pending-sentinel"
+        );
+
+        let output = tool
+            .call(
+                &mut ToolContext::default(),
+                WriteHarnessFileArgs {
+                    path: ".gospel/bounty-alias/runs/run-1/recon.md".to_string(),
+                    content: "allowed recon".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(output.success, "allowed alias write failed: {output:?}");
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("recon.md")).unwrap(),
+            "allowed recon"
+        );
     }
 
     #[tokio::test]

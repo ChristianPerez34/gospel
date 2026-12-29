@@ -45,16 +45,27 @@ fn read_credentials() -> Result<std::collections::BTreeMap<String, String>, Keyc
     }
 }
 
-fn write_credentials(
-    credentials: &std::collections::BTreeMap<String, String>,
-) -> Result<(), KeychainError> {
+fn update_credential(key: &str, value: Option<&str>) -> Result<(), KeychainError> {
+    // Atomic replacement protects readers. Serialize the whole read/modify/write
+    // so concurrent commands in this process can't replace a newer snapshot.
+    static CREDENTIAL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CREDENTIAL_WRITE_LOCK
+        .lock()
+        .map_err(|_| std::io::Error::other("Credential write lock was poisoned"))?;
+    let mut credentials = read_credentials()?;
+    if let Some(value) = value {
+        credentials.insert(key.to_owned(), value.to_owned());
+    } else if credentials.remove(key).is_none() {
+        return Ok(());
+    }
+
     let dir = gospel_config_dir();
     std::fs::create_dir_all(&dir)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".credentials-")
         .suffix(".tmp")
         .tempfile_in(&dir)?;
-    serde_json::to_writer_pretty(&mut temp, credentials)?;
+    serde_json::to_writer_pretty(&mut temp, &credentials)?;
     temp.persist(credentials_file_path()).map_err(|e| e.error)?;
     Ok(())
 }
@@ -65,9 +76,7 @@ pub fn store(provider: &str, api_key: &str) -> Result<(), KeychainError> {
     if key.is_empty() {
         return Err(KeychainError::EmptyApiKey(provider.to_string()));
     }
-    let mut credentials = read_credentials()?;
-    credentials.insert(provider.to_string(), key.to_string());
-    write_credentials(&credentials)
+    update_credential(provider, Some(key))
 }
 
 /// Resolution order: `~/.config/gospel/credentials.json`, then `{PROVIDER}_API_KEY`.
@@ -100,11 +109,7 @@ pub fn delete(provider: &str) -> Result<(), KeychainError> {
     if !crate::providers::is_custom_provider_id(provider) {
         ensure_known(provider)?;
     }
-    let mut credentials = read_credentials()?;
-    if credentials.remove(provider).is_some() {
-        write_credentials(&credentials)?;
-    }
-    Ok(())
+    update_credential(provider, None)
 }
 
 pub fn has_key(provider: &str) -> bool {
@@ -134,9 +139,7 @@ pub fn store_bounty_secret(name: &str, secret: &str) -> Result<(), KeychainError
     if secret.is_empty() {
         return Err(KeychainError::EmptyApiKey(name.to_string()));
     }
-    let mut credentials = read_credentials()?;
-    credentials.insert(key, secret.to_string());
-    write_credentials(&credentials)
+    update_credential(&key, Some(secret))
 }
 
 pub fn retrieve_bounty_secret(name: &str) -> Result<String, KeychainError> {
@@ -150,12 +153,7 @@ pub fn retrieve_bounty_secret(name: &str) -> Result<String, KeychainError> {
 }
 
 pub fn delete_bounty_secret(name: &str) -> Result<(), KeychainError> {
-    let key = bounty_secret_key(name)?;
-    let mut credentials = read_credentials()?;
-    if credentials.remove(&key).is_some() {
-        write_credentials(&credentials)?;
-    }
-    Ok(())
+    update_credential(&bounty_secret_key(name)?, None)
 }
 
 #[derive(Deserialize)]
@@ -374,6 +372,54 @@ fn config_home_env_key() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_credential_changes_preserve_unrelated_entries() {
+        const CUSTOM: &str = "custom_00000000-0000-4000-8000-000000000001";
+        let _lock = lock_config_home();
+        let _registry = crate::providers::RegisteredCustomProviders::new(vec![
+            crate::providers::CustomProvider {
+                id: CUSTOM.into(),
+                name: "Local".into(),
+                base_url: "https://example.test/v1".into(),
+                models: Vec::new(),
+            },
+        ]);
+        let changes: [fn() -> Result<(), KeychainError>; 5] = [
+            || store("openai", "new"),
+            || store(CUSTOM, "custom"),
+            || delete("xai"),
+            || store_bounty_secret("current", "new"),
+            || delete_bounty_secret("old"),
+        ];
+
+        // A simultaneous start doesn't guarantee overlapping file reads.
+        for _ in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let _home = isolate_config_home(dir.path());
+            store("xai", "remove").unwrap();
+            store_bounty_secret("old", "remove").unwrap();
+            store("anthropic", "keep").unwrap();
+            let start = std::sync::Barrier::new(changes.len());
+            std::thread::scope(|scope| {
+                for change in changes {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        change().unwrap();
+                    });
+                }
+            });
+
+            let saved = read_credentials().unwrap();
+            assert_eq!(saved["anthropic"], "keep");
+            assert_eq!(saved["openai"], "new");
+            assert_eq!(saved[CUSTOM], "custom");
+            assert_eq!(saved["bounty.current"], "new");
+            assert!(!saved.contains_key("xai"));
+            assert!(!saved.contains_key("bounty.old"));
+        }
+    }
 
     #[test]
     fn credentials_file_roundtrip() {

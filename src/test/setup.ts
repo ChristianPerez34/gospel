@@ -9,9 +9,13 @@ if (typeof vi !== "undefined" && !vi.mocked) {
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: vi.fn(() => true),
   invoke: vi.fn().mockResolvedValue(undefined),
+  Channel: class {
+    onmessage: ((message: never) => void) | null = null;
+  },
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
+  emit: vi.fn().mockResolvedValue(undefined),
   listen: vi.fn().mockResolvedValue(() => {}),
 }));
 

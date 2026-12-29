@@ -30,6 +30,7 @@ use crate::approval_broker::{ApprovalBroker, ApprovalDecision, ApprovalOutcome};
 use crate::harness_profile::ActiveWorkspaceContext;
 use crate::llm::{LlmError, ReasoningPayload, ReasoningPhase, StreamCompletionResult, StreamEvent};
 use crate::text_utils::truncate_text_bytes;
+use crate::workspace_tools::{workspace_write_lock, write_atomic_replacement};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TOOL_RESULT_DISPLAY_BYTES: usize = 24 * 1024;
@@ -127,6 +128,23 @@ impl AcpRunRegistry {
                 abort.abort();
             }
         });
+    }
+}
+
+struct RunGuard {
+    run_handle: Option<(String, Arc<AcpRunRegistry>, Arc<ActiveAcpRun>)>,
+    task_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        // Abort before unregistering: dropping run_acp_turn (run-keyed Stop or
+        // preemption) cancels the connection task so ChildGuard SIGKILLs the
+        // ACP process group before on_cancel or a successor turn runs.
+        self.task_abort.abort();
+        if let Some((sid, registry, handle)) = self.run_handle.take() {
+            registry.unregister(&sid, &handle);
+        }
     }
 }
 
@@ -620,9 +638,23 @@ impl AcpSessionHandler for AcpTurnHandler {
                 .await
                 .map_err(|e| format!("Failed to create parent directory: {e}"))?;
         }
-        tokio::fs::write(&resolved, request.content.as_bytes())
-            .await
-            .map_err(|e| format!("Failed to write {}: {e}", request.path.display()))?;
+        // Replace atomically (temp file + rename + fsync) so a concurrent
+        // reader never observes a truncated file, and serialize against
+        // Gospel's other writers of the same path. An existing target is
+        // resolved fully so the rename writes through symlinks the way the
+        // previous truncate-in-place write did. The critical section is
+        // synchronous: no `.await` happens while the std mutex guard is held.
+        let write_target = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let write_lock = workspace_write_lock(&write_target);
+        let write_result = {
+            let _write_guard = write_lock.lock();
+            let permissions = std::fs::metadata(&write_target)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+                .map(|metadata| metadata.permissions());
+            write_atomic_replacement(&write_target, request.content.as_bytes(), permissions)
+        };
+        write_result.map_err(|e| format!("Failed to write {}: {e}", request.path.display()))?;
         self.state.lock().await.source_edit_succeeded = true;
         Ok(())
     }
@@ -732,6 +764,33 @@ async fn set_config_option_if_needed(
     }
 }
 
+async fn set_gemini_session_option(
+    connection: &ConnectionTo<Agent>,
+    session_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), Error> {
+    let method = match key {
+        "modeId" => "session/set_mode",
+        "modelId" => "session/set_model",
+        _ => unreachable!("unsupported Gemini session option"),
+    };
+    let params = if key == "modeId" {
+        serde_json::json!({ "sessionId": session_id, "modeId": value })
+    } else {
+        serde_json::json!({ "sessionId": session_id, "modelId": value })
+    };
+    let msg = UntypedMessage::new(method, &params)
+        .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
+    with_timeout(
+        method,
+        SESSION_OP_TIMEOUT,
+        connection.send_request(msg).block_task(),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn apply_session_config(
     connection: &ConnectionTo<Agent>,
     session_id: &str,
@@ -740,7 +799,16 @@ async fn apply_session_config(
     source_edit_allowed: bool,
     setup: &DialectSessionSetup,
     backend: super::AcpBackend,
-) {
+) -> Result<(), Error> {
+    // Gemini speaks `session/set_mode` + `session/set_model` (no configOptions).
+    if backend == super::AcpBackend::GeminiCli {
+        let (_, desired_mode) = backend.desired_permission_config(source_edit_allowed);
+        set_gemini_session_option(connection, session_id, "modeId", desired_mode).await?;
+        if !model.trim().is_empty() {
+            set_gemini_session_option(connection, session_id, "modelId", model.trim()).await?;
+        }
+        return Ok(());
+    }
     let (permission_key, desired_permission) =
         backend.desired_permission_config(source_edit_allowed);
     if let Some(permission_opt) = setup.config_option(permission_key) {
@@ -764,6 +832,7 @@ async fn apply_session_config(
             }
         }
     }
+    Ok(())
 }
 
 pub async fn run_acp_turn<F>(
@@ -782,6 +851,13 @@ where
     let binary = backend
         .resolve_binary()
         .ok_or_else(|| LlmError::ProviderError(backend.missing_binary_error().to_string()))?;
+    if backend == super::AcpBackend::GeminiCli
+        && !(cfg!(test) && std::env::var_os("GOSPEL_GEMINI_PATH").is_none())
+    {
+        super::gemini::check_gemini_version(&binary)
+            .await
+            .map_err(LlmError::ProviderError)?;
+    }
 
     let workspace_path = request.workspace.map(|w| w.workspace_path.clone());
     let source_edit_allowed = request
@@ -819,20 +895,6 @@ where
                 registry.register(sid),
             )
         });
-
-    struct RunGuard {
-        run_handle: Option<(String, Arc<AcpRunRegistry>, Arc<ActiveAcpRun>)>,
-    }
-    impl Drop for RunGuard {
-        fn drop(&mut self) {
-            if let Some((sid, registry, handle)) = self.run_handle.take() {
-                registry.unregister(&sid, &handle);
-            }
-        }
-    }
-    let _guard = RunGuard {
-        run_handle: run_handle.clone(),
-    };
 
     let existing_sid = request.existing_acp_session_id.map(str::to_string);
     let seed_context_owned = request.fallback_context_summary.map(str::to_string);
@@ -955,7 +1017,7 @@ where
                     &setup,
                     backend,
                 )
-                .await;
+                .await?;
 
                 let full_prompt = compose_acp_prompt(
                     invoked_owned.as_deref(),
@@ -1025,10 +1087,16 @@ where
         },
     ));
 
+    let task_abort = connection_task.abort_handle();
+
     if let Some((_, _, ref handle)) = run_handle {
-        *handle.abort.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(connection_task.abort_handle());
+        *handle.abort.lock().unwrap_or_else(|p| p.into_inner()) = Some(task_abort.clone());
     }
+
+    let _guard = RunGuard {
+        run_handle: run_handle.clone(),
+        task_abort,
+    };
 
     let mut connection_task = connection_task;
     let outcome = loop {
@@ -1177,5 +1245,260 @@ pub async fn fork_acp_session(
             tracing::warn!("ACP session/fork failed for {acp_session_id}: {err}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::WriteTextFileRequest;
+
+    fn write_handler(workspace: &Path) -> Arc<AcpTurnHandler> {
+        let (event_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(AcpTurnHandler {
+            backend: super::super::AcpBackend::FactoryDroid,
+            workspace: Some(workspace.to_path_buf()),
+            source_edit_allowed: true,
+            approval_broker: None,
+            run_id: None,
+            state: Mutex::new(TurnTraceState::default()),
+            event_tx,
+        })
+    }
+
+    fn write_request(path: &str, content: &str) -> WriteTextFileRequest {
+        WriteTextFileRequest::new(SessionId::new("test-session"), path, content)
+    }
+
+    async fn spawn_pending_task() -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _dropped_tx = dropped_tx;
+            started_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.expect("task must start before returning");
+        (task, dropped_rx)
+    }
+
+    #[tokio::test]
+    async fn acp_run_guard_drop_aborts_task_and_unregisters() {
+        let registry = Arc::new(AcpRunRegistry::new());
+        let handle = registry.register("sess-guard");
+        let (task, dropped_rx) = spawn_pending_task().await;
+
+        let guard = RunGuard {
+            run_handle: Some(("sess-guard".to_string(), Arc::clone(&registry), handle)),
+            task_abort: task.abort_handle(),
+        };
+        drop(guard);
+
+        let entry_gone = registry
+            .runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get("sess-guard")
+            .is_none();
+        let dropped = tokio::time::timeout(Duration::from_secs(2), dropped_rx).await;
+        task.abort();
+        assert!(entry_gone, "guard drop must unregister its own entry");
+        assert!(
+            dropped.is_ok(),
+            "guard drop must abort the connection task so its future (and ChildGuard) drops"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_run_guard_drop_does_not_unregister_newer_session_run() {
+        let registry = Arc::new(AcpRunRegistry::new());
+        let old_handle = registry.register("sess-shared");
+        let (old_task, old_dropped_rx) = spawn_pending_task().await;
+        let old_guard = RunGuard {
+            run_handle: Some(("sess-shared".to_string(), Arc::clone(&registry), old_handle)),
+            task_abort: old_task.abort_handle(),
+        };
+
+        let new_handle = registry.register("sess-shared");
+        let (new_task, _new_dropped_rx) = spawn_pending_task().await;
+        let new_guard = RunGuard {
+            run_handle: Some((
+                "sess-shared".to_string(),
+                Arc::clone(&registry),
+                Arc::clone(&new_handle),
+            )),
+            task_abort: new_task.abort_handle(),
+        };
+
+        drop(old_guard);
+
+        let old_dropped = tokio::time::timeout(Duration::from_secs(2), old_dropped_rx).await;
+        assert!(
+            old_dropped.is_ok(),
+            "old run's connection task must be aborted"
+        );
+        assert!(
+            !new_task.is_finished(),
+            "old guard must not touch the newer run's task"
+        );
+        {
+            let runs = registry.runs.lock().unwrap_or_else(|p| p.into_inner());
+            let current = runs.get("sess-shared").expect("newer run still registered");
+            assert!(
+                Arc::ptr_eq(current, &new_handle),
+                "old guard must not remove newer run's entry"
+            );
+        }
+
+        drop(new_guard);
+        new_task.abort();
+    }
+
+    #[tokio::test]
+    async fn acp_run_guard_drop_without_registry_handle_still_aborts_task() {
+        let (task, dropped_rx) = spawn_pending_task().await;
+        let guard = RunGuard {
+            run_handle: None,
+            task_abort: task.abort_handle(),
+        };
+        drop(guard);
+
+        let dropped = tokio::time::timeout(Duration::from_secs(2), dropped_rx).await;
+        task.abort();
+        assert!(
+            dropped.is_ok(),
+            "sessionless runs must also abort their connection task on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_write_text_file_writes_new_file_with_umask_default_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reference file with the process-default creation mode in the same
+        // directory, so the assertion is independent of the runner's umask.
+        std::fs::write(dir.path().join("reference.txt"), b"reference").unwrap();
+
+        let handler = write_handler(dir.path());
+        handler
+            .write_text_file(&write_request("created.txt", "fresh content"))
+            .await
+            .unwrap();
+
+        let created = dir.path().join("created.txt");
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "fresh content");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let created_mode = std::fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+            let reference_mode = std::fs::metadata(dir.path().join("reference.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                created_mode, reference_mode,
+                "a new file must keep umask-default permissions, not tempfile's 0600"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_write_text_file_preserves_preexisting_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("existing.txt");
+        std::fs::write(&file, b"original").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let handler = write_handler(dir.path());
+        handler
+            .write_text_file(&write_request("existing.txt", "rewritten"))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "rewritten");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "a pre-existing file's permissions must survive the atomic replacement"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_write_text_file_writes_through_symlink_to_workspace_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        std::fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+
+        let handler = write_handler(dir.path());
+        handler
+            .write_text_file(&write_request("link.txt", "rewritten"))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rewritten");
+        assert!(
+            std::fs::symlink_metadata(dir.path().join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink itself must survive an atomic write-through"
+        );
+    }
+
+    #[test]
+    fn acp_write_text_file_serializes_against_workspace_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shared.txt");
+        std::fs::write(&file, b"original").unwrap();
+
+        let canonical_target = std::fs::canonicalize(&file).unwrap();
+        let write_lock = crate::workspace_tools::workspace_write_lock(&canonical_target);
+        let guard = write_lock.lock();
+
+        let workspace = dir.path().to_path_buf();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let handler = write_handler(&workspace);
+                started_tx.send(()).unwrap();
+                let result = handler
+                    .write_text_file(&write_request("shared.txt", "rewritten"))
+                    .await;
+                done_tx.send(result).unwrap();
+            });
+        });
+
+        started_rx.recv().expect("writer thread did not start");
+        // Negative assertion is timing-based: a writer that ignored the lock
+        // finishes a small atomic write in milliseconds, so 150ms of silence
+        // is strong evidence it is blocked. A slow machine can only produce a
+        // false pass here, never a false failure.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "write completed while the workspace write lock was held"
+        );
+
+        drop(guard);
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("write did not complete after releasing the lock");
+        result.expect("write_text_file failed");
+        writer.join().expect("writer thread panicked");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "rewritten");
     }
 }

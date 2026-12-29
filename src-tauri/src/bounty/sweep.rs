@@ -1,7 +1,7 @@
+use crate::agent_runtime::{self, RunRequest};
 use crate::agents::AgentDefinition;
 use crate::bounty::scope::BountyScope;
 use crate::bounty::signal::{load_signals, SignalKind, SignalRecord};
-use crate::agent_runtime::{self, RunRequest};
 use crate::harness_profile::{
     resolve_custom_agent_profile, ActiveWorkspaceContext, CustomAgentProfileRequest,
     HarnessRunGuards, LoopGuardPolicy,
@@ -207,15 +207,28 @@ fn mutator_prompt(
     if !prior.is_empty() {
         prompt.push_str("\n## Hypotheses already tested (do not repeat them)\n\n");
         for hypothesis in prior.iter().take(60) {
-            prompt.push_str(&format!("- {} {}\n", hypothesis.method.as_deref().unwrap_or("GET"), hypothesis.endpoint));
+            prompt.push_str(&format!(
+                "- {} {}\n",
+                hypothesis.method.as_deref().unwrap_or("GET"),
+                hypothesis.endpoint
+            ));
         }
     }
     let kinds = [
-        "enforcement_gap", "inconsistent_enforcement", "unchecked_assumption",
-        "undocumented_dependency", "composition_vulnerability", "inconsistent_access_path",
-        "identity_rebinding", "failed_request_side_effect", "ordering_dependency",
-        "partial_rollback_side_effect", "post_delete_access", "unauthorized_state_reversal",
-        "contradictory_state", "other",
+        "enforcement_gap",
+        "inconsistent_enforcement",
+        "unchecked_assumption",
+        "undocumented_dependency",
+        "composition_vulnerability",
+        "inconsistent_access_path",
+        "identity_rebinding",
+        "failed_request_side_effect",
+        "ordering_dependency",
+        "partial_rollback_side_effect",
+        "post_delete_access",
+        "unauthorized_state_reversal",
+        "contradictory_state",
+        "other",
     ];
     if round == 0 {
         prompt.push_str(&format!(
@@ -471,10 +484,15 @@ pub async fn run_sweep(
             &all_hypotheses,
             &signals_before,
         );
-        let raw = run_phase(request, "You are a precise hypothesis mutator. Output only the requested JSON.", &prompt).await;
-        let new_hypotheses = match raw.and_then(|text| {
-            parse_hypotheses(&text, cap).map_err(LlmError::ProviderError)
-        }) {
+        let raw = run_phase(
+            request,
+            "You are a precise hypothesis mutator. Output only the requested JSON.",
+            &prompt,
+        )
+        .await;
+        let new_hypotheses = match raw
+            .and_then(|text| parse_hypotheses(&text, cap).map_err(LlmError::ProviderError))
+        {
             Ok(h) => h,
             Err(error) => {
                 on_event(SessionTurnEvent::ToolResult {
@@ -483,7 +501,9 @@ pub async fn run_sweep(
                     result: error.to_string(),
                 });
                 if round == 0 {
-                    return Ok(format!("Sweep aborted: mutator produced no usable hypotheses: {error}"));
+                    return Ok(format!(
+                        "Sweep aborted: mutator produced no usable hypotheses: {error}"
+                    ));
                 }
                 break;
             }
@@ -600,9 +620,21 @@ pub async fn run_sweep(
         result: format!(
             "{} verdicts ({} confirmed, {} rejected, {} needs_review)",
             triage_output.verdicts.len(),
-            triage_output.verdicts.iter().filter(|v| v.status == "confirmed").count(),
-            triage_output.verdicts.iter().filter(|v| v.status == "rejected").count(),
-            triage_output.verdicts.iter().filter(|v| v.status == "needs_review").count(),
+            triage_output
+                .verdicts
+                .iter()
+                .filter(|v| v.status == "confirmed")
+                .count(),
+            triage_output
+                .verdicts
+                .iter()
+                .filter(|v| v.status == "rejected")
+                .count(),
+            triage_output
+                .verdicts
+                .iter()
+                .filter(|v| v.status == "needs_review")
+                .count(),
         ),
     });
 

@@ -88,6 +88,14 @@ describe("oauthCopy", () => {
     });
   });
 
+  it("uses Gemini CLI ACP metadata for gemini_cli", () => {
+    expect(oauthCopy(provider("gemini_cli", "oauth"))).toEqual({
+      prompt: "Sign in with your Google account to use your Gemini subscription via Gemini CLI",
+      button: "Sign in with Google",
+      connecting: "Connecting to Gemini CLI...",
+    });
+  });
+
   it("uses provider-neutral copy for unrecognized OAuth ids", () => {
     expect(oauthCopy(provider("new_oauth", "oauth"))).toEqual({
       prompt: "Sign in to continue",

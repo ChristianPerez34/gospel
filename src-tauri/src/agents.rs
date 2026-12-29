@@ -197,7 +197,7 @@ fn parse_agent_markdown(
         return None;
     }
 
-    let frontmatter: AgentFrontmatter = match serde_yaml::from_str(frontmatter_str) {
+    let frontmatter: AgentFrontmatter = match yaml_serde::from_str(frontmatter_str) {
         Ok(frontmatter) => frontmatter,
         Err(error) => {
             tracing::warn!("YAML parse error in {}: {}", origin_label, error);
@@ -623,7 +623,10 @@ tools: [read_file, search_code]",
 
         let agents = discover_agents(Some(workspace.path()), None);
         assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].orchestration, Some(AgentOrchestration::CodeReview));
+        assert_eq!(
+            agents[0].orchestration,
+            Some(AgentOrchestration::CodeReview)
+        );
         let summary = AgentSummary::from(&agents[0]);
         let serialized = serde_json::to_value(&summary).unwrap();
         assert_eq!(serialized["orchestration"], "code_review");

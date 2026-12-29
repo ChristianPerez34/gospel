@@ -1,0 +1,218 @@
+// The approval broker's auto-decision state machine
+// (approval_broker.rs::ApprovalBroker).
+//
+// A request is settled immediately when the current mode auto-denies or
+// auto-approves it; otherwise it stays pending until a user decision, a
+// timeout, or a mode switch settles it. Auto mode ignores built-in guardrails
+// but still never auto-approves a command matching a user deny rule. Ask mode
+// hard-denies restricted commands and only auto-approves workspace-scoped,
+// mutating, allow-listed commands.
+
+type ReqId;
+
+type Mode =
+    | Ask
+    | Auto
+
+type Kind =
+    | Command
+    | McpTool
+    | ExternalPath
+
+type Risk =
+    | Mutating
+    | Restricted
+
+type Decision =
+    | Approve
+    | Deny
+    | Timeout
+
+type Outcome =
+    | Approved
+    | Denied
+    | TimedOut
+    | AutoApproved
+    | AutoDenied
+
+struct Req {
+    kind: Kind,
+    risk: Risk,
+    scoped: Bool,
+    // Matches a built-in guardrail or a user deny rule.
+    rejected: Bool,
+    // Matches a user-saved deny rule.
+    user_rejected: Bool,
+    // Matches an allow rule.
+    allow: Bool,
+}
+
+fn auto_denied(req: Req, mode: Mode) -> Bool {
+    req.kind == Command && req.risk == Restricted && mode == Ask
+}
+
+fn auto_approved(req: Req, mode: Mode) -> Bool {
+    if req.kind == McpTool {
+        req.allow
+    } else if req.kind != Command {
+        false
+    } else if mode == Auto {
+        !req.user_rejected
+    } else {
+        req.scoped && req.risk == Mutating && !req.rejected && req.allow
+    }
+}
+
+fn outcome_of(decision: Decision) -> Outcome {
+    match decision {
+        Approve => Approved,
+        Deny => Denied,
+        Timeout => TimedOut,
+    }
+}
+
+struct State {
+    mode: Mode,
+    requests: Map<ReqId, Req>,
+    // None while pending; Some(outcome) once settled, and never changed after.
+    outcome: Map<ReqId, Option<Outcome>>,
+}
+
+impl State {
+    action init() -> State {
+        State { mode: Ask, requests: {}, outcome: {} }
+    }
+
+    action request(self, id: ReqId, req: Req) -> State {
+        require !(id in self.requests.keys());
+        require !req.user_rejected || req.rejected;
+        let immediate = if auto_denied(req, self.mode) {
+            Some(AutoDenied)
+        } else if auto_approved(req, self.mode) {
+            Some(AutoApproved)
+        } else {
+            None
+        };
+        Self {
+            ..self,
+            requests: self.requests.update(id, req),
+            outcome: self.outcome.update(id, immediate),
+        }
+    }
+
+    action request_one(self, id: ReqId) -> State {
+        let k = one_of({Command, McpTool, ExternalPath});
+        let r = one_of({Mutating, Restricted});
+        let w = one_of({true, false});
+        let j = one_of({true, false});
+        let u = one_of({true, false});
+        let a = one_of({true, false});
+        self.request(
+            id,
+            Req { kind: k, risk: r, scoped: w, rejected: j, user_rejected: u, allow: a, },
+        )
+    }
+
+    // Resolving an id that is unknown or already settled is a no-op.
+    action resolve(self, id: ReqId, decision: Decision) -> State {
+        if id in self.outcome.keys() && self.outcome[id] == None {
+            Self {
+                ..self,
+                outcome: self.outcome.update(id, Some(outcome_of(decision))),
+            }
+        } else {
+            self
+        }
+    }
+
+    action resolve_one(self, id: ReqId) -> State {
+        let d = one_of({Approve, Deny, Timeout});
+        self.resolve(id, d)
+    }
+
+    // A global mode switch settles every pending request the new mode decides.
+    action switch(self, mode: Mode) -> State {
+        Self {
+            ..self,
+            mode,
+            outcome:
+                {
+                    id -> if self.outcome[id] == None && auto_denied(self.requests[id], mode) {
+                        Some(AutoDenied)
+                    } else if self.outcome[id] == None
+                    && mode == Auto
+                    && auto_approved(self.requests[id], mode) {
+                        Some(AutoApproved)
+                    } else {
+                        self.outcome[id]
+                    } for id in self.requests.keys()
+                },
+        }
+    }
+
+    action switch_one(self) -> State {
+        let m = one_of({Ask, Auto});
+        self.switch(m)
+    }
+
+    action next(self) -> State {
+        any {
+            any id: ReqId {
+                self.request_one(id)
+            },
+            any id: ReqId {
+                self.resolve_one(id)
+            },
+            self.switch_one(),
+        }
+    }
+
+    // Auto approval never overrides a user deny rule for a command.
+    fn auto_never_approves_user_rejected(self) -> Bool {
+        all id in self.outcome.keys() {
+            self.outcome[id] == Some(AutoApproved)
+            && self.requests[id].kind == Command
+            ==> !self.requests[id].user_rejected
+        }
+    }
+
+    // In Auto mode every pending command matches a user deny rule.
+    fn auto_mode_pending_are_user_rejected(self) -> Bool {
+        self.mode == Auto
+        ==> all id in self.outcome.keys() {
+            self.outcome[id] == None
+            && self.requests[id].kind == Command
+            ==> self.requests[id].user_rejected
+        }
+    }
+
+    // Ask mode never leaves a restricted command pending.
+    fn ask_mode_has_no_restricted_pending(self) -> Bool {
+        self.mode == Ask
+        ==> all id in self.outcome.keys() {
+            self.outcome[id] == None
+            ==> !(self.requests[id].kind == Command && self.requests[id].risk == Restricted)
+        }
+    }
+
+    // A settled request keeps its outcome forever.
+    fn settled_sticky(self, next: State) -> Bool {
+        all id in self.outcome.keys() {
+            self.outcome[id] != None
+            ==> id in next.outcome.keys() && next.outcome[id] == self.outcome[id]
+        }
+    }
+}
+
+model small {
+    type ReqId = {q1, q2};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::auto_never_approves_user_rejected,
+        State::auto_mode_pending_are_user_rejected,
+        State::ask_mode_has_no_restricted_pending,
+    ];
+    step_properties = [State::settled_sticky];
+    deadlock = false;
+}

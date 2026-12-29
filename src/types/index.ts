@@ -190,6 +190,13 @@ export interface Message {
   content: string;
   timestamp: Date;
   error?: string;
+  /** Absolute entry index in the persisted Display Transcript. Live rows may
+   * lack it until the session manager derives it from adjacent anchored rows. */
+  transcriptIndex?: number;
+  /** Persisted terminal Controlled Stop row. */
+  controlledStop?: boolean;
+  /** ADR-0017 linkage for a persisted failure row. */
+  promptInModelHistory?: boolean;
   blocks?: TurnBlock[];
   /** Live-only background check of this reply. */
   verification?: VerificationActivity;
@@ -265,6 +272,8 @@ export interface Session {
   status: "idle" | "active" | "error" | "archived";
   workspaceId?: string;
   backendCreated?: boolean;
+  /** Created locally and still omitted by list_sessions until the first Turn. */
+  isDraft?: boolean;
   archivedAt?: Date;
 }
 

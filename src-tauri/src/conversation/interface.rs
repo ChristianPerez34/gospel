@@ -9,7 +9,10 @@ use super::migration::parse_model_history;
 use super::projection;
 use super::pruning::prune_history_for_storage;
 use super::slicing;
-use super::transcript::{self, merge_display_transcripts, successful_turn_persistence, FailedTurn, EMPTY_RESPONSE_FALLBACK};
+use super::transcript::{
+    self, merge_display_transcripts, successful_turn_persistence, FailedTurn,
+    EMPTY_RESPONSE_FALLBACK,
+};
 use crate::llm::StreamCompletionResult;
 use crate::session_store::{SessionDetail, SessionStore, SessionStoreError};
 use rig::completion::message::Message;
@@ -49,25 +52,35 @@ pub(crate) enum ConversationError {
     MidThreadAcpRetryUnsupported,
 }
 
-/// Selection for a Retry. `prompt_index` is the zero-based position of the
-/// user prompt to rerun, counting only user-turn starts (tool-result messages
-/// never count). `expected_user_turns` is the caller's optimistic freshness
-/// check; `failed_response` permits the legacy exception for pre-ADR-0017
-/// failure rows whose prompt never reached Model History.
+/// Selection for a Retry. `prompt_transcript_index` is the absolute Display
+/// Transcript entry index of the user prompt to rerun. `expected_user_turns`
+/// is the full transcript's user-turn count, an optimistic freshness check.
+/// The Conversation derives terminal rows itself and resolves the display
+/// coordinate into Model History itself so one integer never indexes both
+/// columns.
 pub(crate) struct RetryTarget<'a> {
-    pub prompt_index: usize,
+    pub prompt_transcript_index: usize,
     pub expected_user_turns: usize,
-    pub failed_response: bool,
     pub prompt: &'a str,
 }
 
-/// Selection for a Fork. `prompt_index` is the zero-based user-turn position
-/// whose assistant response ends the fork. `response_text` is matched with
-/// whitespace normalization against visible assistant text within that turn.
+/// Selection for a Fork. `prompt_transcript_index` is the absolute Display
+/// Transcript entry index of the user prompt whose assistant response ends
+/// the fork. `response_text` is matched with whitespace normalization against
+/// visible assistant text within that turn; `prompt` verifies the coordinate.
 pub(crate) struct ForkTarget<'a> {
-    pub prompt_index: usize,
+    pub prompt_transcript_index: usize,
     pub expected_user_turns: usize,
     pub response_text: &'a str,
+    pub prompt: &'a str,
+}
+
+#[derive(Debug)]
+pub(crate) struct ForkOutcome {
+    pub detail: SessionDetail,
+    /// Whether the resolved prompt is the persisted transcript's latest user
+    /// turn. Only then may an ACP fork inherit the source's external state.
+    pub is_latest: bool,
 }
 
 /// Export formats understood by the Conversation. Also the Tauri wire type.
@@ -208,8 +221,8 @@ impl<'store> Conversation<'store> {
         let Some(detail) = self.detail()? else {
             return Ok(());
         };
-        let is_acp = crate::providers::is_acp_provider(&detail.provider)
-            && detail.model_history.is_none();
+        let is_acp =
+            crate::providers::is_acp_provider(&detail.provider) && detail.model_history.is_none();
         let persistence = if is_acp {
             transcript::failure_turn_persistence_without_model_history(
                 &detail.display_transcript,
@@ -230,67 +243,60 @@ impl<'store> Conversation<'store> {
         Ok(())
     }
 
-    /// Prepare a Retry: validate the optimistic turn count, truncate Model
-    /// History immediately before the selected prompt, and truncate the
+    /// Prepare a Retry: validate the optimistic full-transcript turn count,
+    /// resolve the absolute display coordinate into Model History, truncate
+    /// Model History immediately before the selected prompt, and truncate the
     /// Display Transcript through it — the retried prompt deliberately stays
     /// visible while its replacement runs.
-    pub(crate) fn retry(&self, target: RetryTarget<'_>) -> Result<SessionDetail, ConversationError> {
+    pub(crate) fn retry(
+        &self,
+        target: RetryTarget<'_>,
+    ) -> Result<SessionDetail, ConversationError> {
         let detail = self.detail()?.ok_or(ConversationError::NotFound)?;
         let raw_history = detail.model_history.as_deref();
-        if crate::providers::is_acp_provider(&detail.provider) && raw_history.is_none() {
-            slicing::validate_display_turn_count(
-                &detail.display_transcript,
-                target.expected_user_turns,
-                target.failed_response.then_some(target.prompt_index),
-            )?;
-            // Mid-thread retry guard: ACP continuation lives inside Droid's
+        let is_acp = crate::providers::is_acp_provider(&detail.provider) && raw_history.is_none();
+        if !is_acp {
+            // Preserve the historical error precedence: an unreadable Model
+            // History is reported before transcript-shape errors.
+            parse_model_history(raw_history.unwrap_or("[]"))
+                .map_err(|error| ConversationError::InvalidModelHistory(error.to_string()))?;
+        }
+        let resolution = slicing::resolve_display_prompt(
+            &detail.display_transcript,
+            target.prompt_transcript_index,
+            target.prompt,
+            target.expected_user_turns,
+        )?;
+        if is_acp {
+            // Mid-thread retry guard: ACP continuation lives inside the
             // external session, and turn-rollback semantics are unverified, so
             // discarding later turns by reseeding a fresh session would
             // silently rewrite history. Fork preserves exact state instead.
             // Retrying the latest turn is safe: the transcript seed captures
             // everything before it.
-            let user_turns = serde_json::from_str::<Vec<serde_json::Value>>(&detail.display_transcript)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter(|entry| entry.get("role").and_then(|role| role.as_str()) == Some("user"))
-                        .count()
-                })
-                .unwrap_or(0);
-            if target.prompt_index + 1 < user_turns {
+            if !resolution.is_latest_user_turn {
                 return Err(ConversationError::MidThreadAcpRetryUnsupported);
             }
             let display_transcript = slicing::transcript_through_prompt(
                 &detail.display_transcript,
-                target.prompt_index,
+                resolution.entry_index,
                 target.prompt,
             )?;
-            self.store.persist_turn_with_acp(
-                &self.session_id,
-                &display_transcript,
-                None,
-                None,
-            )?;
+            self.store
+                .persist_turn_with_acp(&self.session_id, &display_transcript, None, None)?;
             return self.detail()?.ok_or(ConversationError::NotFound);
         }
-        slicing::validate_turn_count(
-            raw_history,
-            target.expected_user_turns,
-            target.failed_response.then_some(target.prompt_index),
-        )?;
-        let history = slicing::history_before_turn(raw_history, target.prompt_index)?;
-        let model_history =
-            serde_json::to_string(&history).map_err(|_| ConversationError::UnwriteableModelHistory)?;
+        let model_turn_index = slicing::retry_model_turn_index(raw_history, resolution)?;
+        let history = slicing::history_before_turn(raw_history, model_turn_index)?;
+        let model_history = serde_json::to_string(&history)
+            .map_err(|_| ConversationError::UnwriteableModelHistory)?;
         let display_transcript = slicing::transcript_through_prompt(
             &detail.display_transcript,
-            target.prompt_index,
+            resolution.entry_index,
             target.prompt,
         )?;
-        self.store.persist_turn(
-            &self.session_id,
-            &display_transcript,
-            Some(&model_history),
-        )?;
+        self.store
+            .persist_turn(&self.session_id, &display_transcript, Some(&model_history))?;
         self.detail()?.ok_or(ConversationError::NotFound)
     }
 
@@ -299,45 +305,54 @@ impl<'store> Conversation<'store> {
     /// pairs through that response, plus everything the user saw — including
     /// turns already pruned from Model History. Metadata and agent binding are
     /// copied by the SessionStore SQL.
-    pub(crate) fn fork(&self, target: ForkTarget<'_>) -> Result<SessionDetail, ConversationError> {
+    pub(crate) fn fork(&self, target: ForkTarget<'_>) -> Result<ForkOutcome, ConversationError> {
         let detail = self.detail()?.ok_or(ConversationError::NotFound)?;
         let raw_history = detail.model_history.as_deref();
-        if crate::providers::is_acp_provider(&detail.provider) && raw_history.is_none() {
-            slicing::validate_display_turn_count(
-                &detail.display_transcript,
-                target.expected_user_turns,
-                None,
-            )?;
+        let is_acp = crate::providers::is_acp_provider(&detail.provider) && raw_history.is_none();
+        if !is_acp {
+            parse_model_history(raw_history.unwrap_or("[]"))
+                .map_err(|error| ConversationError::InvalidModelHistory(error.to_string()))?;
+        }
+        let resolution = slicing::resolve_display_prompt(
+            &detail.display_transcript,
+            target.prompt_transcript_index,
+            target.prompt,
+            target.expected_user_turns,
+        )?;
+        if is_acp {
             let display_transcript = slicing::transcript_through_response(
                 &detail.display_transcript,
-                target.prompt_index,
+                resolution.entry_index,
                 target.response_text,
             )?;
-            return Ok(self.store.fork_session_with_acp(
+            let detail = self.store.fork_session_with_acp(
                 &self.session_id,
                 &display_transcript,
                 None,
                 None,
-            )?);
+            )?;
+            return Ok(ForkOutcome {
+                detail,
+                is_latest: resolution.is_latest_user_turn,
+            });
         }
-        slicing::validate_turn_count(raw_history, target.expected_user_turns, None)?;
-        let history = slicing::history_through_response(
-            raw_history,
-            target.prompt_index,
-            target.response_text,
-        )?;
-        let model_history =
-            serde_json::to_string(&history).map_err(|_| ConversationError::UnwriteableModelHistory)?;
+        let model_turn_index = slicing::fork_model_turn_index(raw_history, resolution)?;
+        let history =
+            slicing::history_through_response(raw_history, model_turn_index, target.response_text)?;
+        let model_history = serde_json::to_string(&history)
+            .map_err(|_| ConversationError::UnwriteableModelHistory)?;
         let display_transcript = slicing::transcript_through_response(
             &detail.display_transcript,
-            target.prompt_index,
+            resolution.entry_index,
             target.response_text,
         )?;
-        Ok(self.store.fork_session(
-            &self.session_id,
-            &display_transcript,
-            &model_history,
-        )?)
+        let detail =
+            self.store
+                .fork_session(&self.session_id, &display_transcript, &model_history)?;
+        Ok(ForkOutcome {
+            detail,
+            is_latest: resolution.is_latest_user_turn,
+        })
     }
 
     /// Read one window of the Display Transcript. `before` is exclusive and
@@ -347,13 +362,17 @@ impl<'store> Conversation<'store> {
         &self,
         tail: Option<u32>,
         before: Option<u32>,
-    ) -> Result<(String, usize, usize), ConversationError> {
+    ) -> Result<(String, usize, usize, usize), ConversationError> {
         let detail = self.detail()?.ok_or(ConversationError::NotFound)?;
-        Ok(projection::slice_display_transcript(
-            &detail.display_transcript,
-            tail,
-            before,
-        ))
+        // Unlike a best-effort export, an unreadable page must not look like a new chat.
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&detail.display_transcript)
+            .map_err(|error| ConversationError::InvalidDisplayTranscript(error.to_string()))?;
+        let user_turn_total = entries
+            .iter()
+            .filter(|entry| entry.get("role").and_then(|role| role.as_str()) == Some("user"))
+            .count();
+        let (page, start, total) = projection::slice_display_transcript(&entries, tail, before);
+        Ok((page, start, total, user_turn_total))
     }
 
     pub(crate) fn export_transcript(&self) -> Result<String, ConversationError> {

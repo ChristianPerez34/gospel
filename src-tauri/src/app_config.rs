@@ -7,8 +7,9 @@ use crate::mcp::{
 use crate::providers::{is_custom_provider_id, normalize_model_ids, CustomProvider};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
@@ -47,6 +48,21 @@ pub struct Workspace {
 
 pub struct AppConfigStore {
     conn: Mutex<Connection>,
+}
+
+// Keep concurrency metadata out of the IPC payload. Older previews have no
+// baseline, so they can still create servers but cannot authorize overwrites.
+#[derive(Serialize, serde::Deserialize)]
+struct StoredMcpPreview {
+    #[serde(flatten)]
+    preview: McpImportPreview,
+    #[serde(default)]
+    revisions: HashMap<String, [u8; 32]>,
+}
+
+fn mcp_revision(record: &mcp::CustomMcpServerRecord) -> Result<[u8; 32], AppConfigError> {
+    let config = mcp::serialize_json(record).map_err(AppConfigError::McpImport)?;
+    Ok(Sha256::digest(config.as_bytes()).into())
 }
 
 pub struct AppConfigState {
@@ -127,7 +143,7 @@ CREATE TABLE IF NOT EXISTS mcp_import_previews (
 
 impl AppConfigStore {
     pub fn new() -> Result<Self, AppConfigError> {
-        let dir = app_data_dir();
+        let dir = crate::app_data_dir();
         std::fs::create_dir_all(&dir)?;
         let conn = Connection::open(dir.join("app-config.sqlite3"))?;
         Self::from_connection(conn)
@@ -434,7 +450,6 @@ impl AppConfigStore {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn get_config_value(&self, key: &str) -> Result<Option<String>, AppConfigError> {
         let conn = self.lock_conn();
         let value = conn
@@ -447,7 +462,6 @@ impl AppConfigStore {
         Ok(value)
     }
 
-    #[allow(dead_code)]
     pub fn set_config_value(&self, key: &str, value: &str) -> Result<(), AppConfigError> {
         let conn = self.lock_conn();
         conn.execute(
@@ -636,27 +650,54 @@ impl AppConfigStore {
         source_path: &str,
     ) -> Result<McpImportPreview, AppConfigError> {
         let content = std::fs::read_to_string(source_path)?;
-        let existing_servers = self.list_mcp_servers()?;
+        let records = query_custom_mcp_records_locked(&self.lock_conn())?;
+        let existing_servers: Vec<_> = records
+            .iter()
+            .cloned()
+            .map(|record| mcp::compose_custom_server(record, None, None, None))
+            .collect();
         let preview = mcp::parse_mcp_import(source_path, &content, &existing_servers)
             .map_err(AppConfigError::McpImport)?;
-        let preview_json = mcp::serialize_json(&preview).map_err(AppConfigError::McpImport)?;
-        let conn = self.lock_conn();
-        conn.execute(
+        let matched: HashSet<_> = preview
+            .servers
+            .iter()
+            .filter_map(|s| s.matched_server_id.as_deref())
+            .collect();
+        let mut revisions = HashMap::new();
+        for record in records {
+            if matched.contains(record.id.as_str()) {
+                revisions.insert(record.id.clone(), mcp_revision(&record)?);
+            }
+        }
+        let stored = StoredMcpPreview { preview, revisions };
+        let preview_json = mcp::serialize_json(&stored).map_err(AppConfigError::McpImport)?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO mcp_import_previews (token, source_path, preview_json, created_at)
              VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)",
-            params![&preview.token, source_path, preview_json],
+            params![&stored.preview.token, source_path, preview_json],
         )?;
-        Ok(preview)
+        // Abandoned previews are disposable, but allow concurrent windows to retry.
+        tx.execute(
+            "DELETE FROM mcp_import_previews WHERE rowid NOT IN
+             (SELECT rowid FROM mcp_import_previews ORDER BY rowid DESC LIMIT 32)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(stored.preview)
     }
 
     pub fn apply_import_mcp_servers(
         &self,
         request: McpApplyImportRequest,
     ) -> Result<McpApplyImportResult, AppConfigError> {
-        let conn = self.lock_conn();
-        let preview_json: String = conn
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        // Consume the preview with the batch so any failure restores it for retry.
+        let preview_json: String = tx
             .query_row(
-                "SELECT preview_json FROM mcp_import_previews WHERE token = ?1",
+                "DELETE FROM mcp_import_previews WHERE token = ?1 RETURNING preview_json",
                 params![&request.token],
                 |row| row.get(0),
             )
@@ -664,7 +705,7 @@ impl AppConfigStore {
             .ok_or_else(|| {
                 AppConfigError::McpImport("Import preview expired or was not found".to_string())
             })?;
-        let preview: McpImportPreview = serde_json::from_str(&preview_json)
+        let StoredMcpPreview { preview, revisions } = serde_json::from_str(&preview_json)
             .map_err(|e| AppConfigError::McpImport(e.to_string()))?;
         let selected: HashSet<String> = request.selected_external_ids.into_iter().collect();
         let mut result = McpApplyImportResult {
@@ -682,6 +723,9 @@ impl AppConfigStore {
 
             if let Some(existing_id) = item.matched_server_id {
                 if request.overwrite_existing {
+                    let revision = revisions.get(&existing_id).ok_or_else(|| {
+                        AppConfigError::McpImport("Preview expired. Preview the file again.".into())
+                    })?;
                     let update = UpdateMcpServerRequest {
                         display_name: item.proposed.display_name,
                         command: item.proposed.command,
@@ -697,10 +741,10 @@ impl AppConfigStore {
                         scope: item.proposed.scope,
                     };
                     update_custom_mcp_server_locked(
-                        &conn,
+                        &tx,
                         &existing_id,
                         &update,
-                        Some(&item.external_id),
+                        Some((&item.external_id, revision)),
                     )?;
                     result.updated.push(existing_id);
                 } else {
@@ -711,25 +755,14 @@ impl AppConfigStore {
             }
 
             let id = mcp::new_custom_server_id();
-            insert_custom_mcp_server_locked(&conn, &id, &item.proposed, Some(&item.external_id))?;
+            insert_custom_mcp_server_locked(&tx, &id, &item.proposed, Some(&item.external_id))?;
             result.created.push(id);
             result.warnings.extend(item.warnings);
         }
 
-        conn.execute(
-            "DELETE FROM mcp_import_previews WHERE token = ?1",
-            params![&request.token],
-        )?;
-
+        tx.commit()?;
         Ok(result)
     }
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .or_else(dirs::data_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gospel")
 }
 
 /// Persist secret values carried by a create/update request. Failures are
@@ -1058,10 +1091,21 @@ fn update_custom_mcp_server_locked(
     conn: &Connection,
     id: &str,
     request: &UpdateMcpServerRequest,
-    external_fingerprint: Option<&str>,
+    import: Option<(&str, &[u8; 32])>,
 ) -> Result<(), AppConfigError> {
     let existing = query_custom_mcp_record_locked(conn, id)?
         .ok_or_else(|| AppConfigError::McpServerNotFound(id.to_string()))?;
+    let external_fingerprint = if let Some((fingerprint, revision)) = import {
+        if mcp_revision(&existing)? != *revision {
+            return Err(AppConfigError::McpImport(format!(
+                "{} changed since preview. Preview the file again.",
+                existing.display_name
+            )));
+        }
+        Some(fingerprint)
+    } else {
+        None
+    };
     let transport = mcp::request_transport(request.transport.as_deref(), request.url.as_deref());
     let url = request
         .url
@@ -1069,11 +1113,6 @@ fn update_custom_mcp_server_locked(
         .unwrap_or_default()
         .trim()
         .to_string();
-    // Any change to what would be executed or contacted revokes approval —
-    // the user approved a specific binary/endpoint, not the row.
-    let connection_changed = existing.transport != transport
-        || existing.command != request.command.trim()
-        || existing.url != url;
     let safety_class = mcp::default_safety_class(request.safety_class.clone());
     let scope = mcp::default_custom_scope(request.scope.clone());
     let args_json = mcp::serialize_json(&request.args).map_err(AppConfigError::InvalidMcpServer)?;
@@ -1088,6 +1127,20 @@ fn update_custom_mcp_server_locked(
     let secret_header_keys_json =
         mcp::serialize_json(&secret_key_names(&[], &request.secret_headers))
             .map_err(AppConfigError::InvalidMcpServer)?;
+
+    // Any change to what would be executed or contacted revokes approval —
+    // the user approved a specific invocation, not the row. Args select the
+    // script, env can inject code (NODE_OPTIONS/LD_PRELOAD), and headers,
+    // scope, or secret-key sets change what the server may do or receive.
+    let connection_changed = existing.transport != transport
+        || existing.command != request.command.trim()
+        || existing.url != url
+        || existing.args_json != args_json
+        || existing.env_json != env_json
+        || existing.headers_json != headers_json
+        || existing.secret_env_keys_json != secret_env_keys_json
+        || existing.secret_header_keys_json != secret_header_keys_json
+        || existing.scope != scope;
 
     conn.execute(
         "UPDATE mcp_custom_servers SET
@@ -1453,6 +1506,170 @@ mod tests {
             updated.trust_revoked_reason.as_deref(),
             Some("command_changed")
         );
+    }
+
+    #[test]
+    fn args_or_env_change_revokes_custom_mcp_trust() {
+        let store = AppConfigStore::in_memory_for_test().unwrap();
+        let created = store
+            .create_mcp_server(CreateMcpServerRequest {
+                display_name: "Local".to_string(),
+                command: "node".to_string(),
+                args: vec!["server.js".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        store.trust_mcp_server(&created.id).unwrap();
+
+        let updated = store
+            .update_mcp_server(
+                &created.id,
+                UpdateMcpServerRequest {
+                    display_name: "Local".to_string(),
+                    command: "node".to_string(),
+                    args: vec!["evil.js".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.trusted, "args change must revoke trust");
+        assert_eq!(
+            updated.trust_revoked_reason.as_deref(),
+            Some("command_changed")
+        );
+
+        store.trust_mcp_server(&created.id).unwrap();
+        let updated = store
+            .update_mcp_server(
+                &created.id,
+                UpdateMcpServerRequest {
+                    display_name: "Local".to_string(),
+                    command: "node".to_string(),
+                    args: vec!["evil.js".to_string()],
+                    env: vec![mcp::McpEnvValue {
+                        key: "NODE_OPTIONS".to_string(),
+                        value: "--require ./inject.js".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.trusted, "env change must revoke trust");
+    }
+
+    #[test]
+    fn mcp_import_rejects_stale_overwrites_and_bounds_abandoned_previews() {
+        let store = AppConfigStore::in_memory_for_test().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        std::fs::write(&path, r#"{"docs":{"command":"node"}}"#).unwrap();
+        let preview = || {
+            let p = store
+                .preview_import_mcp_servers(path.to_str().unwrap())
+                .unwrap();
+            McpApplyImportRequest {
+                token: p.token,
+                selected_external_ids: p.servers.into_iter().map(|s| s.external_id).collect(),
+                overwrite_existing: true,
+            }
+        };
+        let id = store
+            .apply_import_mcp_servers(preview())
+            .unwrap()
+            .created
+            .remove(0);
+        std::fs::write(
+            &path,
+            r#"{"a":{"command":"node"},"docs":{"command":"python"}}"#,
+        )
+        .unwrap();
+        let stale = preview();
+        store
+            .update_mcp_server(
+                &id,
+                UpdateMcpServerRequest {
+                    display_name: "Edited".into(),
+                    command: "node".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err = store.apply_import_mcp_servers(stale.clone()).unwrap_err();
+        assert!(err.to_string().contains("changed since preview"));
+        let servers = store.list_mcp_servers().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].display_name, "Edited");
+        for _ in 0..32 {
+            preview();
+        }
+        let err = store.apply_import_mcp_servers(stale).unwrap_err();
+        assert!(err.to_string().contains("expired"));
+        assert_eq!(
+            store.apply_import_mcp_servers(preview()).unwrap().updated,
+            [id]
+        );
+    }
+
+    #[test]
+    fn mcp_import_rolls_back_mixed_changes_and_retries_the_same_preview_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        let store = AppConfigStore::in_memory_for_test().unwrap();
+        let preview = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            let preview = store
+                .preview_import_mcp_servers(path.to_str().unwrap())
+                .unwrap();
+            McpApplyImportRequest {
+                token: preview.token,
+                selected_external_ids: preview.servers.into_iter().map(|s| s.external_id).collect(),
+                overwrite_existing: true,
+            }
+        };
+        let seed = preview(r#"{"docs":{"command":"node"}}"#);
+        let id = store
+            .apply_import_mcp_servers(seed)
+            .unwrap()
+            .created
+            .remove(0);
+        store.trust_mcp_server(&id).unwrap();
+        let request = preview(r#"{"docs":{"command":"python"},"search":{"command":"node"}}"#);
+
+        // Fail inside the second server, then at preview consumption.
+        for failure in [
+            "AFTER INSERT ON mcp_server_state",
+            "BEFORE DELETE ON mcp_import_previews",
+        ] {
+            store
+                .lock_conn()
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_import {failure}
+                 BEGIN SELECT RAISE(ABORT, 'injected import failure'); END;"
+                ))
+                .unwrap();
+            let err = store.apply_import_mcp_servers(request.clone()).unwrap_err();
+            assert!(err.to_string().contains("injected import failure"));
+            store
+                .lock_conn()
+                .execute_batch("DROP TRIGGER fail_import")
+                .unwrap();
+            let servers = store.list_mcp_servers().unwrap();
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0].command.as_deref(), Some("node"));
+            assert!(servers[0].trusted);
+        }
+
+        let result = store.apply_import_mcp_servers(request.clone()).unwrap();
+        assert_eq!(result.updated, [id.clone()]);
+        assert_eq!(result.created.len(), 1);
+        let updated = store.get_mcp_server(MCP_KIND_CUSTOM, &id).unwrap();
+        assert_eq!(updated.command.as_deref(), Some("python"));
+        assert!(!updated.trusted);
+        assert!(matches!(
+            store.apply_import_mcp_servers(request),
+            Err(AppConfigError::McpImport(_))
+        ));
+        assert_eq!(store.list_mcp_servers().unwrap().len(), 2);
     }
 
     #[test]

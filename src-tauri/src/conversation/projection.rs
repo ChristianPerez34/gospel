@@ -4,18 +4,14 @@ use crate::trace;
 /// Slices a Display Transcript JSON array into a `tail`-sized window ending at
 /// `before` (exclusive; defaults to the end). Returns `(page_json, start, total)`.
 pub(crate) fn slice_display_transcript(
-    raw: &str,
+    entries: &[serde_json::Value],
     tail: Option<u32>,
     before: Option<u32>,
 ) -> (String, usize, usize) {
-    let entries = parse_display_transcript(raw);
     let total = entries.len();
     let end = before.map(|b| (b as usize).min(total)).unwrap_or(total);
-    let start = tail
-        .map(|t| end.saturating_sub(t as usize))
-        .unwrap_or(0);
-    let page =
-        serde_json::to_string(&entries[start..end]).unwrap_or_else(|_| "[]".to_string());
+    let start = tail.map(|t| end.saturating_sub(t as usize)).unwrap_or(0);
+    let page = serde_json::to_string(&entries[start..end]).unwrap_or_else(|_| "[]".to_string());
     (page, start, total)
 }
 

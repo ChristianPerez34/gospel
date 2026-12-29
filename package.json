@@ -4,6 +4,9 @@
   "version": "0.1.0-alpha.2",
   "type": "module",
   "scripts": {
+    "prepare": "sh scripts/install-hooks.sh",
+    "doctor": "python3 scripts/environment.py",
+    "worktrees:report": "python3 scripts/environment.py --worktrees",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
@@ -16,13 +19,17 @@
     "version:bump:major": "python3 scripts/bump-version.py major",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "node scripts/test-e2e.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint .",
     "format": "biome format --write .",
     "format:check": "biome format .",
     "clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings",
+    "rustfmt": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check",
     "agent-contracts": "bun scripts/check-agent-contracts.mjs",
-    "check": "bun run typecheck && biome check . && bun run clippy && bun run agent-contracts"
+    "check:commit": "sh scripts/check.sh commit",
+    "check:push": "sh scripts/check.sh push",
+    "check": "bun run check:commit && bun run clippy"
   },
   "dependencies": {
     "@base-ui/react": "^1.6.0",
@@ -46,14 +53,24 @@
     "@tailwindcss/postcss": "^4.3.2",
     "@tauri-apps/cli": "^2.12.6",
     "@testing-library/react": "^16.3.2",
+    "@types/node": "^20.19.43",
     "@types/react": "^18.3.1",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "@wdio/cli": "9.32.0",
+    "@wdio/local-runner": "9.32.0",
+    "@wdio/mocha-framework": "9.32.0",
+    "@wdio/spec-reporter": "9.32.0",
+    "@wdio/tauri-plugin": "1.5.1",
+    "@wdio/tauri-service": "1.5.1",
     "happy-dom": "^15.11.7",
     "postcss": "^8.5.15",
+    "spock-cli": "^0.17.0",
     "tailwindcss": "^4.3.2",
     "typescript": "~5.6.2",
     "vite": "^6.0.3",
-    "vitest": "^2.1.9"
+    "vitest": "^2.1.9",
+    "vitest-spock": "^0.17.0",
+    "webdriverio": "9.32.0"
   }
 }

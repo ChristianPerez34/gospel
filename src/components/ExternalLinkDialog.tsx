@@ -79,7 +79,7 @@ function ExternalLinkDialogContent({
   };
 
   return createPortal(
-    <div className="fixed inset-0 z-[var(--z-dialog)] flex items-center justify-center bg-scrim">
+    <div className="external-link-scrim fixed inset-0 z-[var(--z-dialog)] flex items-center justify-center bg-scrim pt-[env(safe-area-inset-top,0px)] pr-[env(safe-area-inset-right,0px)] pb-[env(safe-area-inset-bottom,0px)] pl-[env(safe-area-inset-left,0px)]">
       <button
         type="button"
         aria-label="Close link dialog"
@@ -93,7 +93,7 @@ function ExternalLinkDialogContent({
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="relative mx-4 flex w-full max-w-md flex-col gap-4 rounded-xl border border-[var(--surface-line)] bg-surface-elevated p-6 text-text-primary shadow-[var(--shadow-dialog)]"
+        className="external-link-dialog relative mx-4 flex w-full max-w-md flex-col gap-4 rounded-xl border border-[var(--surface-line)] bg-surface-elevated p-6 text-text-primary shadow-[var(--shadow-dialog)]"
       >
         <Button
           variant="ghost"
@@ -112,7 +112,7 @@ function ExternalLinkDialogContent({
           {url}
         </div>
         {error && (
-          <p role="alert" className="text-sm text-status-error">
+          <p role="alert" className="text-sm text-status-error [overflow-wrap:anywhere]">
             {error}
           </p>
         )}

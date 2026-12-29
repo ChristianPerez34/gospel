@@ -4,7 +4,8 @@ use rig::completion::message::{AssistantContent, Message, ToolResultContent, Use
 use serde_json::json;
 
 /// Shown and persisted when a completed chat turn has no assistant text.
-pub(crate) const EMPTY_RESPONSE_FALLBACK: &str = "The agent ended this turn without a text response.";
+pub(crate) const EMPTY_RESPONSE_FALLBACK: &str =
+    "The agent ended this turn without a text response.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SuccessfulTurnPersistence {
@@ -31,19 +32,19 @@ pub(crate) struct FailedTurn<'a> {
     pub(crate) error: &'a LlmError,
 }
 
-fn transcript_entry_role(entry: &serde_json::Value) -> Option<&str> {
+pub(super) fn transcript_entry_role(entry: &serde_json::Value) -> Option<&str> {
     entry.get("role").and_then(|role| role.as_str())
 }
 
-fn transcript_entry_flag(entry: &serde_json::Value, flag: &str) -> bool {
+pub(super) fn transcript_entry_flag(entry: &serde_json::Value, flag: &str) -> bool {
     entry.get(flag).and_then(|value| value.as_bool()) == Some(true)
 }
 
 /// Set on a failure row whose prompt was appended to Model History. Failure
 /// rows written before ADR-0017 lack it: their prompt is display-only.
-const PROMPT_IN_MODEL_HISTORY: &str = "prompt_in_model_history";
+pub(super) const PROMPT_IN_MODEL_HISTORY: &str = "prompt_in_model_history";
 
-fn is_terminal_failure_entry(entry: &serde_json::Value) -> bool {
+pub(super) fn is_terminal_failure_entry(entry: &serde_json::Value) -> bool {
     transcript_entry_flag(entry, "error") || transcript_entry_flag(entry, "controlled_stop")
 }
 
@@ -363,7 +364,12 @@ pub(crate) fn failure_turn_persistence(
     existing_model_history: Option<&str>,
     turn: &FailedTurn<'_>,
 ) -> FailureTurnPersistence {
-    failure_turn_persistence_impl(existing_display_transcript, existing_model_history, turn, true)
+    failure_turn_persistence_impl(
+        existing_display_transcript,
+        existing_model_history,
+        turn,
+        true,
+    )
 }
 
 fn failure_turn_persistence_impl(

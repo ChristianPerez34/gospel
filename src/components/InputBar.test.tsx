@@ -173,6 +173,42 @@ describe("InputBar", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it("reopens the picker with the current model pre-selected", () => {
+    renderInputBar({ selectedModel: modelOptionId("anthropic", "claude-sonnet-4") });
+    const trigger = screen.getByRole("button", { name: "Select model" });
+
+    fireEvent.click(trigger);
+    const search = screen.getByLabelText("Search models");
+    expect(search.getAttribute("aria-activedescendant")).toBe("model-option-1");
+
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(search.getAttribute("aria-activedescendant")).toBe("model-option-0");
+    fireEvent.keyDown(search, { key: "Escape" });
+
+    fireEvent.click(trigger);
+    expect(screen.getByLabelText("Search models").getAttribute("aria-activedescendant")).toBe(
+      "model-option-1"
+    );
+  });
+
+  it("scrolls the pre-selected model into view when opening the picker", () => {
+    const scrolledRows: string[] = [];
+    const scrollSpy = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function scrollIntoView(this: HTMLElement) {
+        scrolledRows.push(this.textContent ?? "");
+      });
+
+    try {
+      renderInputBar({ selectedModel: modelOptionId("anthropic", "claude-sonnet-4") });
+      fireEvent.click(screen.getByRole("button", { name: "Select model" }));
+
+      expect(scrolledRows.some((text) => text.includes("claude-sonnet-4"))).toBe(true);
+    } finally {
+      scrollSpy.mockRestore();
+    }
+  });
+
   it("navigates from the displayed highlight after earlier rows are hidden", () => {
     const manyModels = Array.from({ length: 5 }, (_, index) => ({
       id: modelOptionId("openai", `model-${index}`),
@@ -207,6 +243,24 @@ describe("InputBar", () => {
     fireEvent.keyDown(search, { key: "Enter" });
 
     expect(onModelChange).toHaveBeenCalledWith(manyModels[3].id);
+  });
+
+  it.each([
+    { selectionPending: true },
+    { selectedModel: "openai::unavailable" },
+  ])("keeps the draft editable but blocks sending with %o", (props) => {
+    const onSend = vi.fn();
+    renderInputBar({ ...props, onSend });
+    const input = screen.getByRole("textbox", { name: "Message input" });
+    expect(input.hasAttribute("disabled")).toBe(false);
+    fireEvent.change(input, { target: { value: "still writing" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue("still writing")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Select model" }).hasAttribute("disabled")).toBe(
+      false
+    );
   });
 
   it("hides the variant picker for models without variants", () => {

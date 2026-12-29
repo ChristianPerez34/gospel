@@ -143,8 +143,7 @@ impl BountyHttpTool {
     fn write_evidence(&self, record: &EvidenceRecord) -> Result<String, String> {
         let evidence_id = Uuid::new_v4().to_string();
         let path = self.evidence_dir.join(format!("{evidence_id}.json"));
-        let payload =
-            serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
+        let payload = serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
         std::fs::write(&path, payload).map_err(|error| error.to_string())?;
         Ok(evidence_id)
     }
@@ -153,7 +152,9 @@ impl BountyHttpTool {
 pub(crate) fn sanitize_run_id(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
-        .filter(|character| character.is_ascii_alphanumeric() || *character == '-' || *character == '_')
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || *character == '-' || *character == '_'
+        })
         .collect();
     if sanitized.is_empty() {
         "default".to_string()
@@ -305,22 +306,14 @@ fn strip_sensitive_headers_if_cross_origin(
     }
 }
 
-fn header_record(
-    name: &str,
-    value: &str,
-    extra_sensitive_header: Option<&str>,
-) -> HeaderRecord {
+fn header_record(name: &str, value: &str, extra_sensitive_header: Option<&str>) -> HeaderRecord {
     HeaderRecord {
         name: name.to_string(),
         value: redact_header_value(name, value, extra_sensitive_header),
     }
 }
 
-fn redact_header_value(
-    name: &str,
-    value: &str,
-    extra_sensitive_header: Option<&str>,
-) -> String {
+fn redact_header_value(name: &str, value: &str, extra_sensitive_header: Option<&str>) -> String {
     if is_sensitive_header(name, extra_sensitive_header) {
         "[REDACTED]".to_string()
     } else {
@@ -366,9 +359,7 @@ fn redact_body(body: &str) -> String {
         )
         .expect("secret redaction regex is valid")
     });
-    SECRET_PAIR
-        .replace_all(body, "${1}[REDACTED]")
-        .into_owned()
+    SECRET_PAIR.replace_all(body, "${1}[REDACTED]").into_owned()
 }
 
 fn redact_url(url: &str) -> String {
@@ -607,38 +598,36 @@ impl Tool for BountyHttpTool {
             });
         }
 
-        let (headers, auth_header_name) = match build_request_headers(
-            args.headers.as_ref(),
-            args.auth_profile.as_deref(),
-            scope,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                self.audit(&AuditRecord {
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                    method: method.as_str().to_string(),
-                    url: redact_url(url.as_str()),
-                    status: None,
-                    duration_ms: 0,
-                    evidence_id: None,
-                    denied: false,
-                    error: Some(error.clone()),
-                });
-                return Ok(BountyHttpOutput {
-                    success: false,
-                    denied: false,
-                    status: None,
-                    url: redact_url(url.as_str()),
-                    evidence_id: None,
-                    summary: format!("Request not sent: {error}"),
-                    response_headers: Vec::new(),
-                    body_preview: None,
-                    body_truncated: false,
-                    redirects: Vec::new(),
-                    error: Some(error),
-                });
-            }
-        };
+        let (headers, auth_header_name) =
+            match build_request_headers(args.headers.as_ref(), args.auth_profile.as_deref(), scope)
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.audit(&AuditRecord {
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        method: method.as_str().to_string(),
+                        url: redact_url(url.as_str()),
+                        status: None,
+                        duration_ms: 0,
+                        evidence_id: None,
+                        denied: false,
+                        error: Some(error.clone()),
+                    });
+                    return Ok(BountyHttpOutput {
+                        success: false,
+                        denied: false,
+                        status: None,
+                        url: redact_url(url.as_str()),
+                        evidence_id: None,
+                        summary: format!("Request not sent: {error}"),
+                        response_headers: Vec::new(),
+                        body_preview: None,
+                        body_truncated: false,
+                        redirects: Vec::new(),
+                        error: Some(error),
+                    });
+                }
+            };
 
         let mut current_url = url.clone();
         let mut current_method = method.clone();
@@ -963,11 +952,7 @@ mod tests {
                     let read = socket.read(&mut buffer).unwrap_or(0);
                     let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                     captured_clone.lock().unwrap().push(request.clone());
-                    let path = request
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/")
-                        .to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                     let (_, response) = routes
                         .iter()
                         .find(|(route, _)| *route == path)
@@ -1237,9 +1222,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_checkpoint_freezes_requests_until_approved() {
-        let server = MockServer::start(
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
-        );
+        let server = MockServer::start("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         let (workspace, tool) = tool_for(server.port, "");
         // Simulate an agent-declared checkpoint without approval.
         let run_dir = run_dir(workspace.path(), "test-run");
@@ -1393,7 +1376,10 @@ mod tests {
         let scope = BountyScope::load(workspace.path()).unwrap();
 
         let mut user_headers = HashMap::new();
-        user_headers.insert("authorization".to_string(), "Bearer stale-token".to_string());
+        user_headers.insert(
+            "authorization".to_string(),
+            "Bearer stale-token".to_string(),
+        );
         user_headers.insert("X-Trace".to_string(), "trace-1".to_string());
 
         let (headers, auth_header_name) =

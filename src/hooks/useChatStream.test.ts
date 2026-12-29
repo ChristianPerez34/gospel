@@ -1,27 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit } from "@tauri-apps/api/event";
 import { act, renderHook } from "@testing-library/react";
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { captureEvents } from "../test/events";
 import type { ApprovalRequest, CurrentTurn, Message, TurnBlock } from "../types";
 import { setFrameSchedulerForTest, useChatStream } from "./useChatStream";
 
-type ListenerCallback = (event: { payload: unknown }) => void;
-
-interface CapturedListeners {
-  [eventName: string]: ListenerCallback[];
-}
-
-let capturedListeners: CapturedListeners = {};
-let unlistenCalls = 0;
-let registeredUnlisteners: Array<() => void> = [];
-
-function triggerEvent<T>(eventName: string, payload: T) {
-  const listeners = capturedListeners[eventName] ?? [];
-  for (const listener of listeners) {
-    listener({ payload });
-  }
-}
+let triggerEvent: ReturnType<typeof captureEvents>["triggerEvent"];
+let unlisteners: ReturnType<typeof captureEvents>["unlisteners"];
 
 interface RenderChatStreamOptions {
   onMessages?: React.Dispatch<React.SetStateAction<Message[]>>;
@@ -104,18 +91,7 @@ function streamedRunIds(): string[] {
 
 describe("useChatStream", () => {
   beforeEach(() => {
-    capturedListeners = {};
-    unlistenCalls = 0;
-    registeredUnlisteners = [];
-    vi.mocked(listen).mockImplementation(async (eventName, callback) => {
-      if (!capturedListeners[eventName]) capturedListeners[eventName] = [];
-      capturedListeners[eventName].push(callback as ListenerCallback);
-      const unlisten = () => {
-        unlistenCalls += 1;
-      };
-      registeredUnlisteners.push(unlisten);
-      return unlisten;
-    });
+    ({ triggerEvent, unlisteners } = captureEvents());
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "complete_streaming") return "run-active";
       return undefined as unknown;
@@ -743,14 +719,13 @@ describe("useChatStream", () => {
       const { unmount } = renderChatStream();
       await act(async () => {});
 
-      const registeredCount = registeredUnlisteners.length;
-      expect(registeredCount).toBe(12);
+      expect(unlisteners).toHaveLength(13);
 
       act(() => {
         unmount();
       });
 
-      expect(unlistenCalls).toBe(registeredCount);
+      for (const unlisten of unlisteners) expect(unlisten).toHaveBeenCalledTimes(1);
     });
 
     it("accepts events for the active run before complete_streaming resolves", async () => {
@@ -898,9 +873,13 @@ describe("useChatStream", () => {
 
       await act(async () => {
         await result.current.cancelStream();
+        triggerEvent("llm-cancelled", { runId });
       });
 
-      expect(invoke).toHaveBeenCalledWith("cancel_streaming", { sessionId: "s-cancel" });
+      expect(invoke).toHaveBeenCalledWith("cancel_streaming", {
+        sessionId: "s-cancel",
+        runId,
+      });
       expect(onStatusChange).toHaveBeenCalledWith("connected");
       expect(result.current.currentTurn).toBeNull();
       expect(onMessages).toHaveBeenCalledTimes(1);
@@ -1003,6 +982,7 @@ describe("useChatStream", () => {
       });
       await act(async () => {
         await result.current.cancelStreamForSession(sessionId);
+        triggerEvent("llm-cancelled", { runId });
         triggerEvent("approval-resolved", { id: "approval-1", outcome: "denied", run_id: runId });
       });
 
@@ -1043,8 +1023,12 @@ describe("useChatStream", () => {
         });
       });
       await act(async () => {
-        if (ending === "cancel") await result.current.cancelStream();
-        else triggerEvent("llm-error", { runId, code: "RUNTIME", message: "boom" });
+        if (ending === "cancel") {
+          await result.current.cancelStream();
+          triggerEvent("llm-cancelled", { runId });
+        } else {
+          triggerEvent("llm-error", { runId, code: "RUNTIME", message: "boom" });
+        }
       });
       const update = onMessagesForSession.mock.calls.find(([id]) => id === "s-1")![1] as (
         prev: Message[]
@@ -1067,6 +1051,302 @@ describe("useChatStream", () => {
 
       expect(onMessages).not.toHaveBeenCalled();
       expect(result.current.currentTurn).toBeNull();
+    });
+
+    it("does not finalize by itself; llm-cancelled finalizes the targeted run", async () => {
+      const onMessages = vi.fn();
+      const { result } = renderChatStream({ onMessages, sessionId: "s-thin" });
+      await act(async () => {});
+      await act(async () => {
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "hi",
+          model: "gpt-4o",
+          sessionId: "s-thin",
+        });
+      });
+      const runId = latestCompleteStreamingRunId();
+      await act(async () => {
+        triggerEvent("llm-token", { runId, token: "partial" });
+        triggerEvent("llm-tool-call", { runId, id: "tool", name: "read_file" });
+      });
+
+      await act(async () => {
+        await result.current.cancelStream();
+      });
+
+      expect(invoke).toHaveBeenCalledWith("cancel_streaming", {
+        sessionId: "s-thin",
+        runId,
+      });
+      expect(onMessages).not.toHaveBeenCalled();
+      expect(result.current.currentTurn).not.toBeNull();
+
+      await act(async () => {
+        triggerEvent("llm-cancelled", { runId });
+      });
+
+      expect(result.current.currentTurn).toBeNull();
+      expect(onMessages).toHaveBeenCalledTimes(1);
+      const setter = onMessages.mock.calls[0][0] as (prev: Message[]) => Message[];
+      expect(setter([])[0].content).toBe("partial");
+    });
+
+    it("finalizes a cancel by runId when focus changes while cancel_streaming is pending", async () => {
+      const onMessagesForSession = vi.fn();
+      const onLiveTurnForSession = vi.fn();
+      let resolveCancel: (() => void) | undefined;
+      vi.mocked(invoke).mockImplementation((cmd: string) => {
+        if (cmd === "complete_streaming") return Promise.resolve("run-active");
+        if (cmd === "cancel_streaming") {
+          return new Promise<void>((resolve) => {
+            resolveCancel = resolve;
+          });
+        }
+        return Promise.resolve(undefined as unknown);
+      });
+      const { result, rerender } = renderHook(
+        ({ sessionId }: { sessionId: string }) =>
+          useChatStream({ sessionId, onMessagesForSession, onLiveTurnForSession }),
+        { initialProps: { sessionId: "sess-a" } }
+      );
+      await act(async () => {});
+      await act(async () => {
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "a",
+          model: "gpt-4o",
+          sessionId: "sess-a",
+        });
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "b",
+          model: "gpt-4o",
+          sessionId: "sess-b",
+        });
+      });
+      const [runA, runB] = streamedRunIds();
+      await act(async () => {
+        triggerEvent("llm-token", { runId: runA, token: "alpha" });
+        triggerEvent("llm-tool-call", { runId: runA, id: "a-tool", name: "read_file" });
+        triggerEvent("llm-token", { runId: runB, token: "beta" });
+        triggerEvent("llm-tool-call", { runId: runB, id: "b-tool", name: "read_file" });
+      });
+      expect(turnText(result.current.currentTurn)).toBe("alpha");
+
+      let cancelPromise: Promise<void> | undefined;
+      act(() => {
+        cancelPromise = result.current.cancelStreamForSession("sess-a");
+      });
+      await act(async () => {
+        rerender({ sessionId: "sess-b" });
+      });
+      expect(turnText(result.current.currentTurn)).toBe("beta");
+
+      await act(async () => {
+        resolveCancel?.();
+        await cancelPromise;
+        triggerEvent("llm-cancelled", { runId: runA });
+      });
+
+      const routed = onMessagesForSession.mock.calls.find(([sid]) => sid === "sess-a");
+      expect(routed).toBeDefined();
+      const message = (routed![1] as (prev: Message[]) => Message[])([])[0];
+      expect(message.content).toBe("alpha");
+      expect(turnText(result.current.currentTurn)).toBe("beta");
+    });
+
+    it("finalizes a preempted background run from llm-cancelled exactly once", async () => {
+      const onMessagesForSession = vi.fn();
+      const onLiveTurnForSession = vi.fn();
+      const onStatusForSession = vi.fn();
+      const onErrorToast = vi.fn();
+      const { result } = renderChatStream({
+        sessionId: "session-a",
+        onMessagesForSession,
+        onLiveTurnForSession,
+        onStatusForSession,
+        onErrorToast,
+      });
+      await act(async () => {});
+      const runId = await startBgRun(result);
+      await act(async () => {
+        triggerEvent("llm-token", { runId, token: "background partial" });
+        triggerEvent("llm-tool-call", { runId, id: "bg-tool", name: "read_file" });
+      });
+
+      await act(async () => {
+        triggerEvent("llm-cancelled", { runId });
+        triggerEvent("llm-cancelled", { runId });
+      });
+
+      const routed = onMessagesForSession.mock.calls.filter(([sid]) => sid === "session-b");
+      expect(routed).toHaveLength(1);
+      const message = (routed[0][1] as (prev: Message[]) => Message[])([])[0];
+      expect(message.content).toBe("background partial");
+      expect(onStatusForSession).toHaveBeenCalledWith("session-b", "connected");
+      expect(onErrorToast).not.toHaveBeenCalled();
+      expect(lastLiveTurn(onLiveTurnForSession, "session-b")).toBeNull();
+
+      await act(async () => {
+        triggerEvent("llm-token", { runId, token: "late" });
+      });
+      expect(lastLiveTurn(onLiveTurnForSession, "session-b")).toBeNull();
+    });
+
+    it("allows exactly one terminal message across done, error, and cancel for one run", async () => {
+      const onMessagesForSession = vi.fn();
+      const { result } = renderChatStream({ sessionId: "s-1", onMessagesForSession });
+      await act(async () => {});
+      await act(async () => {
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "hi",
+          model: "gpt-4o",
+          sessionId: "s-1",
+        });
+      });
+      const doneRun = latestCompleteStreamingRunId();
+      await act(async () => {
+        triggerEvent("llm-token", { runId: doneRun, token: "done partial" });
+        triggerEvent("llm-done", { runId: doneRun, response: "done" });
+        triggerEvent("llm-error", { runId: doneRun, code: "RUNTIME", message: "late error" });
+        triggerEvent("llm-done", { runId: doneRun, response: "late done" });
+      });
+      expect(onMessagesForSession).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "again",
+          model: "gpt-4o",
+          sessionId: "s-1",
+        });
+      });
+      const cancelledRun = latestCompleteStreamingRunId();
+      await act(async () => {
+        triggerEvent("llm-token", { runId: cancelledRun, token: "cancel partial" });
+        triggerEvent("llm-tool-call", { runId: cancelledRun, id: "tool", name: "read_file" });
+        await result.current.cancelStream();
+        triggerEvent("llm-cancelled", { runId: cancelledRun });
+        triggerEvent("llm-done", { runId: cancelledRun, response: "late done" });
+      });
+      expect(onMessagesForSession).toHaveBeenCalledTimes(2);
+      const messages = onMessagesForSession.mock.calls.map(
+        ([, updater]) => (updater as (prev: Message[]) => Message[])([])[0]
+      );
+      expect(messages[0].content).toBe("done");
+      expect(messages[1].content).toBe("cancel partial");
+    });
+
+    it("drops events for a run whose complete_streaming invoke rejected with a transport error", async () => {
+      vi.mocked(invoke).mockImplementation((cmd: string) => {
+        if (cmd === "complete_streaming") return Promise.reject(new Error("network down"));
+        return Promise.resolve(undefined as unknown);
+      });
+      const { result } = renderChatStream({ sessionId: "s-transport" });
+      await act(async () => {});
+
+      await act(async () => {
+        await expect(
+          result.current.startStream({
+            provider: "openai",
+            prompt: "hi",
+            model: "gpt-4o",
+            sessionId: "s-transport",
+          })
+        ).rejects.toThrow("network down");
+      });
+      const runId = latestCompleteStreamingRunId();
+
+      await act(async () => {
+        triggerEvent("llm-token", { runId, token: "orphaned late token" });
+      });
+
+      expect(result.current.currentTurn).toBeNull();
+    });
+
+    it("lets a structured backend rejection remain owned until llm-error finalizes it", async () => {
+      const backendError = { code: "PROVIDER_ERROR", message: "Completion failed: backend down" };
+      const onMessages = vi.fn();
+      vi.mocked(invoke).mockImplementation((cmd: string) => {
+        if (cmd === "complete_streaming") return Promise.reject(backendError);
+        return Promise.resolve(undefined as unknown);
+      });
+      const { result } = renderChatStream({ onMessages, sessionId: "s-backend-error" });
+      await act(async () => {});
+
+      await act(async () => {
+        await expect(
+          result.current.startStream({
+            provider: "openai",
+            prompt: "hi",
+            model: "gpt-4o",
+            sessionId: "s-backend-error",
+          })
+        ).rejects.toBe(backendError);
+      });
+      const runId = latestCompleteStreamingRunId();
+
+      await act(async () => {
+        triggerEvent("llm-error", { runId, ...backendError });
+        triggerEvent("llm-error", { runId, ...backendError });
+      });
+
+      expect(onMessages).toHaveBeenCalledTimes(1);
+      const setter = onMessages.mock.calls[0][0] as (prev: Message[]) => Message[];
+      expect(setter([])[0].error).toBe(backendError.message);
+      expect(result.current.currentTurn).toBeNull();
+    });
+
+    it("finalizes locally when the cancel invoke rejects before llm-cancelled can arrive", async () => {
+      const onMessages = vi.fn();
+      vi.mocked(invoke).mockImplementation((cmd: string) => {
+        if (cmd === "complete_streaming") return Promise.resolve("run-active");
+        if (cmd === "cancel_streaming") return Promise.reject(new Error("ipc down"));
+        return Promise.resolve(undefined as unknown);
+      });
+      const { result } = renderChatStream({ onMessages, sessionId: "s-cancel-reject" });
+      await act(async () => {});
+      await act(async () => {
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "hi",
+          model: "gpt-4o",
+          sessionId: "s-cancel-reject",
+        });
+      });
+      const runId = latestCompleteStreamingRunId();
+      await act(async () => {
+        triggerEvent("llm-token", { runId, token: "partial" });
+        triggerEvent("llm-tool-call", { runId, id: "tool", name: "read_file" });
+      });
+
+      await act(async () => {
+        await result.current.cancelStream();
+      });
+
+      expect(onMessages).toHaveBeenCalledTimes(1);
+      const setter = onMessages.mock.calls[0][0] as (prev: Message[]) => Message[];
+      expect(setter([])[0].content).toBe("partial");
+    });
+
+    it("keeps a local fallback for a legacy live turn with no active run id", async () => {
+      const onMessages = vi.fn();
+      const { result } = renderChatStream({ onMessages, sessionId: "s-legacy" });
+      await act(async () => {});
+      await act(async () => {
+        triggerEvent("llm-token", "legacy partial");
+      });
+
+      await act(async () => {
+        await result.current.cancelStream();
+      });
+
+      expect(invoke).toHaveBeenCalledWith("cancel_streaming", { sessionId: "s-legacy" });
+      expect(onMessages).toHaveBeenCalledTimes(1);
+      const setter = onMessages.mock.calls[0][0] as (prev: Message[]) => Message[];
+      expect(setter([])[0].content).toBe("legacy partial");
     });
   });
 
@@ -1208,6 +1488,7 @@ describe("useChatStream", () => {
       await act(async () => {
         triggerEvent<{ runId: string; token: string }>("llm-token", { runId, token: "buffered" });
         await result.current.cancelStream();
+        triggerEvent("llm-cancelled", { runId });
       });
 
       expect(scheduledFrames.size).toBe(0);
@@ -1886,6 +2167,196 @@ describe("useChatStream", () => {
         });
       });
       expect(messages).toBe(settled);
+    });
+  });
+
+  describe("Channel stream dispatch", () => {
+    let scheduledFrames: Map<number, () => void>;
+    let frameHandles: number;
+
+    beforeEach(() => {
+      scheduledFrames = new Map();
+      frameHandles = 0;
+      setFrameSchedulerForTest({
+        schedule: (cb) => {
+          const h = ++frameHandles;
+          scheduledFrames.set(h, () => cb());
+          return h;
+        },
+        cancel: (h) => {
+          scheduledFrames.delete(h);
+        },
+      });
+      vi.mocked(emit).mockReset();
+      vi.mocked(emit).mockResolvedValue(undefined);
+    });
+
+    afterEach(() => {
+      setFrameSchedulerForTest(null);
+    });
+
+    function flushFrames() {
+      const pending = [...scheduledFrames.values()];
+      scheduledFrames.clear();
+      for (const cb of pending) cb();
+    }
+
+    async function startChannelRun(
+      result: { current: { startStream: (o: never) => Promise<unknown> } },
+      sessionId: string
+    ) {
+      await act(async () => {
+        await result.current.startStream({
+          provider: "openai",
+          prompt: "hi",
+          model: "gpt-4o",
+          sessionId,
+        } as never);
+      });
+      const runId = latestCompleteStreamingRunId();
+      const call = [...vi.mocked(invoke).mock.calls]
+        .reverse()
+        .find(([cmd]) => cmd === "complete_streaming");
+      const onEvent = (
+        call?.[1] as {
+          onEvent?: { onmessage: (m: { name: string; payload: unknown }) => void };
+        }
+      )?.onEvent;
+      if (!onEvent || typeof onEvent.onmessage !== "function") {
+        throw new Error("complete_streaming was not given a Channel with onmessage");
+      }
+      return {
+        runId,
+        deliver(name: string, payload: unknown) {
+          onEvent.onmessage({ name, payload });
+        },
+      };
+    }
+
+    it("delivers Channel tokens, tool calls/results, and done in order without global emit", async () => {
+      let messages: Message[] = [];
+      const onMessages = vi.fn((update: React.SetStateAction<Message[]>) => {
+        messages = typeof update === "function" ? update(messages) : update;
+      });
+      const { result } = renderChatStream({ sessionId: "s-1", onMessages });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      await act(async () => {
+        deliver("llm-token", { runId, token: "Before tool " });
+        deliver("llm-tool-call", {
+          runId,
+          id: "call-1",
+          name: "read_file",
+          arguments: { path: "a.ts" },
+        });
+        deliver("llm-tool-result", {
+          runId,
+          id: "call-1",
+          name: "read_file",
+          result: "file body",
+        });
+        deliver("llm-token", { runId, token: "after tool" });
+        flushFrames();
+        deliver("llm-done", { runId, response: "Before tool after tool" });
+      });
+
+      expect(messages).toHaveLength(1);
+      expect(messages[0].content).toBe("Before tool after tool");
+      expect((messages[0].blocks ?? []).map((b) => b.kind)).toEqual(["text", "tool", "text"]);
+      const toolBlock = (messages[0].blocks ?? []).find((b) => b.kind === "tool");
+      expect(toolBlock).toMatchObject({ id: "call-1", status: "completed", result: "file body" });
+      expect(vi.mocked(emit)).not.toHaveBeenCalled();
+
+      await act(async () => {
+        deliver("llm-token", { runId, token: "LATE" });
+        flushFrames();
+      });
+      expect(messages).toHaveLength(1);
+      expect(messages[0].content).toBe("Before tool after tool");
+    });
+
+    it("applies verification steps and verdict that arrived before Channel done", async () => {
+      let messages: Message[] = [];
+      const onMessages = vi.fn((update: React.SetStateAction<Message[]>) => {
+        messages = typeof update === "function" ? update(messages) : update;
+      });
+      const { result } = renderChatStream({ sessionId: "s-1", onMessages });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      await act(async () => {
+        triggerEvent("llm-subagent-event", {
+          runId,
+          parentId: null,
+          agent: "verification",
+          step: { type: "toolCall", id: "v1", name: "read_file", arguments: { path: "a.rs" } },
+        });
+        triggerEvent("llm-subagent-event", {
+          runId,
+          parentId: null,
+          agent: "verification",
+          step: { type: "toolResult", id: "v1", name: "read_file", result: "ok" },
+        });
+        triggerEvent("llm-verification", {
+          runId,
+          status: "pass",
+          summary: "Checked",
+          concerns: [],
+        });
+      });
+      expect(messages).toHaveLength(0);
+
+      await act(async () => {
+        deliver("llm-done", { runId, response: "Answer" });
+      });
+      expect(messages).toHaveLength(1);
+      expect(messages[0].verification).toMatchObject({
+        status: "pass",
+        summary: "Checked",
+        activity: { steps: [{ id: "v1", status: "completed" }] },
+      });
+      expect(messages[0].verification?.activity.steps.length).toBe(1);
+    });
+
+    it("finalizes Channel llm-error directly and never rejects through global emit", async () => {
+      let messages: Message[] = [];
+      const onMessages = vi.fn((update: React.SetStateAction<Message[]>) => {
+        messages = typeof update === "function" ? update(messages) : update;
+      });
+      const onErrorToast = vi.fn();
+      vi.mocked(emit).mockRejectedValue(new Error("event bus unavailable"));
+      const { result } = renderChatStream({ sessionId: "s-1", onMessages, onErrorToast });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      await act(async () => {
+        deliver("llm-error", { runId, code: "RUNTIME", message: "Provider failed" });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(onErrorToast).toHaveBeenCalledTimes(1);
+      expect(onErrorToast.mock.calls[0][0]).toBe("Provider failed");
+      expect(messages).toHaveLength(1);
+      expect(messages[0].error).toBe("Provider failed");
+      expect(vi.mocked(emit)).not.toHaveBeenCalled();
+    });
+
+    it("makes late Channel messages a no-op after unmount", async () => {
+      const onMessages = vi.fn();
+      const { result, unmount } = renderChatStream({ sessionId: "s-1", onMessages });
+      await act(async () => {});
+      const { runId, deliver } = await startChannelRun(result, "s-1");
+
+      act(() => {
+        unmount();
+      });
+      const callsBefore = onMessages.mock.calls.length;
+      act(() => {
+        deliver("llm-token", { runId, token: "late" });
+        deliver("llm-done", { runId, response: "late done" });
+      });
+      expect(onMessages.mock.calls.length).toBe(callsBefore);
     });
   });
 });

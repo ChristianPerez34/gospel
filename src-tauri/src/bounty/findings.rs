@@ -58,12 +58,14 @@ pub fn load_findings(workspace_path: &Path, run_id: Option<&str>) -> BountyFindi
     let dirs = run_dirs(workspace_path);
     let runs: Vec<String> = dirs
         .iter()
-        .filter_map(|dir| dir.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .filter_map(|dir| {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .collect();
     let dir = match run_id {
         Some(id) => {
-            let dir = runs_root(workspace_path)
-                .join(super::http_tool::sanitize_run_id(id));
+            let dir = runs_root(workspace_path).join(super::http_tool::sanitize_run_id(id));
             dir.is_dir().then_some(dir)
         }
         None => dirs.first().cloned(),
@@ -87,7 +89,9 @@ pub fn load_findings(workspace_path: &Path, run_id: Option<&str>) -> BountyFindi
         }
     }
     BountyFindings {
-        run_id: dir.file_name().map(|name| name.to_string_lossy().into_owned()),
+        run_id: dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
         runs,
         checkpoint_pending: super::checkpoint::checkpoint_state(&dir)
             == super::checkpoint::CheckpointState::Pending,
@@ -113,8 +117,7 @@ pub fn record_user_verdict(
             "invalid verdict status '{status}'; expected one of {VALID_VERDICT_STATUSES:?}"
         ));
     }
-    let dir = runs_root(workspace_path)
-        .join(super::http_tool::sanitize_run_id(run_id));
+    let dir = runs_root(workspace_path).join(super::http_tool::sanitize_run_id(run_id));
     if !dir.is_dir() {
         return Err(format!("bounty run '{run_id}' does not exist"));
     }
@@ -152,9 +155,7 @@ mod tests {
     #[test]
     fn loads_latest_run_artifacts() {
         let dir = tempfile::tempdir().unwrap();
-        let run = dir
-            .path()
-            .join(".gospel/bounty/runs/run-a");
+        let run = dir.path().join(".gospel/bounty/runs/run-a");
         std::fs::create_dir_all(&run).unwrap();
         let mut signal = std::fs::File::create(run.join("signals.jsonl")).unwrap();
         writeln!(
@@ -173,7 +174,12 @@ mod tests {
         )
         .unwrap();
         let mut triage = std::fs::File::create(run.join("triage.jsonl")).unwrap();
-        writeln!(triage, "{}", serde_json::json!({"id":"s1","status":"confirmed"})).unwrap();
+        writeln!(
+            triage,
+            "{}",
+            serde_json::json!({"id":"s1","status":"confirmed"})
+        )
+        .unwrap();
         std::fs::write(run.join("sweep-report.md"), "# report").unwrap();
 
         let findings = load_findings(dir.path(), None);

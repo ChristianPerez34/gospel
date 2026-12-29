@@ -641,14 +641,21 @@ describe("ChatView block timeline rendering", () => {
   });
 
   it("renders a thinking placeholder during the latency gap before the first stream event", () => {
-    renderChat({
+    const { container } = renderChat({
       messages: [userMessage],
       isThinking: true,
       currentTurn: null,
     });
 
+    const indicator = screen.getByTestId("thinking-indicator");
+    expect(indicator.getAttribute("role")).toBe("status");
     expect(screen.getByText("Thinking...")).not.toBeNull();
     expect(screen.getByTestId("agent-turn-thinking-placeholder")).not.toBeNull();
+    expect(container.querySelector(".agent-avatar--thinking")).not.toBeNull();
+    expect(indicator.querySelector(".thinking-orbit-system")?.getAttribute("aria-hidden")).toBe(
+      "true"
+    );
+    expect(indicator.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
   });
 
   it("renders live reasoning blocks as subdued text in occurrence order", () => {
@@ -664,14 +671,25 @@ describe("ChatView block timeline rendering", () => {
             text: "private thoughts",
             phase: "complete",
           },
+          {
+            kind: "reasoning",
+            id: "rs-2",
+            text: "active thoughts",
+            phase: "delta",
+          },
         ],
       },
     });
 
     const reasoning = screen.getByTestId("agent-reasoning-rs-1");
     expect(reasoning.textContent).toBe("private thoughts");
+    expect(reasoning.getAttribute("data-phase")).toBe("complete");
     expect(reasoning.className).toMatch(/text-text-muted/);
     expect(reasoning.className).toMatch(/font-mono/);
+
+    const streamingReasoning = screen.getByTestId("agent-reasoning-rs-2");
+    expect(streamingReasoning.getAttribute("data-phase")).toBe("delta");
+    expect(container.querySelector(".agent-avatar--thinking")).toBeNull();
 
     const text = container.textContent ?? "";
     expect(text.indexOf("Public answer.")).toBeLessThan(text.indexOf("private thoughts"));

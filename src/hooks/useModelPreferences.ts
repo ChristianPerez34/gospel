@@ -1,6 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-const STORAGE_KEY = "gospel.modelPreferences";
+// Preferences now live in the app's SQLite config store so they survive app
+// updates. The localStorage key is only read once, to migrate existing users.
+const LEGACY_STORAGE_KEY = "gospel.modelPreferences";
 
 interface StoredModelPreferences {
   favorites: string[];
@@ -14,63 +17,110 @@ export interface ModelPreferences {
   onToggleHidden: (modelId: string) => void;
 }
 
+const EMPTY: StoredModelPreferences = { favorites: [], hidden: [] };
+
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-function storedPreferences(): StoredModelPreferences {
-  const empty = { favorites: [], hidden: [] };
-  if (typeof window === "undefined") {
-    return empty;
+function parsePreferences(raw: string): StoredModelPreferences {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object") throw new Error("Invalid model preferences");
+  const { favorites, hidden } = parsed as Partial<StoredModelPreferences>;
+  if (!isStringArray(favorites) || !isStringArray(hidden)) {
+    throw new Error("Invalid model preferences");
   }
+  return { favorites, hidden };
+}
 
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return empty;
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return empty;
-    const { favorites, hidden } = parsed as Partial<StoredModelPreferences>;
-    return {
-      favorites: isStringArray(favorites) ? favorites : [],
-      hidden: isStringArray(hidden) ? hidden : [],
+type Edit = (current: StoredModelPreferences) => StoredModelPreferences;
+
+export function useModelPreferences(onError?: (message: string) => void): ModelPreferences {
+  const [stored, setStored] = useState<StoredModelPreferences>(EMPTY);
+  const visible = useRef(EMPTY);
+  const confirmed = useRef<StoredModelPreferences | null>(null);
+  const pending = useRef<Edit[]>([]);
+  const syncing = useRef(false);
+  const mounted = useRef(false);
+  const onErrorRef = useRef(onError);
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
+
+  // Rebase pending choices when the saved snapshot arrives or an edit fails.
+  const publish = useCallback(() => {
+    visible.current = pending.current.reduce(
+      (value, edit) => edit(value),
+      confirmed.current ?? EMPTY
+    );
+    setStored(visible.current);
+  }, []);
+
+  // Only a confirmed missing row permits migration. A failed read leaves the
+  // baseline unknown, so the next interaction retries it before any write.
+  const sync = useCallback(async () => {
+    if (syncing.current) return;
+    syncing.current = true;
+    try {
+      let migrate = false;
+      if (!confirmed.current) {
+        const raw = await invoke<string | null>("get_model_preferences");
+        if (!mounted.current && !pending.current.length) return;
+        const value = raw === null ? window.localStorage.getItem(LEGACY_STORAGE_KEY) : raw;
+        confirmed.current = value === null ? EMPTY : parsePreferences(value);
+        migrate = raw === null && value !== null;
+        publish();
+      }
+      while (migrate || pending.current.length) {
+        const edit = pending.current.shift();
+        const next: StoredModelPreferences = edit ? edit(confirmed.current) : confirmed.current;
+        migrate = false;
+        try {
+          await invoke("set_model_preferences", { value: JSON.stringify(next) });
+          confirmed.current = next;
+        } catch {
+          publish();
+          onErrorRef.current?.("Failed to save model preferences.");
+        }
+      }
+    } catch {
+      pending.current = [];
+      publish();
+      onErrorRef.current?.("Failed to load model preferences.");
+    } finally {
+      syncing.current = false;
+    }
+  }, [publish]);
+
+  useEffect(() => {
+    mounted.current = true;
+    void sync();
+    return () => {
+      mounted.current = false;
     };
-  } catch {
-    return empty;
-  }
-}
+  }, [sync]);
 
-function persistPreferences(value: StoredModelPreferences) {
-  if (typeof window === "undefined") return;
+  const toggle = useCallback(
+    (key: keyof StoredModelPreferences, modelId: string) => {
+      const enable = !visible.current[key].includes(modelId);
+      const edit: Edit = (current) => {
+        const ids = current[key];
+        if (ids.includes(modelId) === enable) return current;
+        return {
+          ...current,
+          [key]: enable ? [...ids, modelId] : ids.filter((id) => id !== modelId),
+        };
+      };
+      pending.current.push(edit);
+      visible.current = edit(visible.current);
+      setStored(visible.current);
+      void sync();
+    },
+    [sync]
+  );
 
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
-  } catch {
-    // Ignore localStorage write failures in restricted contexts.
-  }
-}
-
-function toggleId(ids: string[], id: string): string[] {
-  return ids.includes(id) ? ids.filter((existing) => existing !== id) : [...ids, id];
-}
-
-export function useModelPreferences(): ModelPreferences {
-  const [stored, setStored] = useState<StoredModelPreferences>(storedPreferences);
-
-  const onToggleFavorite = useCallback((modelId: string) => {
-    setStored((current) => {
-      const next = { ...current, favorites: toggleId(current.favorites, modelId) };
-      persistPreferences(next);
-      return next;
-    });
-  }, []);
-
-  const onToggleHidden = useCallback((modelId: string) => {
-    setStored((current) => {
-      const next = { ...current, hidden: toggleId(current.hidden, modelId) };
-      persistPreferences(next);
-      return next;
-    });
-  }, []);
+  const onToggleFavorite = useCallback((modelId: string) => toggle("favorites", modelId), [toggle]);
+  const onToggleHidden = useCallback((modelId: string) => toggle("hidden", modelId), [toggle]);
 
   const favorites = useMemo(() => new Set(stored.favorites), [stored.favorites]);
   const hidden = useMemo(() => new Set(stored.hidden), [stored.hidden]);

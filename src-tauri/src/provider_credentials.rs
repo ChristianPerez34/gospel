@@ -45,7 +45,9 @@ pub fn resolve(provider_id: &str) -> Result<ResolvedAuth, CredentialError> {
         return if is_custom_provider(provider_id) {
             Ok(ResolvedAuth::ApiKey(retrieve_optional_custom(provider_id)?))
         } else {
-            Err(CredentialError::UnsupportedProvider(provider_id.to_string()))
+            Err(CredentialError::UnsupportedProvider(
+                provider_id.to_string(),
+            ))
         };
     };
 
@@ -130,11 +132,13 @@ pub fn ensure_oauth_session(provider_id: &str) -> Result<(), CredentialError> {
 }
 
 pub fn store_api_key(provider_id: &str, api_key: &str) -> Result<(), CredentialError> {
-    // Factory Droid is OAuth-first (device pairing) but also accepts an
-    // optional FACTORY_API_KEY override, so its key may be stored alongside
-    // the OAuth session.
+    // Factory Droid (FACTORY_API_KEY) and Gemini CLI (GEMINI_API_KEY) are
+    // OAuth-first but accept an optional API-key override, so their keys may
+    // be stored alongside the OAuth session.
     if provider_id != crate::acp::droid::FACTORY_DROID_PROVIDER_ID
-        && find_provider(provider_id).is_some_and(|entry| entry.auth_kind == ProviderAuthKind::Oauth)
+        && provider_id != crate::acp::gemini::GEMINI_CLI_PROVIDER_ID
+        && find_provider(provider_id)
+            .is_some_and(|entry| entry.auth_kind == ProviderAuthKind::Oauth)
     {
         return Err(CredentialError::ApiKeyStorageUnsupported(
             provider_id.to_string(),
@@ -188,7 +192,8 @@ mod tests {
         // Keychain backends may still fail in headless CI; only the unsupported
         // variant is a regression for this issue.
         match store_api_key("xai", "gospel-xai-credential-gate-probe") {
-            Ok(()) | Err(CredentialError::Keychain(_)) | Err(CredentialError::NotConfigured(_)) => {}
+            Ok(()) | Err(CredentialError::Keychain(_)) | Err(CredentialError::NotConfigured(_)) => {
+            }
             Err(CredentialError::ApiKeyStorageUnsupported(_)) => {
                 panic!("xAI must support API-key storage like other pay-as-you-go providers")
             }

@@ -25,7 +25,7 @@ pub enum ScopeError {
     Parse {
         path: PathBuf,
         #[source]
-        source: serde_yaml::Error,
+        source: yaml_serde::Error,
     },
     #[error("bounty scope is not authorized; set `authorized: true` after confirming program authorization")]
     Unauthorized,
@@ -348,11 +348,10 @@ impl BountyScope {
             path: path.clone(),
             source,
         })?;
-        let file: ScopeFile =
-            serde_yaml::from_str(&raw).map_err(|source| ScopeError::Parse {
-                path: path.clone(),
-                source,
-            })?;
+        let file: ScopeFile = yaml_serde::from_str(&raw).map_err(|source| ScopeError::Parse {
+            path: path.clone(),
+            source,
+        })?;
         Self::from_file(file)
     }
 
@@ -386,11 +385,11 @@ impl BountyScope {
                 max_concurrent: Some(1),
             }),
             auth_profiles: file.auth_profiles,
-            max_response_bytes: file.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+            max_response_bytes: file
+                .max_response_bytes
+                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
             follow_redirects: file.follow_redirects,
-            timeout: Duration::from_secs(
-                file.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS),
-            ),
+            timeout: Duration::from_secs(file.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS)),
             in_scope,
             out_of_scope,
         })
@@ -432,8 +431,7 @@ impl BountyScope {
             self.follow_redirects
         ));
         if !self.auth_profiles.is_empty() {
-            let mut profiles: Vec<&str> =
-                self.auth_profiles.keys().map(String::as_str).collect();
+            let mut profiles: Vec<&str> = self.auth_profiles.keys().map(String::as_str).collect();
             profiles.sort_unstable();
             text.push_str(&format!("\nauth_profiles: {}", profiles.join(", ")));
         }
@@ -552,27 +550,72 @@ out_of_scope:
     #[test]
     fn allows_exact_host_and_path() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://example.com/api/users")).is_ok());
+        assert!(scope
+            .decide("GET", &url("https://example.com/api/users"))
+            .is_ok());
     }
 
     #[test]
     fn allows_wildcard_subdomain() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://app.example.com/dashboard")).is_ok());
+        assert!(scope
+            .decide("GET", &url("https://app.example.com/dashboard"))
+            .is_ok());
     }
 
     #[test]
     fn wildcard_does_not_match_apex() {
-        let scope = parse_scope(
-            "program: acme\nauthorized: true\nin_scope:\n  - host: '*.example.com'",
-        );
+        let scope =
+            parse_scope("program: acme\nauthorized: true\nin_scope:\n  - host: '*.example.com'");
         assert!(scope.decide("GET", &url("https://example.com/")).is_err());
     }
 
     #[test]
     fn denies_out_of_scope_path() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://example.com/api/admin/users")).is_err());
+        assert!(scope
+            .decide("GET", &url("https://example.com/api/admin/users"))
+            .is_err());
+    }
+
+    #[test]
+    fn decision_order_matches_the_gate_lattice() {
+        let scope = parse_scope(
+            r#"
+program: acme
+authorized: true
+allow_mutations: true
+allow_http: true
+allow_private_hosts: true
+in_scope:
+  - host: example.com
+    paths: ["/api/*"]
+    methods: [GET, POST]
+out_of_scope:
+  - host: example.com
+    paths: ["/api/admin/*"]
+"#,
+        );
+        for (method, target, allowed) in [
+            ("GET", "https://example.com/api/users", true),
+            ("POST", "https://example.com/api/users", true),
+            // An out-of-scope match wins over an in-scope rule allowing the method.
+            ("GET", "https://example.com/api/admin/users", false),
+            // The host is in scope but the rule does not allow this method.
+            ("DELETE", "https://example.com/api/users", false),
+            // Unsupported method.
+            ("TRACE", "https://example.com/api/users", false),
+            ("GET", "http://example.com/api/users", true),
+            ("GET", "https://example.com/other", false),
+            ("GET", "https://example.com:8443/api/users", false),
+            ("GET", "https://localhost/api/users", false),
+        ] {
+            assert_eq!(
+                scope.decide(method, &url(target)).is_ok(),
+                allowed,
+                "{method} {target}"
+            );
+        }
     }
 
     #[test]
@@ -584,7 +627,9 @@ out_of_scope:
     #[test]
     fn denies_mutations_by_default() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("POST", &url("https://example.com/api/users")).is_err());
+        assert!(scope
+            .decide("POST", &url("https://example.com/api/users"))
+            .is_err());
     }
 
     #[test]
@@ -592,7 +637,9 @@ out_of_scope:
         let scope = parse_scope(
             "program: acme\nauthorized: true\nallow_mutations: true\nin_scope:\n  - host: example.com",
         );
-        assert!(scope.decide("POST", &url("https://example.com/api/users")).is_ok());
+        assert!(scope
+            .decide("POST", &url("https://example.com/api/users"))
+            .is_ok());
     }
 
     #[test]
@@ -611,7 +658,9 @@ out_of_scope:
     #[test]
     fn denies_http_unless_enabled() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("http://example.com/api/users")).is_err());
+        assert!(scope
+            .decide("GET", &url("http://example.com/api/users"))
+            .is_err());
         let scope = parse_scope(
             "program: acme\nauthorized: true\nallow_http: true\nin_scope:\n  - host: example.com",
         );
@@ -635,7 +684,9 @@ out_of_scope:
     #[test]
     fn denies_unlisted_port() {
         let scope = parse_scope(BASE);
-        assert!(scope.decide("GET", &url("https://example.com:8443/api/users")).is_err());
+        assert!(scope
+            .decide("GET", &url("https://example.com:8443/api/users"))
+            .is_err());
     }
 
     #[test]
@@ -688,7 +739,10 @@ out_of_scope:
         let profile = scope.auth_profiles.get("user_a").unwrap();
         assert_eq!(
             profile.header_pair("user_a").unwrap(),
-            ("Authorization".to_string(), "Bearer secret-token".to_string())
+            (
+                "Authorization".to_string(),
+                "Bearer secret-token".to_string()
+            )
         );
     }
 
@@ -766,5 +820,25 @@ in_scope:
         let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
         assert!(!is_private_ip(public_v4));
         assert!(!is_private_ip(public_v6));
+    }
+
+    #[test]
+    fn parse_error_exposes_line_column_location() {
+        let workspace = tempdir().unwrap();
+        let path = workspace.path().join(SCOPE_FILE_RELATIVE_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "@invalid_yaml").unwrap();
+
+        match BountyScope::load(workspace.path()) {
+            Err(ScopeError::Parse { source, .. }) => {
+                let location = source
+                    .location()
+                    .expect("syntax error must expose a location");
+                assert_eq!(location.line(), 1);
+                assert!(location.column() >= 1);
+                assert!(!source.to_string().is_empty());
+            }
+            _ => panic!("expected ScopeError::Parse for invalid YAML scope"),
+        }
     }
 }

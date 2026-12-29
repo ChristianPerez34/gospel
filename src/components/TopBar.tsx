@@ -275,7 +275,7 @@ export function TopBar({
             {onToggleAutonomy && (
               <button
                 type="button"
-                className={`topbar-autonomy-badge transition-transform duration-150 ease-out active:scale-[0.97] ${
+                className={`topbar-autonomy-badge active:scale-[0.97] ${
                   autonomyMode === "auto" ? "is-autonomous" : ""
                 }`}
                 onClick={onToggleAutonomy}

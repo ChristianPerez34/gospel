@@ -1,5 +1,7 @@
 use crate::agents::{AgentDefinition, DEFAULT_MAX_TURNS};
 use crate::bounty::{BountyHttpTool, BountySignalTool};
+use crate::browser::{build_browser_tools, BROWSER_TOOLS_SYSTEM_PROMPT};
+use crate::browser_profile::build_browser_profile_tools;
 use crate::review::tools::{
     create_record_review_outcome_tool, create_run_multi_review_tool, create_run_review_tool,
     create_run_security_review_tool, REVIEW_TOOLS_SYSTEM_PROMPT,
@@ -419,8 +421,18 @@ pub fn resolve_harness_profile(
         command_approval.clone(),
     )));
     tools.push(RegisteredTool::from_tool(
-        create_run_github_cli_command_tool(workspace_path, command_approval),
+        create_run_github_cli_command_tool(workspace_path, command_approval.clone()),
     ));
+    // Browser connector drives the user's real browser via the local relay.
+    // Read-only tools run directly; navigate/act gate on command approval
+    // (None = deny, mirroring shell-tool replays).
+    // ponytail: four tools total; browser_act is the escape hatch so Gospel
+    // never tracks browse's full tool list. Add typed tools only when act
+    // measurably confuses the model.
+    tools.extend(build_browser_tools(command_approval.clone()));
+    // Managed-profile spike: a read-only probe, an approval-gated
+    // launcher/navigation surface, and a read-only page read.
+    tools.extend(build_browser_profile_tools(command_approval));
     tools.extend(
         contributions
             .into_iter()
@@ -510,22 +522,20 @@ fn build_custom_agent_tools(
             "find_files" => tools.push(RegisteredTool::from_tool(create_find_files_tool(
                 workspace_path.to_path_buf(),
             ))),
-            "list_directory" => tools.push(RegisteredTool::from_tool(
-                create_list_directory_tool(workspace_path.to_path_buf()),
-            )),
+            "list_directory" => tools.push(RegisteredTool::from_tool(create_list_directory_tool(
+                workspace_path.to_path_buf(),
+            ))),
             "write_harness_file" => tools.push(RegisteredTool::from_tool(
                 create_write_harness_file_tool(workspace_path.to_path_buf()),
             )),
-            "http_request" if agent.network => {
-                match BountyHttpTool::new(workspace_path, run_id) {
-                    Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),
-                    Err(error) => tracing::warn!(
-                        "Failed to register http_request for agent '{}': {}",
-                        agent.name,
-                        error
-                    ),
-                }
-            }
+            "http_request" if agent.network => match BountyHttpTool::new(workspace_path, run_id) {
+                Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),
+                Err(error) => tracing::warn!(
+                    "Failed to register http_request for agent '{}': {}",
+                    agent.name,
+                    error
+                ),
+            },
             "record_bounty_signal" if agent.network => {
                 match BountySignalTool::new(workspace_path, run_id) {
                     Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),
@@ -536,11 +546,12 @@ fn build_custom_agent_tools(
                     ),
                 }
             }
-            "bounty_checkpoint" if agent.network => tools.push(
-                RegisteredTool::from_tool(crate::bounty::BountyCheckpointTool::new(
-                    crate::bounty::http_tool::run_dir(workspace_path, run_id),
+            "bounty_checkpoint" if agent.network => tools.push(RegisteredTool::from_tool(
+                crate::bounty::BountyCheckpointTool::new(crate::bounty::http_tool::run_dir(
+                    workspace_path,
+                    run_id,
                 )),
-            ),
+            )),
             "bounty_surface" if agent.network => {
                 match crate::bounty::surface::BountySurfaceTool::new(workspace_path, run_id) {
                     Ok(tool) => tools.push(RegisteredTool::from_tool(tool)),
@@ -613,6 +624,9 @@ fn compose_preamble(
                 &mut sections,
                 Some(HARNESS_CONTROL_AREA_SYSTEM_PROMPT.to_string()),
             );
+            if tool_names.iter().any(|name| name.starts_with("browser_")) {
+                push_section(&mut sections, Some(BROWSER_TOOLS_SYSTEM_PROMPT.to_string()));
+            }
         }
         if tool_names.iter().any(|name| name == "delegate_exploration") {
             push_section(&mut sections, Some(DELEGATION_SYSTEM_PROMPT.to_string()));
@@ -771,6 +785,13 @@ mod tests {
                 "run_shell_command",
                 "run_git_command",
                 "run_github_cli_command",
+                "browser_status",
+                "browser_navigate",
+                "browser_snapshot",
+                "browser_act",
+                "browser_profile_status",
+                "browser_profile_ensure",
+                "browser_profile_snapshot",
             ]);
         }
         names.into_iter().map(str::to_string).collect()
@@ -845,10 +866,12 @@ mod tests {
                         assert!(preamble.contains("Harness Control Area"));
                         assert!(preamble.contains("Shell, Git, and GitHub CLI Tools"));
                         assert!(preamble.contains("Review Tools"));
+                        assert!(preamble.contains("Browser Connector"));
                     } else {
                         assert!(!preamble.contains("Harness Control Area"));
                         assert!(!preamble.contains("Shell, Git, and GitHub CLI Tools"));
                         assert!(!preamble.contains("Review Tools"));
+                        assert!(!preamble.contains("Browser Connector"));
                     }
 
                     let serialized = serde_json::to_string(&summary).expect("summary JSON");
@@ -1053,6 +1076,83 @@ mod tests {
         .await
         .expect("runtime executes the profile");
         assert_eq!(result.full_response, "ok");
+    }
+
+    // Replays of spec/loop_guard.spock against the real LoopDetector: the
+    // spec's State::call/State::fail/State::reset transitions and its
+    // Ok -> Warning -> Stop thresholds must match these observations.
+
+    fn detector(warning_threshold: usize, stop_threshold: usize) -> LoopDetector {
+        LoopDetector::new(LoopGuardPolicy {
+            warning_threshold,
+            stop_threshold,
+        })
+    }
+
+    #[test]
+    fn loop_detector_escalates_identical_calls_and_resets_on_change() {
+        let mut detector = detector(3, 5);
+        let call = serde_json::json!({ "path": "a" });
+        let other = serde_json::json!({ "path": "b" });
+
+        let statuses: Vec<_> = (0..5)
+            .map(|_| detector.record_call("read_file", &call))
+            .collect();
+
+        assert_eq!(detector.consecutive_count(), 5);
+        assert_eq!(
+            statuses,
+            vec![
+                LoopStatus::Ok,
+                LoopStatus::Ok,
+                LoopStatus::Warning(3),
+                LoopStatus::Warning(4),
+                LoopStatus::Stop,
+            ]
+        );
+        assert_eq!(detector.record_call("read_file", &other), LoopStatus::Ok);
+        assert_eq!(detector.consecutive_count(), 1);
+    }
+
+    #[test]
+    fn loop_detector_compares_canonicalized_arguments() {
+        let mut detector = detector(3, 5);
+
+        // Object key order is canonicalized away: still the same call.
+        detector.record_call("read_file", &serde_json::json!({ "b": 2, "a": 1 }));
+        detector.record_call("read_file", &serde_json::json!({ "a": 1, "b": 2 }));
+        assert_eq!(detector.consecutive_count(), 2);
+
+        // Array order is significant: a different call.
+        detector.record_call("read_file", &serde_json::json!({ "a": [1, 2] }));
+        detector.record_call("read_file", &serde_json::json!({ "a": [2, 1] }));
+        assert_eq!(detector.consecutive_count(), 1);
+    }
+
+    #[test]
+    fn loop_detector_counts_only_consecutive_deterministic_failures() {
+        let mut detector = detector(2, 3);
+
+        assert_eq!(detector.record_failure("blocked"), Some(LoopStatus::Ok));
+        assert_eq!(
+            detector.record_failure("blocked"),
+            Some(LoopStatus::Warning(2))
+        );
+        assert_eq!(detector.record_failure("blocked"), Some(LoopStatus::Stop));
+
+        // A non-deterministic reason returns None and clears the streak.
+        assert_eq!(detector.record_failure("timeout"), None);
+        assert_eq!(detector.failure_streak(), 0);
+
+        // A different deterministic reason starts a new streak at one.
+        assert_eq!(detector.record_failure("blocked"), Some(LoopStatus::Ok));
+        assert_eq!(detector.record_failure("no_match"), Some(LoopStatus::Ok));
+        assert_eq!(detector.failure_streak(), 1);
+
+        // The call streak is independent of the failure streak.
+        detector.record_call("read_file", &serde_json::json!({}));
+        assert_eq!(detector.failure_streak(), 1);
+        assert_eq!(detector.consecutive_count(), 1);
     }
 
     #[test]

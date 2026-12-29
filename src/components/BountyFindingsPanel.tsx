@@ -87,7 +87,7 @@ export function BountyFindingsPanel({ onClose }: BountyFindingsPanelProps) {
 
       <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3 text-sm">
         {error && (
-          <p className="mb-3 text-destructive" role="alert">
+          <p className="mb-3 text-destructive [overflow-wrap:anywhere]" role="alert">
             {error}
           </p>
         )}

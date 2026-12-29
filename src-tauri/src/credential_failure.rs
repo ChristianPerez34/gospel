@@ -128,10 +128,7 @@ mod tests {
 
     #[test]
     fn ordinary_provider_errors_are_unclassified() {
-        assert_eq!(
-            classify_credential_failure("connection refused"),
-            None
-        );
+        assert_eq!(classify_credential_failure("connection refused"), None);
         assert_eq!(
             classify_credential_failure("HTTP 500 internal server error"),
             None

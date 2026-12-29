@@ -38,7 +38,6 @@ interface DevSessionRecord {
   agent_id: string | null;
   updated_at: string;
   transcript: Array<{ role: string; content: string; blocks?: TurnBlock[] }>;
-  totalMessages?: number;
 }
 
 interface DevArchivedSessionRecord extends DevSessionRecord {
@@ -210,7 +209,7 @@ function buildDemoState(): DevDatasetState {
     archivePolicyGlobal: {
       workspace_id: null,
       retention_days: 90,
-      auto_archive_hours: 0,
+      auto_archive_hours: 168,
       uses_workspace_override: false,
     },
     archivePoliciesByWorkspace: {},
@@ -505,8 +504,13 @@ function buildWorstCaseState(): DevDatasetState {
       workspace_id: "ws-worst-1",
       agent_id: "customer-feedback-from-enterprise-onboarding-agent",
       updated_at: isoAgo(15 * 1000), // "now"
-      transcript: longTranscript,
-      totalMessages: 84,
+      transcript: [
+        ...Array.from({ length: 84 - longTranscript.length }, (_, index) => ({
+          role: index % 2 === 0 ? "user" : "agent",
+          content: `Earlier message ${index + 1}`,
+        })),
+        ...longTranscript,
+      ],
     },
     {
       id: "s-worst-2",
@@ -895,7 +899,7 @@ function buildEmptyState(): DevDatasetState {
     archivePolicyGlobal: {
       workspace_id: null,
       retention_days: 90,
-      auto_archive_hours: 0,
+      auto_archive_hours: 168,
       uses_workspace_override: false,
     },
     archivePoliciesByWorkspace: {},
@@ -990,7 +994,7 @@ function buildHugeState(): DevDatasetState {
       updated_at: isoAgo((idx + 1) * 5 * 60 * 1000),
       transcript:
         idx === 0
-          ? Array.from({ length: 120 }, (__, mIdx) => ({
+          ? Array.from({ length: 240 }, (__, mIdx) => ({
               role: mIdx % 2 === 0 ? "user" : "agent",
               content:
                 mIdx % 2 === 0
@@ -998,7 +1002,6 @@ function buildHugeState(): DevDatasetState {
                   : `Batch ${mIdx + 1} completed in ${12 + (mIdx % 40)}ms across 1,284 rows.`,
             }))
           : [{ role: "user", content: `Prompt for task ${idx + 1}` }],
-      totalMessages: idx === 0 ? 240 : 1,
     };
   });
 
@@ -1079,6 +1082,7 @@ let activeState: DevDatasetState = createBreakUiDataset("demo");
 
 export function installBreakUiMockIPC(mode: BreakUiMode): void {
   activeState = createBreakUiDataset(mode);
+  let modelPreferences: string | null = null;
   mockWindows("main");
 
   mockIPC(
@@ -1087,6 +1091,11 @@ export function installBreakUiMockIPC(mode: BreakUiMode): void {
       const state = activeState;
 
       switch (cmd) {
+        case "get_model_preferences":
+          return modelPreferences;
+        case "set_model_preferences":
+          modelPreferences = String(args.value);
+          return null;
         case "plugin:app|version":
           return "0.1.0-alpha.2";
 
@@ -1153,12 +1162,12 @@ export function installBreakUiMockIPC(mode: BreakUiMode): void {
           const end = before !== undefined ? Math.min(before, full.length) : full.length;
           const start = Math.max(0, end - tail);
           const slice = full.slice(start, end);
-          const virtualTotal = session.totalMessages ?? full.length;
           return {
             id: session.id,
             display_transcript: JSON.stringify(slice),
-            transcript_start: before === undefined && virtualTotal > full.length ? 40 : start,
-            transcript_total: virtualTotal,
+            transcript_start: start,
+            transcript_total: full.length,
+            user_turn_total: full.filter((entry) => entry.role === "user").length,
           };
         }
 
@@ -1230,7 +1239,7 @@ export function installBreakUiMockIPC(mode: BreakUiMode): void {
           const next: ArchivePolicy = {
             workspace_id: wsId,
             retention_days: Number(args.retentionDays ?? 90),
-            auto_archive_hours: Number(args.autoArchiveHours ?? 0),
+            auto_archive_hours: Number(args.autoArchiveHours ?? 168),
             uses_workspace_override: wsId !== null,
           };
           if (wsId) state.archivePoliciesByWorkspace[wsId] = next;

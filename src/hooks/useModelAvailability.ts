@@ -170,14 +170,12 @@ interface UseModelAvailabilityOptions {
 }
 
 export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilityOptions = {}) {
-  const [models, setModels] = useState<ModelOption[]>([]);
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [availabilitySnapshot, setAvailabilitySnapshot] =
     useState<ModelAvailabilitySnapshot | null>(null);
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
   const [availableModels, setAvailableModels] = useState<AvailableModel[]>([]);
-  const [selectedModel, setSelectedModel] = useState<SelectedModel | null>(null);
-  const isRefreshingModelsRef = useRef(false);
+  const pendingSync = useRef<Promise<ModelAvailabilitySnapshot> | null>(null);
   const availabilityRequestIdRef = useRef(0);
   const onErrorRef = useRef(onError);
   const onSuccessRef = useRef(onSuccess);
@@ -185,17 +183,24 @@ export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilit
   onSuccessRef.current = onSuccess;
 
   const refreshModelAvailability = useCallback(async (forceRefresh = false) => {
-    if (forceRefresh && isRefreshingModelsRef.current) return;
+    if (forceRefresh && pendingSync.current) return;
     const requestId = ++availabilityRequestIdRef.current;
     const isStaleRequest = () => requestId !== availabilityRequestIdRef.current;
-    if (forceRefresh) {
-      setIsRefreshingModels(true);
-      isRefreshingModelsRef.current = true;
+    if (pendingSync.current) {
+      // Sync captured the old provider settings. Read again after its cache
+      // writes settle, even if sync failed, using only the latest settings.
+      await pendingSync.current.catch(() => undefined);
+      if (isStaleRequest()) return;
     }
     try {
-      const snapshot = await invoke<ModelAvailabilitySnapshot>("get_model_availability", {
+      const request = invoke<ModelAvailabilitySnapshot>("get_model_availability", {
         forceRefresh,
       });
+      if (forceRefresh) {
+        pendingSync.current = request;
+        setIsRefreshingModels(true);
+      }
+      const snapshot = await request;
       if (isStaleRequest()) return;
       setAvailabilitySnapshot(snapshot);
       setAvailableModels(snapshot.available_models);
@@ -229,7 +234,7 @@ export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilit
     } finally {
       if (forceRefresh) {
         setIsRefreshingModels(false);
-        isRefreshingModelsRef.current = false;
+        pendingSync.current = null;
       }
     }
   }, []);
@@ -238,41 +243,18 @@ export function useModelAvailability({ onError, onSuccess }: UseModelAvailabilit
     void refreshModelAvailability();
   }, [refreshModelAvailability]);
 
-  useEffect(() => {
-    const nextModels = buildModelOptions(availableModels, providers);
-    setModels(nextModels);
-    if (nextModels.length === 0 || availableModels.length === 0) {
-      setSelectedModel(null);
-      return;
-    }
-    setSelectedModel((prev) => {
-      if (prev) {
-        const available = availableModels.find(
-          (m) => m.model === prev.model && m.provider.toLowerCase() === prev.provider.toLowerCase()
-        );
-        if (available) {
-          const variant =
-            prev.variant && available.variants?.some((v) => v.id === prev.variant)
-              ? prev.variant
-              : null;
-          return { provider: available.provider, model: available.model, variant };
-        }
-      }
-      const defaultModel = defaultStartupModel(availableModels);
-      return defaultModel
-        ? { provider: defaultModel.provider, model: defaultModel.model, variant: null }
-        : null;
-    });
-  }, [availableModels, providers]);
+  const models = buildModelOptions(availableModels, providers);
 
+  const startup = defaultStartupModel(models.filter((model) => model.configured !== false));
   return {
     models,
     providers,
     setProviders,
     availabilitySnapshot,
     isRefreshingModels,
-    selectedModel,
-    setSelectedModel,
+    selectedModel: startup
+      ? { provider: startup.provider, model: startup.model, variant: null }
+      : null,
     refreshModelAvailability,
   };
 }

@@ -1,17 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { act, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../test/deferred";
+import { captureEvents } from "../test/events";
 import type { Message, ModelOption, Session } from "../types";
 import { setFrameSchedulerForTest } from "./useChatStream";
+import { getWorkspaceLastModel, saveWorkspaceLastModel } from "./useModelAvailability";
 import { type UseSessionManagerParams, useSessionManager } from "./useSessionManager";
-
-type ListenerCallback = (event: { payload: unknown }) => void;
-
-interface CapturedListeners {
-  [eventName: string]: ListenerCallback[];
-}
+import { useWorkspaces, WorkspacesProvider } from "./useWorkspaces";
 
 const SAMPLE_MODELS: ModelOption[] = [
   { id: "openai::gpt-4o", name: "gpt-4o", provider: "openai", model: "gpt-4o", configured: true },
@@ -24,14 +21,7 @@ const SAMPLE_MODELS: ModelOption[] = [
   },
 ];
 
-let capturedListeners: CapturedListeners = {};
-
-function triggerEvent<T>(eventName: string, payload: T) {
-  const listeners = capturedListeners[eventName] ?? [];
-  for (const listener of listeners) {
-    listener({ payload });
-  }
-}
+let triggerEvent: ReturnType<typeof captureEvents>["triggerEvent"];
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -79,14 +69,51 @@ function renderSessionManager(options: RenderSessionManagerOptions = {}) {
   });
 }
 
+// Exercise the actual ordering boundary, including requests from outside session selection.
+function renderWorkspaceManager(setActive: (id: string) => Promise<boolean>, onError = vi.fn()) {
+  let active = "ws-active";
+  const list = ["ws-active", "ws-other", "ws-third", "picker"].map((id) => ({ id }));
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "list_workspaces") return list;
+    if (cmd === "get_active_workspace") return { id: active };
+    if (cmd === "set_active_workspace") {
+      const { id } = args as { id: string };
+      if (await setActive(id)) active = id;
+    }
+    if (cmd === "get_session") {
+      const id = (args as { sessionId: string }).sessionId;
+      if (id === "second" && active !== "ws-third") throw new Error("Wrong workspace");
+      return {
+        id,
+        display_transcript: JSON.stringify([{ role: "user", content: id }]),
+        transcript_start: 0,
+        transcript_total: 1,
+      };
+    }
+  });
+  return renderHook(
+    () => {
+      const workspace = useWorkspaces();
+      const [sessions, onSessionsChange] = useState<Session[]>([]);
+      const manager = useSessionManager({
+        sessions,
+        onSessionsChange,
+        models: SAMPLE_MODELS,
+        selectedModel: { provider: "openai", model: "gpt-4o" },
+        activeWorkspaceId: workspace.activeWorkspace?.id,
+        workspaceChanging: workspace.loading,
+        onSwitchWorkspace: workspace.switchWorkspace,
+        onError,
+      });
+      return { ...manager, workspace };
+    },
+    { wrapper: WorkspacesProvider }
+  );
+}
+
 describe("useSessionManager", () => {
   beforeEach(() => {
-    capturedListeners = {};
-    vi.mocked(listen).mockImplementation(async (eventName, callback) => {
-      if (!capturedListeners[eventName]) capturedListeners[eventName] = [];
-      capturedListeners[eventName].push(callback as ListenerCallback);
-      return () => {};
-    });
+    ({ triggerEvent } = captureEvents());
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "list_sessions") return [];
       if (cmd === "complete_streaming") return "run-active";
@@ -95,6 +122,7 @@ describe("useSessionManager", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -131,6 +159,247 @@ describe("useSessionManager", () => {
       });
     }
 
+    it("sends absolute transcript coordinates for a latest retry in a paginated history", async () => {
+      const entries = Array.from({ length: 21 }, (_, turn) => [
+        { role: "user", content: `prompt ${turn}` },
+        { role: "assistant", content: `answer ${turn}`, blocks: [] },
+      ]).flat();
+      const page = {
+        id: "s-paged",
+        display_transcript: JSON.stringify(entries.slice(2)),
+        transcript_start: 2,
+        transcript_total: 42,
+        user_turn_total: 21,
+      };
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session") return page;
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-paged",
+            title: "Paged",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: page.display_transcript,
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const source = makeSession({
+        id: "s-paged",
+        messages: [],
+        backendCreated: true,
+        workspaceId: "ws-1",
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+      expect(result.current.messages).toHaveLength(40);
+
+      const latest = result.current.messages[result.current.messages.length - 1];
+      await act(async () => result.current.retryMessage(latest.id));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 40,
+          fork: false,
+          responseText: "answer 20",
+          expectedUserTurns: 21,
+          retryPrompt: "prompt 20",
+        },
+      });
+    });
+
+    it("keeps absolute transcript coordinates after earlier history prepends", async () => {
+      const entries = Array.from({ length: 21 }, (_, turn) => [
+        { role: "user", content: `prompt ${turn}` },
+        { role: "assistant", content: `answer ${turn}`, blocks: [] },
+      ]).flat();
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "get_session") {
+          const before = (args as { before?: number } | undefined)?.before;
+          const end = before ?? 42;
+          const start = before === undefined ? 2 : 0;
+          return {
+            id: "s-paged",
+            display_transcript: JSON.stringify(entries.slice(start, end)),
+            transcript_start: start,
+            transcript_total: 42,
+            user_turn_total: 21,
+          };
+        }
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-paged",
+            title: "Paged",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: JSON.stringify(entries),
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      const source = makeSession({
+        id: "s-paged",
+        messages: [],
+        backendCreated: true,
+        workspaceId: "ws-1",
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+      await act(async () => result.current.loadEarlierMessages());
+      expect(result.current.messages).toHaveLength(42);
+
+      await act(async () => result.current.retryMessage(result.current.messages[1].id));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 0,
+          fork: false,
+          responseText: "answer 0",
+          expectedUserTurns: 21,
+          retryPrompt: "prompt 0",
+        },
+      });
+      confirm.mockRestore();
+    });
+
+    it("resolves a live row past tool-expanded transcript entries by user ordinal", async () => {
+      const entries = [
+        { role: "user", content: "first" },
+        { role: "assistant", content: "working", blocks: [] },
+        { role: "assistant", content: "first answer", blocks: [] },
+        { role: "user", content: "second" },
+        { role: "assistant", content: "second answer", blocks: [] },
+      ];
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session")
+          return {
+            id: "s-live",
+            display_transcript: JSON.stringify(entries),
+            transcript_start: 0,
+            transcript_total: entries.length,
+            user_turn_total: 2,
+          };
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-live",
+            title: "Live",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: JSON.stringify(entries.slice(0, 4)),
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const source = makeSession({
+        id: "s-live",
+        backendCreated: true,
+        workspaceId: "ws-1",
+        messages: [
+          { id: "u1", role: "user", content: "first", timestamp: new Date() },
+          {
+            id: "a1",
+            role: "agent",
+            content: "first answer",
+            timestamp: new Date(),
+            blocks: [
+              { kind: "text", id: "t0", text: "working" },
+              { kind: "text", id: "t1", text: "first answer" },
+            ],
+          },
+          { id: "u2", role: "user", content: "second", timestamp: new Date() },
+          { id: "a2", role: "agent", content: "second answer", timestamp: new Date() },
+        ],
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+
+      await act(async () => result.current.retryMessage("a2"));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 3,
+          fork: false,
+          responseText: "second answer",
+          expectedUserTurns: 2,
+          retryPrompt: "second",
+        },
+      });
+    });
+
+    it("retries a reloaded legacy failure row by transcript coordinate", async () => {
+      const entries = [
+        { role: "user", content: "first" },
+        { role: "assistant", content: "answer", blocks: [] },
+        { role: "user", content: "legacy failure" },
+        { role: "assistant", content: "Error: down", blocks: [], error: true },
+      ];
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session")
+          return {
+            id: "s-legacy",
+            display_transcript: JSON.stringify(entries),
+            transcript_start: 0,
+            transcript_total: entries.length,
+            user_turn_total: 2,
+          };
+        if (cmd === "run_session_message_action")
+          return {
+            id: "s-legacy",
+            title: "Legacy",
+            provider: "openai",
+            model: "gpt-4o",
+            workspace_id: "ws-1",
+            display_transcript: JSON.stringify(entries),
+          };
+        if (cmd === "complete_streaming") return "run-retry";
+        return undefined;
+      });
+      const source = makeSession({
+        id: "s-legacy",
+        messages: [],
+        backendCreated: true,
+        workspaceId: "ws-1",
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: "ws-1",
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+
+      const failure = result.current.messages[result.current.messages.length - 1];
+      expect(failure.error).toBe("Error: down");
+      expect(failure.controlledStop).toBeUndefined();
+      expect(failure.promptInModelHistory).toBe(false);
+      await act(async () => result.current.retryMessage(failure.id));
+
+      expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
+        request: {
+          sessionId: source.id,
+          promptTranscriptIndex: 2,
+          fork: false,
+          responseText: "Error: down",
+          expectedUserTurns: 2,
+          retryPrompt: "legacy failure",
+        },
+      });
+    });
+
     it("rewinds the saved history and retries without duplicating the user message", async () => {
       mockAction();
       const source = conversation();
@@ -143,11 +412,10 @@ describe("useSessionManager", () => {
       expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
         request: {
           sessionId: source.id,
-          turnCount: 0,
+          promptTranscriptIndex: 0,
           fork: false,
           responseText: "Original",
           expectedUserTurns: 1,
-          failedResponse: false,
           retryPrompt: "Try this",
         },
       });
@@ -190,6 +458,39 @@ describe("useSessionManager", () => {
       expect(result.current.messages).toHaveLength(2);
     });
 
+    it("lets llm-error own structured backend retry failures without a local duplicate", async () => {
+      mockAction();
+      const actionInvoke = vi.mocked(invoke).getMockImplementation()!;
+      const backendError = { code: "PROVIDER_ERROR", message: "Completion failed: backend down" };
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "complete_streaming") throw backendError;
+        return actionInvoke(cmd, args);
+      });
+      const onError = vi.fn();
+      const source = conversation();
+      const { result } = renderSessionManager({ initialSessions: [source], onError });
+      await act(async () => result.current.handleSessionSelect(source));
+      await act(async () => result.current.retryMessage("answer"));
+      const streamCall = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "complete_streaming");
+      const runId = (streamCall?.[1] as { runId?: string } | undefined)?.runId;
+      expect(runId).toBeTruthy();
+
+      await act(async () => {
+        triggerEvent("llm-error", {
+          runId,
+          code: backendError.code,
+          message: backendError.message,
+        });
+      });
+
+      const errorRows = result.current.messages.filter((message) => message.error);
+      expect(errorRows).toHaveLength(1);
+      expect(errorRows[0].error).toBe(backendError.message);
+      expect(
+        onError.mock.calls.some(([message]) => String(message).includes("Failed to retry"))
+      ).toBe(false);
+    });
+
     it("confirms before removing later turns and reuses the selected prompt", async () => {
       mockAction();
       const source = conversation();
@@ -226,11 +527,10 @@ describe("useSessionManager", () => {
       expect(invoke).toHaveBeenCalledWith("run_session_message_action", {
         request: {
           sessionId: source.id,
-          turnCount: 1,
+          promptTranscriptIndex: 0,
           fork: true,
           responseText: "Original",
           expectedUserTurns: 1,
-          failedResponse: false,
           retryPrompt: "Try this",
         },
       });
@@ -264,15 +564,17 @@ describe("useSessionManager", () => {
       );
     });
 
-    it("does not rewind when there is no available model", async () => {
+    it("does not rewind when the Session model is unavailable, even with another model available", async () => {
       const source = conversation();
       const onError = vi.fn();
       const { result } = renderSessionManager({
         initialSessions: [source],
-        selectedModel: null,
+        models: SAMPLE_MODELS.slice(1),
+        selectedModel: { provider: "anthropic", model: "claude-3-5-sonnet" },
         onError,
       });
       await act(async () => result.current.handleSessionSelect(source));
+      expect(result.current.selection.selectedModel?.model).toBe(source.model);
       await act(async () => result.current.retryMessage("answer"));
       expect(
         vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "run_session_message_action")
@@ -282,6 +584,94 @@ describe("useSessionManager", () => {
         expect.stringContaining("available model"),
         expect.anything()
       );
+    });
+
+    it("serializes a variant then a parent change and keeps actions blocked through both failures", async () => {
+      const source = conversation();
+      const models = [
+        { ...SAMPLE_MODELS[0], variants: [{ id: "high", name: "High", description: "" }] },
+        SAMPLE_MODELS[1],
+      ];
+      const saves: ReturnType<typeof deferred<void>>[] = [];
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "update_session_model_selection") {
+          const save = deferred<void>();
+          saves.push(save);
+          return save.promise;
+        }
+      });
+      const { result } = renderSessionManager({ initialSessions: [source], models });
+      await act(async () => result.current.handleSessionSelect(source));
+      act(() => result.current.selection.selectVariant("high"));
+      act(() => result.current.selection.selectModel(models[1].id));
+      expect(saves).toHaveLength(1);
+      expect(result.current.selection.selectedModel).toMatchObject({
+        model: models[1].model,
+        variant: null,
+      });
+      await act(async () => saves[0].reject(new Error("save failed")));
+      expect(saves).toHaveLength(2);
+      expect(result.current.selection.selectedModel?.model).toBe(models[1].model);
+      await act(async () => {
+        await result.current.handleSend("wait");
+        await result.current.retryMessage("answer");
+        await result.current.forkMessage("answer");
+      });
+      expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain("complete_streaming");
+      expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain(
+        "run_session_message_action"
+      );
+      await act(async () => saves[1].reject(new Error("save failed")));
+      expect(result.current.selection.saving).toBe(false);
+      expect(result.current.selection.selectedModel).toEqual({
+        provider: "openai",
+        model: source.model,
+        variant: null,
+      });
+    });
+
+    it("inherits only confirmed preferences and ignores an older save from a different Session", async () => {
+      const store = new Map<string, string>();
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => store.set(key, value),
+      });
+      const workspaceId = "selection-order";
+      const source = { ...conversation(), workspaceId };
+      const original = { provider: "openai", model: source.model, variant: null };
+      saveWorkspaceLastModel(workspaceId, original);
+      const firstSave = deferred<void>();
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "create_session") return { id: "second" };
+        if (
+          cmd === "update_session_model_selection" &&
+          (args as { sessionId: string }).sessionId === source.id
+        ) {
+          return firstSave.promise;
+        }
+      });
+      const { result } = renderSessionManager({
+        initialSessions: [source],
+        activeWorkspaceId: workspaceId,
+      });
+      await act(async () => result.current.handleSessionSelect(source));
+      act(() => result.current.selection.selectModel(SAMPLE_MODELS[1].id));
+      expect(invoke).toHaveBeenCalledWith(
+        "update_session_model_selection",
+        expect.objectContaining({ sessionId: source.id })
+      );
+      await act(async () => {
+        await result.current.createTask("New", workspaceId);
+      });
+      expect(result.current.selection.selectedModel).toEqual(original);
+      expect(result.current.selection.saving).toBe(false);
+      await act(async () => result.current.selection.selectModel(SAMPLE_MODELS[0].id));
+      await act(async () => firstSave.resolve());
+      expect(getWorkspaceLastModel(workspaceId)).toEqual(original);
+      expect(result.current.sessions.find((row) => row.id === source.id)?.model).toBe(
+        SAMPLE_MODELS[1].model
+      );
+      expect(result.current.selection.selectedModel).toEqual(original);
     });
 
     it("suppresses duplicate actions while saving and does not steal focus after navigation", async () => {
@@ -738,6 +1128,36 @@ describe("useSessionManager", () => {
       expect(result.current.messages).toEqual([]);
     });
 
+    it("finishes queued model saves before a picker changes the active workspace", async () => {
+      const switchWorkspace = vi.fn(async () => true);
+      const { result } = renderWorkspaceManager(switchWorkspace);
+      await act(async () => {});
+      const source = makeSession({ workspaceId: "ws-active", backendCreated: true, messages: [] });
+      await act(async () => result.current.handleSessionSelect(source));
+      const first = deferred<void>();
+      const second = deferred<void>();
+      vi.mocked(invoke)
+        .mockImplementationOnce(() => first.promise)
+        .mockImplementationOnce(() => second.promise);
+      act(() => result.current.selection.selectModel(SAMPLE_MODELS[1].id));
+      act(() => result.current.selection.selectModel(SAMPLE_MODELS[0].id));
+      expect(result.current.selection.saving).toBe(true);
+      let switching!: Promise<boolean>;
+      act(() => {
+        switching = result.current.workspace.switchWorkspace("picker");
+      });
+      await act(async () => first.resolve());
+      expect(switchWorkspace).not.toHaveBeenCalled();
+      expect(
+        vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "update_session_model_selection")
+      ).toHaveLength(2);
+      await act(async () => {
+        second.resolve();
+        await switching;
+      });
+      expect(switchWorkspace).toHaveBeenCalledWith("picker");
+    });
+
     it("keeps the latest selection when a prior workspace switch completes late", async () => {
       const resolvers: Record<string, (value: boolean) => void> = {};
       let backendWorkspace = "ws-active";
@@ -750,21 +1170,8 @@ describe("useSessionManager", () => {
             };
           })
       );
-      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-        if (cmd !== "get_session") return undefined;
-        const id = (args as { sessionId: string }).sessionId;
-        if (id === "second" && backendWorkspace !== "ws-third") throw new Error("Wrong workspace");
-        return {
-          id,
-          display_transcript: JSON.stringify([{ role: "user", content: id }]),
-          transcript_start: 0,
-          transcript_total: 1,
-        };
-      });
-      const { result } = renderSessionManager({
-        activeWorkspaceId: "ws-active",
-        onSwitchWorkspace,
-      });
+      const { result } = renderWorkspaceManager(onSwitchWorkspace);
+      await act(async () => {});
       const first = makeSession({
         id: "first",
         workspaceId: "ws-other",
@@ -796,6 +1203,35 @@ describe("useSessionManager", () => {
       expect(result.current.messages.map((message) => message.content)).toEqual(["second"]);
     });
 
+    it("keeps a later picker choice ahead of both pending session selections", async () => {
+      let release!: (value: boolean) => void;
+      const setActive = vi.fn(async (id: string) => {
+        if (id === "ws-other")
+          return new Promise<boolean>((resolve) => {
+            release = resolve;
+          });
+        return true;
+      });
+      const { result } = renderWorkspaceManager(setActive);
+      await act(async () => {});
+      await act(async () => {
+        const first = result.current.handleSessionSelect(
+          makeSession({ id: "first", workspaceId: "ws-other" })
+        );
+        const second = result.current.handleSessionSelect(
+          makeSession({ id: "second", workspaceId: "ws-third", backendCreated: true, messages: [] })
+        );
+        const picker = result.current.workspace.switchWorkspace("picker");
+        release(true);
+        await Promise.all([first, second, picker]);
+      });
+      expect(setActive.mock.calls.flat()).toEqual(["ws-other", "ws-third", "picker"]);
+      expect(result.current.workspace.activeWorkspace?.id).toBe("picker");
+      expect(result.current.activeSessionId).toBeNull();
+      expect(result.current.historyLoading).toBe(false);
+      expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "get_session")).toBe(false);
+    });
+
     it("rechecks the pending workspace before skipping a switch", async () => {
       let resolveFirstSwitch: ((value: boolean) => void) | undefined;
       const onSwitchWorkspace = vi.fn().mockImplementation((targetId: string) => {
@@ -808,11 +1244,8 @@ describe("useSessionManager", () => {
       });
       const onError = vi.fn();
 
-      const { result } = renderSessionManager({
-        activeWorkspaceId: "ws-active",
-        onSwitchWorkspace,
-        onError,
-      });
+      const { result } = renderWorkspaceManager(onSwitchWorkspace, onError);
+      await act(async () => {});
 
       const sessionOther = makeSession({
         id: "s-other",
@@ -953,6 +1386,80 @@ describe("useSessionManager", () => {
   describe("session history loading", () => {
     const coldSession = (id: string) =>
       makeSession({ id, title: `Session ${id}`, messages: [], backendCreated: true });
+
+    it("blocks direct sends and discards failed or malformed first pages before retry", async () => {
+      const target = coldSession("recover");
+      const page = {
+        id: target.id,
+        display_transcript: "[]",
+        transcript_start: 0,
+        transcript_total: 0,
+      };
+      const read = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValueOnce({ ...page, display_transcript: "broken" })
+        .mockResolvedValueOnce({ ...page, display_transcript: "[{}]", transcript_total: 1 })
+        .mockResolvedValueOnce({ ...page, id: "wrong" })
+        .mockResolvedValueOnce({ ...page, transcript_total: 1 })
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(page);
+      vi.mocked(invoke).mockImplementation(async (cmd) =>
+        cmd === "get_session" ? read() : undefined
+      );
+      const { result } = renderSessionManager({ initialSessions: [target] });
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await act(async () => {
+          await result.current.handleSessionSelect(target);
+        });
+        await act(async () => {
+          await result.current.handleSend("blocked");
+        });
+        expect(invoke).not.toHaveBeenCalledWith("complete_streaming", expect.anything());
+        expect(result.current.historyLoading).toBe(false);
+        expect(result.current.failedHistorySession?.id).toBe(target.id);
+      }
+      await act(async () => {
+        await result.current.handleSessionSelect(target);
+      });
+      await act(async () => {
+        await result.current.handleSend("ready");
+      });
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: target.id, prompt: "ready" })
+      );
+    });
+
+    it("ignores a late failure after another task has opened", async () => {
+      const first = coldSession("first");
+      const second = makeSession({ id: "second" });
+      let reject!: () => void;
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === "get_session") {
+          return new Promise((_, fail) => {
+            reject = () => fail(new Error("offline"));
+          });
+        }
+      });
+      const { result } = renderSessionManager({ initialSessions: [first, second] });
+      act(() => {
+        void result.current.handleSessionSelect(first);
+      });
+      await act(async () => {
+        await result.current.handleSessionSelect(second);
+        reject();
+      });
+      expect(result.current.failedHistorySession).toBeNull();
+      expect(result.current.messages).toEqual(second.messages);
+      await act(async () => {
+        await result.current.handleSend("still ready");
+      });
+      expect(invoke).toHaveBeenCalledWith(
+        "complete_streaming",
+        expect.objectContaining({ sessionId: second.id })
+      );
+    });
 
     it("blocks sending until a session switch and its initial history finish loading", async () => {
       let finishSwitch: ((value: boolean) => void) | undefined;
@@ -1541,6 +2048,42 @@ describe("useSessionManager", () => {
       expect(invoke).not.toHaveBeenCalledWith("complete_streaming", expect.anything());
     });
 
+    it("lets llm-error own structured backend send failures instead of local send error state", async () => {
+      const backendError = { code: "PROVIDER_ERROR", message: "Completion failed: backend down" };
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "list_sessions") return [];
+        if (cmd === "complete_streaming") throw backendError;
+        return undefined;
+      });
+      const onError = vi.fn();
+      const source = makeSession({ backendCreated: true });
+      const { result } = renderSessionManager({ initialSessions: [source], onError });
+      await act(async () => result.current.handleSessionSelect(source));
+
+      await act(async () => {
+        await result.current.handleSend("hello");
+      });
+      const streamCall = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "complete_streaming");
+      const runId = (streamCall?.[1] as { runId?: string } | undefined)?.runId;
+      expect(runId).toBeTruthy();
+      expect(
+        onError.mock.calls.some(([message]) => String(message).includes("Failed to send"))
+      ).toBe(false);
+
+      await act(async () => {
+        triggerEvent("llm-error", {
+          runId,
+          code: backendError.code,
+          message: backendError.message,
+        });
+      });
+
+      const errorRows = result.current.messages.filter((message) => message.error);
+      expect(errorRows).toHaveLength(1);
+      expect(errorRows[0].error).toBe(backendError.message);
+      expect(result.current.status).toBe("error");
+    });
+
     it("invokes onError and sets status to error when startStream throws", async () => {
       vi.mocked(invoke).mockImplementation(async (cmd: string) => {
         if (cmd === "list_sessions") return [];
@@ -2040,13 +2583,19 @@ describe("useSessionManager", () => {
       expect(result.current.isStreaming).toBe(true);
       expect(result.current.activeSessionId).toBe("s-cancel-target");
 
+      const streamCall = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "complete_streaming");
+      const runId = (streamCall?.[1] as { runId?: string } | undefined)?.runId;
+      expect(runId).toBeTruthy();
+
       // Cancel the in-flight turn.
       await act(async () => {
         await result.current.cancelStream();
+        triggerEvent("llm-cancelled", { runId });
       });
 
       expect(invoke).toHaveBeenCalledWith("cancel_streaming", {
         sessionId: "s-cancel-target",
+        runId,
       });
       // Streaming is cleared; status returns to connected.
       expect(result.current.isStreaming).toBe(false);
