@@ -1,6 +1,15 @@
 name: PR Check
 
 on:
+  # PR merge refs cannot share caches with sibling PRs. Seed the base
+  # branch with the same job and toolchain when Rust inputs change.
+  push:
+    branches: [dev]
+    paths:
+      - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/pr.yml
   pull_request:
     branches:
       - dev
@@ -10,6 +19,8 @@ on:
 jobs:
   check:
     name: Code Quality Gates
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
