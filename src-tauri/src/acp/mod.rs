@@ -82,7 +82,7 @@ pub(crate) fn resolve_cli_binary(
         unix_name
     };
 
-    if let Some(path_var) = std::env::var_os("PATH") {
+    if let Some(path_var) = crate::shell_environment::path() {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(binary_name);
             if candidate.is_file() {
@@ -303,6 +303,8 @@ impl AcpBackend {
     }
 
     pub async fn probe_auth_status(self) -> bool {
+        // Model availability probes run as soon as the window opens.
+        crate::shell_environment::ready().await;
         match self {
             Self::FactoryDroid => droid::probe_auth_status().await,
             Self::Devin => devin::probe_auth_status().await,

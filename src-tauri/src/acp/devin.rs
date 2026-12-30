@@ -83,7 +83,7 @@ pub async fn probe_auth_status() -> bool {
 
     let output = tokio::time::timeout(
         AUTH_PROBE_TIMEOUT,
-        tokio::process::Command::new(binary)
+        crate::shell_environment::tokio_command(binary)
             .args(["auth", "status"])
             .stdin(std::process::Stdio::null())
             .output(),
@@ -198,7 +198,7 @@ pub async fn logout() -> Result<(), String> {
     }
     let output = tokio::time::timeout(
         AUTH_PROBE_TIMEOUT,
-        tokio::process::Command::new(binary)
+        crate::shell_environment::tokio_command(binary)
             .args(["auth", "logout"])
             .stdin(std::process::Stdio::null())
             .output(),

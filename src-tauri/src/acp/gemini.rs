@@ -145,7 +145,7 @@ pub async fn check_gemini_version(binary: &std::path::Path) -> Result<(u64, u64,
     }
     let output = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::process::Command::new(binary)
+        crate::shell_environment::tokio_command(binary)
             .arg("--version")
             .output(),
     )

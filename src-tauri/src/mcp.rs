@@ -670,7 +670,7 @@ pub(crate) fn resolve_executable(command: &str) -> Option<PathBuf> {
         return executable_path(&path);
     }
 
-    let paths = std::env::var_os("PATH")?;
+    let paths = crate::shell_environment::path()?;
     std::env::split_paths(&paths).find_map(|dir| executable_path(&dir.join(command)))
 }
 

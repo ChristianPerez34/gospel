@@ -33,7 +33,6 @@ mod review;
 mod session_actions;
 pub mod session_store;
 mod session_turn;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod shell_environment;
 mod shell_tools;
 mod skill_opt;
@@ -1878,10 +1877,11 @@ async fn complete_streaming(
     // have removed the registry entry, making this call a no-op.
     let acp_runs = Arc::clone(&*app.state::<Arc<acp::turn::AcpRunRegistry>>());
     let turn_future = async move {
-        if providers::is_acp_provider(&probe_provider)
-            && !acp::is_credentialed_sync(&probe_provider)
-        {
-            let _ = acp::probe_auth_status(&probe_provider).await;
+        if providers::is_acp_provider(&probe_provider) {
+            shell_environment::ready().await;
+            if !acp::is_credentialed_sync(&probe_provider) {
+                let _ = acp::probe_auth_status(&probe_provider).await;
+            }
         }
         inner_turn.await
     };
@@ -2131,7 +2131,13 @@ fn resolve_delegate_completion_config(
     provider: &str,
     model: &str,
 ) -> (String, String, String) {
-    let delegate_api_key = provider_credentials::api_key_for_rig(provider).unwrap_or_default();
+    // ACP agents handle their own credentials. Checking their CLI here would
+    // wait for the shell before the turn is registered for cancellation.
+    let delegate_api_key = if providers::is_acp_provider(provider) {
+        String::new()
+    } else {
+        provider_credentials::api_key_for_rig(provider).unwrap_or_default()
+    };
 
     (provider.to_string(), model.to_string(), delegate_api_key)
 }
@@ -2166,6 +2172,9 @@ async fn start_provider_oauth(
     app: tauri::AppHandle,
     provider: String,
 ) -> Result<OauthChallenge, String> {
+    if providers::is_acp_provider(&provider) {
+        shell_environment::ready().await;
+    }
     oauth::start_provider_oauth(app, &provider).await
 }
 
@@ -2190,6 +2199,7 @@ fn list_oauth_providers() -> Vec<String> {
 #[tauri::command]
 async fn logout_provider_oauth(provider: String) -> Result<(), String> {
     if providers::is_acp_provider(&provider) {
+        shell_environment::ready().await;
         return acp::logout(&provider).await;
     }
     provider_credentials::logout_oauth(&provider).map_err(|e| e.to_string())
@@ -2433,11 +2443,12 @@ fn get_active_workspace(
     get_active_workspace_response(app_config.inner(), session_store.inner())
 }
 
-#[tauri::command(async)]
-fn get_workspace_git_context(
+#[tauri::command]
+async fn get_workspace_git_context(
     app_config: tauri::State<'_, AppConfigState>,
     workspace_id: String,
 ) -> Result<Option<git_context::WorkspaceGitContext>, String> {
+    shell_environment::ready().await;
     let store = app_config.store.as_ref().ok_or_else(|| {
         app_config
             .init_warning
@@ -2451,7 +2462,9 @@ fn get_workspace_git_context(
         .find(|workspace| workspace.id == workspace_id)
         .ok_or_else(|| format!("workspace not found: {workspace_id}"))?;
 
-    git_context::inspect_workspace(Path::new(&workspace.path))
+    tokio::task::spawn_blocking(move || git_context::inspect_workspace(Path::new(&workspace.path)))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Read-only Tauri command that returns the parsed contents of
@@ -4187,7 +4200,7 @@ fn resolve_app_data_dir(override_dir: Option<std::ffi::OsString>) -> PathBuf {
 pub fn run() {
     let cli = Cli::parse();
 
-    // Recover the terminal PATH before Tauri starts threads or launches tools.
+    // Discover local tools while Tauri starts the window.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     shell_environment::initialize();
 

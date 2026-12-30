@@ -112,6 +112,10 @@ impl McpRuntime {
             };
         }
 
+        if server.transport != MCP_TRANSPORT_HTTP {
+            // PATH discovery is separate from the server handshake timeout.
+            crate::shell_environment::ready().await;
+        }
         let secrets = crate::mcp_credentials::load_secrets(&server.id).unwrap_or_default();
         match tokio::time::timeout(CONNECT_TIMEOUT, self.connect_inner(server, &secrets)).await {
             Ok(Ok((service, tools))) => {
@@ -181,14 +185,14 @@ impl McpRuntime {
             .chain(secrets.env.clone())
             .collect();
         let args = server.args.clone();
-        let transport = TokioChildProcess::new(tokio::process::Command::new(program).configure(
-            move |command| {
+        let transport = TokioChildProcess::new(
+            crate::shell_environment::tokio_command(program).configure(move |command| {
                 command.args(&args);
                 for (key, value) in &env_pairs {
                     command.env(key, value);
                 }
-            },
-        ))
+            }),
+        )
         .map_err(|e| format!("Failed to spawn MCP server: {e}"))?;
 
         let service = ().serve(transport).await.map_err(|e| format!("MCP handshake failed: {e}"))?;
