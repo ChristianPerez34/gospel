@@ -88,11 +88,12 @@ describe("oauthCopy", () => {
     });
   });
 
-  it("uses Gemini CLI ACP metadata for gemini_cli", () => {
-    expect(oauthCopy(provider("gemini_cli", "oauth"))).toEqual({
-      prompt: "Sign in with your Google account to use your Gemini subscription via Gemini CLI",
+  it("uses Antigravity CLI ACP metadata for antigravity", () => {
+    expect(oauthCopy(provider("antigravity", "oauth"))).toEqual({
+      prompt:
+        "Sign in with your Google account to use your Gemini subscription via Antigravity CLI",
       button: "Sign in with Google",
-      connecting: "Connecting to Gemini CLI...",
+      connecting: "Connecting to Antigravity CLI...",
     });
   });
 

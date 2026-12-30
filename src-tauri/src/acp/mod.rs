@@ -5,7 +5,7 @@
 //! - `dialect`: ACP payload dialect (config options, extensions)
 //! - `droid`: Factory Droid binary discovery, auth, model catalog
 //! - `devin`: Devin binary discovery, auth, model catalog
-//! - `gemini`: Gemini CLI binary discovery, auth, model catalog
+//! - `antigravity`: Antigravity CLI binary discovery, auth, model catalog
 //! - `turn`: prompt execution, streaming, cancellation, fork
 //! - `workspace`: containment, filesystem policy, approval classification
 
@@ -17,11 +17,11 @@ use std::time::Duration;
 use agent_client_protocol::{Error, ErrorCode, UntypedMessage};
 use serde_json::{json, Value};
 
+pub mod antigravity;
 pub mod client;
 pub mod devin;
 pub mod dialect;
 pub mod droid;
-pub mod gemini;
 pub mod turn;
 pub mod workspace;
 
@@ -54,6 +54,78 @@ impl AuthCache {
             AUTH_AUTHENTICATED => Some(true),
             AUTH_UNAUTHENTICATED => Some(false),
             _ => None,
+        }
+    }
+}
+
+/// Deduplicates OAuth challenge emission during an ACP authenticate flow.
+/// Agents may surface the challenge through session notifications, stderr, the
+/// authenticate result, or not at all when they open the browser themselves.
+pub(crate) struct AuthFlowHandler {
+    emitted: std::sync::Mutex<bool>,
+    fallback_url: &'static str,
+    on_challenge: Arc<dyn Fn(crate::oauth::OauthChallenge) + Send + Sync>,
+}
+
+impl AuthFlowHandler {
+    pub(crate) fn new(
+        fallback_url: &'static str,
+        on_challenge: Arc<dyn Fn(crate::oauth::OauthChallenge) + Send + Sync>,
+    ) -> Self {
+        Self {
+            emitted: std::sync::Mutex::new(false),
+            fallback_url,
+            on_challenge,
+        }
+    }
+
+    pub(crate) fn maybe_emit(&self, challenge: dialect::ExtractedAuthChallenge) {
+        let mut emitted = self.emitted.lock().unwrap_or_else(|p| p.into_inner());
+        if *emitted {
+            return;
+        }
+        *emitted = true;
+        let payload = match challenge {
+            dialect::ExtractedAuthChallenge::DeviceCode {
+                verification_url,
+                user_code,
+            } => crate::oauth::OauthChallenge::DeviceCode {
+                verification_url,
+                user_code,
+            },
+            dialect::ExtractedAuthChallenge::Browser { authorize_url } => {
+                crate::oauth::OauthChallenge::Browser {
+                    authorize_url,
+                    browser_launched: true,
+                }
+            }
+        };
+        (self.on_challenge)(payload);
+    }
+
+    pub(crate) fn emit_fallback_if_needed(&self) {
+        let mut emitted = self.emitted.lock().unwrap_or_else(|p| p.into_inner());
+        if *emitted {
+            return;
+        }
+        *emitted = true;
+        (self.on_challenge)(crate::oauth::OauthChallenge::Browser {
+            authorize_url: self.fallback_url.to_string(),
+            browser_launched: true,
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl client::AcpSessionHandler for AuthFlowHandler {
+    async fn on_session_update(
+        &self,
+        notification: &agent_client_protocol::v1::schema::SessionNotification,
+    ) {
+        if let Ok(value) = serde_json::to_value(&notification.update) {
+            if let Some(challenge) = dialect::extract_auth_challenge_from_value(&value) {
+                self.maybe_emit(challenge);
+            }
         }
     }
 }
@@ -162,7 +234,7 @@ pub(crate) async fn probe_session_setup(
 pub enum AcpBackend {
     FactoryDroid,
     Devin,
-    GeminiCli,
+    Antigravity,
 }
 
 impl AcpBackend {
@@ -170,7 +242,7 @@ impl AcpBackend {
         match provider {
             droid::FACTORY_DROID_PROVIDER_ID => Some(Self::FactoryDroid),
             devin::DEVIN_PROVIDER_ID => Some(Self::Devin),
-            gemini::GEMINI_CLI_PROVIDER_ID => Some(Self::GeminiCli),
+            antigravity::ANTIGRAVITY_PROVIDER_ID => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -179,7 +251,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::FACTORY_DROID_PROVIDER_ID,
             Self::Devin => devin::DEVIN_PROVIDER_ID,
-            Self::GeminiCli => gemini::GEMINI_CLI_PROVIDER_ID,
+            Self::Antigravity => antigravity::ANTIGRAVITY_PROVIDER_ID,
         }
     }
 
@@ -191,7 +263,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::resolve_droid_binary(),
             Self::Devin => devin::resolve_devin_binary(),
-            Self::GeminiCli => gemini::resolve_gemini_binary(),
+            Self::Antigravity => antigravity::resolve_antigravity_binary(),
         }
     }
 
@@ -201,8 +273,8 @@ impl AcpBackend {
                 "Factory Droid CLI not found. Install droid or set GOSPEL_DROID_PATH."
             }
             Self::Devin => "Devin CLI not found. Install devin or set GOSPEL_DEVIN_PATH.",
-            Self::GeminiCli => {
-                "Gemini CLI not found. Install with `npm install -g @google/gemini-cli` or set GOSPEL_GEMINI_PATH."
+            Self::Antigravity => {
+                "Antigravity CLI not found. Install Antigravity CLI (https://antigravity.google/download) or set GOSPEL_ANTIGRAVITY_PATH."
             }
         }
     }
@@ -211,7 +283,7 @@ impl AcpBackend {
         let override_env = match self {
             Self::FactoryDroid => "GOSPEL_DROID_PATH",
             Self::Devin => "GOSPEL_DEVIN_PATH",
-            Self::GeminiCli => "GOSPEL_GEMINI_PATH",
+            Self::Antigravity => "GOSPEL_ANTIGRAVITY_PATH",
         };
         cfg!(test) && std::env::var_os(override_env).is_none()
     }
@@ -237,9 +309,7 @@ impl AcpBackend {
                     "ask"
                 },
             ),
-            // Gemini has no `session/set_config_option`; `apply_session_config`
-            // pins it via `session/set_mode` instead. Kept for docs parity.
-            Self::GeminiCli => (
+            Self::Antigravity => (
                 "mode",
                 if source_edit_allowed {
                     "default"
@@ -265,7 +335,7 @@ impl AcpBackend {
                 args
             }
             Self::Devin => devin::acp_args(Some(model)),
-            Self::GeminiCli => gemini::acp_args(Some(model)),
+            Self::Antigravity => antigravity::acp_args(),
         }
     }
 
@@ -274,7 +344,7 @@ impl AcpBackend {
             Self::FactoryDroid => droid::droid_acp_args(Some(cwd)),
             Self::Devin => devin::acp_args(None),
             // `cwd` travels in `session/new` params; the CLI takes no `--cwd`.
-            Self::GeminiCli => gemini::acp_args(None),
+            Self::Antigravity => antigravity::acp_args(),
         }
     }
 
@@ -282,7 +352,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::api_key_envs(explicit_api_key),
             Self::Devin => Vec::new(),
-            Self::GeminiCli => gemini::api_key_envs(explicit_api_key),
+            Self::Antigravity => Vec::new(),
         }
     }
 
@@ -290,7 +360,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::set_cached_authenticated(authenticated),
             Self::Devin => devin::set_cached_authenticated(authenticated),
-            Self::GeminiCli => gemini::set_cached_authenticated(authenticated),
+            Self::Antigravity => antigravity::set_cached_authenticated(authenticated),
         }
     }
 
@@ -298,7 +368,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::is_credentialed_sync(),
             Self::Devin => devin::is_credentialed_sync(),
-            Self::GeminiCli => gemini::is_credentialed_sync(),
+            Self::Antigravity => antigravity::is_credentialed_sync(),
         }
     }
 
@@ -308,7 +378,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::probe_auth_status().await,
             Self::Devin => devin::probe_auth_status().await,
-            Self::GeminiCli => gemini::probe_auth_status().await,
+            Self::Antigravity => antigravity::probe_auth_status().await,
         }
     }
 
@@ -316,7 +386,7 @@ impl AcpBackend {
         match self {
             Self::FactoryDroid => droid::logout().await,
             Self::Devin => devin::logout().await,
-            Self::GeminiCli => gemini::logout().await,
+            Self::Antigravity => antigravity::logout().await,
         }
     }
 }
@@ -348,7 +418,7 @@ mod tests {
         for backend in [
             AcpBackend::FactoryDroid,
             AcpBackend::Devin,
-            AcpBackend::GeminiCli,
+            AcpBackend::Antigravity,
         ] {
             assert_eq!(
                 backend.display_name(),
@@ -376,11 +446,11 @@ mod tests {
             ("mode", "ask")
         );
         assert_eq!(
-            AcpBackend::GeminiCli.desired_permission_config(true),
+            AcpBackend::Antigravity.desired_permission_config(true),
             ("mode", "default")
         );
         assert_eq!(
-            AcpBackend::GeminiCli.desired_permission_config(false),
+            AcpBackend::Antigravity.desired_permission_config(false),
             ("mode", "plan")
         );
     }

@@ -764,26 +764,17 @@ async fn set_config_option_if_needed(
     }
 }
 
-async fn set_gemini_session_option(
+async fn set_strict_config_option(
     connection: &ConnectionTo<Agent>,
     session_id: &str,
-    key: &str,
-    value: &str,
+    config_id: &str,
+    desired_value: &str,
 ) -> Result<(), Error> {
-    let method = match key {
-        "modeId" => "session/set_mode",
-        "modelId" => "session/set_model",
-        _ => unreachable!("unsupported Gemini session option"),
-    };
-    let params = if key == "modeId" {
-        serde_json::json!({ "sessionId": session_id, "modeId": value })
-    } else {
-        serde_json::json!({ "sessionId": session_id, "modelId": value })
-    };
-    let msg = UntypedMessage::new(method, &params)
+    let params = set_config_option_params(session_id, config_id, desired_value);
+    let msg = UntypedMessage::new("session/set_config_option", &params)
         .map_err(|e| Error::new(ErrorCode::INTERNAL_ERROR, e.to_string()))?;
     with_timeout(
-        method,
+        "session/set_config_option",
         SESSION_OP_TIMEOUT,
         connection.send_request(msg).block_task(),
     )
@@ -800,12 +791,24 @@ async fn apply_session_config(
     setup: &DialectSessionSetup,
     backend: super::AcpBackend,
 ) -> Result<(), Error> {
-    // Gemini speaks `session/set_mode` + `session/set_model` (no configOptions).
-    if backend == super::AcpBackend::GeminiCli {
+    if backend == super::AcpBackend::Antigravity {
         let (_, desired_mode) = backend.desired_permission_config(source_edit_allowed);
-        set_gemini_session_option(connection, session_id, "modeId", desired_mode).await?;
-        if !model.trim().is_empty() {
-            set_gemini_session_option(connection, session_id, "modelId", model.trim()).await?;
+        if setup
+            .config_option("mode")
+            .and_then(|option| option.current_value.as_str())
+            != Some(desired_mode)
+        {
+            set_strict_config_option(connection, session_id, "mode", desired_mode).await?;
+        }
+        let trimmed = model.trim();
+        if !trimmed.is_empty()
+            && trimmed != "auto"
+            && setup
+                .config_option("model")
+                .and_then(|option| option.current_value.as_str())
+                != Some(trimmed)
+        {
+            set_strict_config_option(connection, session_id, "model", trimmed).await?;
         }
         return Ok(());
     }
@@ -851,14 +854,6 @@ where
     let binary = backend
         .resolve_binary()
         .ok_or_else(|| LlmError::ProviderError(backend.missing_binary_error().to_string()))?;
-    if backend == super::AcpBackend::GeminiCli
-        && !(cfg!(test) && std::env::var_os("GOSPEL_GEMINI_PATH").is_none())
-    {
-        super::gemini::check_gemini_version(&binary)
-            .await
-            .map_err(LlmError::ProviderError)?;
-    }
-
     let workspace_path = request.workspace.map(|w| w.workspace_path.clone());
     let source_edit_allowed = request
         .workspace
@@ -1501,5 +1496,141 @@ mod tests {
         result.expect("write_text_file failed");
         writer.join().expect("writer thread panicked");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "rewritten");
+    }
+
+    #[cfg(unix)]
+    fn write_fake_config_agent(dir: &Path, log_path: &Path, fail_config: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = dir.join(if fail_config {
+            "failing-agent.sh"
+        } else {
+            "recording-agent.sh"
+        });
+        let fail = if fail_config { "yes" } else { "no" };
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '__LOG__'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  if [ '__FAIL__' = 'yes' ] && printf '%s' "$line" | grep -q 'session/set_config_option'; then
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unknown mode"}}\n' "$id"
+  else
+    printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+  fi
+done
+"#
+        .replace("__LOG__", &log_path.to_string_lossy())
+        .replace("__FAIL__", fail);
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script_path
+    }
+
+    #[cfg(unix)]
+    fn antigravity_setup(mode: &str, model: &str) -> DialectSessionSetup {
+        DialectSessionSetup::parse(&json!({
+            "sessionId": "session-1",
+            "configOptions": [
+                {"id": "mode", "category": "mode", "currentValue": mode},
+                {"id": "model", "category": "model", "currentValue": model}
+            ]
+        }))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_apply_session_config_pins_plan_mode_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("requests.ndjson");
+        let script_path = write_fake_config_agent(dir.path(), &log_path, false);
+        let setup = antigravity_setup("default", "gemini-4-neon");
+
+        connect(
+            agent_config(&script_path, &[], &[]),
+            Arc::new(crate::acp::client::NoOpAcpHandler),
+            None,
+            move |connection| async move {
+                apply_session_config(
+                    &connection,
+                    "session-1",
+                    "gemini-4-carbon",
+                    None,
+                    false,
+                    &setup,
+                    crate::acp::AcpBackend::Antigravity,
+                )
+                .await
+            },
+        )
+        .await
+        .unwrap();
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let requests = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let config_writes = requests
+            .iter()
+            .filter(|request| {
+                request.get("method").and_then(Value::as_str) == Some("session/set_config_option")
+            })
+            .map(|request| {
+                (
+                    request
+                        .pointer("/params/configId")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string(),
+                    request
+                        .pointer("/params/value")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            config_writes,
+            vec![
+                ("mode".to_string(), "plan".to_string()),
+                ("model".to_string(), "gemini-4-carbon".to_string())
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_apply_session_config_aborts_when_mode_pin_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("requests.ndjson");
+        let script_path = write_fake_config_agent(dir.path(), &log_path, true);
+        let setup = antigravity_setup("default", "gemini-4-neon");
+
+        let result = connect(
+            agent_config(&script_path, &[], &[]),
+            Arc::new(crate::acp::client::NoOpAcpHandler),
+            None,
+            move |connection| async move {
+                apply_session_config(
+                    &connection,
+                    "session-1",
+                    "gemini-4-carbon",
+                    None,
+                    false,
+                    &setup,
+                    crate::acp::AcpBackend::Antigravity,
+                )
+                .await
+            },
+        )
+        .await;
+
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("Unknown mode"),
+            "expected mode pin failure, got {err}"
+        );
     }
 }

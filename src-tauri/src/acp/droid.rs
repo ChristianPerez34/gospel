@@ -14,14 +14,12 @@ use std::time::Duration;
 use agent_client_protocol::{Error, ErrorCode};
 use serde_json::json;
 
-use super::client::{
-    agent_config, connect, initialize_request, with_timeout, AcpSessionHandler, NoOpAcpHandler,
-};
+use super::client::{agent_config, connect, initialize_request, with_timeout, NoOpAcpHandler};
 use super::dialect::{
     extract_auth_challenge_from_text, extract_auth_challenge_from_value, DialectAuthStatus,
-    DialectSessionSetup, ExtractedAuthChallenge,
+    DialectSessionSetup,
 };
-use super::{probe_session_setup, resolve_cli_binary, untyped_request, AuthCache};
+use super::{probe_session_setup, resolve_cli_binary, untyped_request, AuthCache, AuthFlowHandler};
 use crate::models::{ModelInfo, ModelVariant};
 use crate::oauth::OauthChallenge;
 use rig::completion::Effort;
@@ -372,61 +370,6 @@ pub async fn probe_auth_status() -> bool {
     authenticated
 }
 
-struct AuthFlowHandler {
-    emitted: StdMutex<bool>,
-    on_challenge: Arc<dyn Fn(OauthChallenge) + Send + Sync>,
-}
-
-impl AuthFlowHandler {
-    fn maybe_emit(&self, challenge: ExtractedAuthChallenge) {
-        let mut emitted = self.emitted.lock().unwrap_or_else(|p| p.into_inner());
-        if *emitted {
-            return;
-        }
-        *emitted = true;
-        let payload = match challenge {
-            ExtractedAuthChallenge::DeviceCode {
-                verification_url,
-                user_code,
-            } => OauthChallenge::DeviceCode {
-                verification_url,
-                user_code,
-            },
-            ExtractedAuthChallenge::Browser { authorize_url } => OauthChallenge::Browser {
-                authorize_url,
-                browser_launched: true,
-            },
-        };
-        (self.on_challenge)(payload);
-    }
-
-    fn emit_fallback_if_needed(&self) {
-        let mut emitted = self.emitted.lock().unwrap_or_else(|p| p.into_inner());
-        if *emitted {
-            return;
-        }
-        *emitted = true;
-        (self.on_challenge)(OauthChallenge::Browser {
-            authorize_url: "https://app.factory.ai/device".to_string(),
-            browser_launched: true,
-        });
-    }
-}
-
-#[async_trait::async_trait]
-impl AcpSessionHandler for AuthFlowHandler {
-    async fn on_session_update(
-        &self,
-        notification: &agent_client_protocol::v1::schema::SessionNotification,
-    ) {
-        if let Ok(value) = serde_json::to_value(&notification.update) {
-            if let Some(challenge) = extract_auth_challenge_from_value(&value) {
-                self.maybe_emit(challenge);
-            }
-        }
-    }
-}
-
 pub async fn authenticate_device_pairing<F>(on_challenge: F) -> Result<(), String>
 where
     F: Fn(OauthChallenge) + Send + Sync + 'static,
@@ -437,10 +380,10 @@ where
     })?;
     check_droid_version(&binary).await?;
 
-    let handler = Arc::new(AuthFlowHandler {
-        emitted: StdMutex::new(false),
-        on_challenge: Arc::new(on_challenge),
-    });
+    let handler = Arc::new(AuthFlowHandler::new(
+        "https://app.factory.ai/device",
+        Arc::new(on_challenge),
+    ));
     let stderr_handler = Arc::clone(&handler);
     let stderr_cb: super::client::StderrLineCallback = Arc::new(move |line| {
         if let Some(challenge) = extract_auth_challenge_from_text(line) {
@@ -535,6 +478,7 @@ where
                         })
                         .unwrap_or(true);
                         if confirmed {
+                            handler.emit_fallback_if_needed();
                             Ok(true)
                         } else {
                             Err(Error::new(
