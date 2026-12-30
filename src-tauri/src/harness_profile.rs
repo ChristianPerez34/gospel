@@ -54,6 +54,11 @@ You are Gospel, an autonomous software engineering assistant working directly in
 ### Working Tree and Commit Hygiene
 - Maintain clean git working tree hygiene. Avoid leaving large swathes of modified files uncommitted across multiple turns.
 - Once a logical unit of work compiles, passes tests, and satisfies verification, inspect `git diff` and offer or make clean, well-described commits.
+
+### Taste and Design Decisions
+- While implementing, keep a running list of non-trivial taste and design decisions you encounter that were not explicitly specified in the user's prompt (e.g. UX/visual choices, API or data shapes, defaults, naming, error handling, edge-case behavior, scope boundaries, or architectural trade-offs).
+- Make sensible calls to maintain momentum, then end your final response with a concise **Taste & Design Decisions** section listing each decision: what you chose, the other options you considered, and a brief rationale, so the user can steer you in a different direction if needed.
+- Include this section only when you made at least one unspecified judgment call (skip it for pure Q&A or fully specified mechanical edits).
 "#;
 
 const BOUNTY_NETWORK_SYSTEM_PROMPT: &str = r#"
@@ -860,6 +865,10 @@ mod tests {
                     assert_eq!(preamble.contains("Use `source_edit`"), source_edit_expected);
                     assert_eq!(
                         preamble.contains("Autonomous Operating Mandate"),
+                        source_edit_expected
+                    );
+                    assert_eq!(
+                        preamble.contains("Taste and Design Decisions"),
                         source_edit_expected
                     );
                     if workspace_available && role == AgentRole::Main {
