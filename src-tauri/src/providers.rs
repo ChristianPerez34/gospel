@@ -115,7 +115,7 @@ pub enum ModelFetchKind {
     CustomOpenCodeGo,
     AcpFactoryDroid,
     AcpDevin,
-    AcpGeminiCli,
+    AcpAntigravity,
     StaticHardcoded,
 }
 
@@ -253,15 +253,15 @@ pub const CREDENTIALED_PROVIDERS: &[CredentialedProviderRegistration] = &[
         }),
     },
     CredentialedProviderRegistration {
-        id: crate::acp::gemini::GEMINI_CLI_PROVIDER_ID,
-        display_name: "Gemini CLI",
+        id: crate::acp::antigravity::ANTIGRAVITY_PROVIDER_ID,
+        display_name: "Antigravity",
         auth_kind: ProviderAuthKind::Oauth,
-        model_fetch: ModelFetchKind::AcpGeminiCli,
+        model_fetch: ModelFetchKind::AcpAntigravity,
         model_cache_scope: ModelCacheScope::Shared,
         oauth: Some(OauthProviderHooks {
-            auth_complete_event: "gemini-cli-auth-complete",
-            has_session: crate::acp::gemini::is_credentialed_sync,
-            delete_session: clear_gemini_cached_auth,
+            auth_complete_event: "antigravity-auth-complete",
+            has_session: crate::acp::antigravity::is_credentialed_sync,
+            delete_session: clear_antigravity_cached_auth,
         }),
     },
 ];
@@ -276,8 +276,8 @@ fn clear_devin_cached_auth() -> Result<(), KeychainError> {
     Ok(())
 }
 
-fn clear_gemini_cached_auth() -> Result<(), KeychainError> {
-    crate::acp::gemini::set_cached_authenticated(Some(false));
+fn clear_antigravity_cached_auth() -> Result<(), KeychainError> {
+    crate::acp::antigravity::set_cached_authenticated(Some(false));
     Ok(())
 }
 
@@ -436,7 +436,7 @@ mod tests {
                 "opencode_go",
                 "factory_droid",
                 "devin",
-                "gemini_cli"
+                "antigravity"
             ]
         );
     }
@@ -451,7 +451,7 @@ mod tests {
                 "grok",
                 "factory_droid",
                 "devin",
-                "gemini_cli"
+                "antigravity"
             ]
         );
         for id in oauth_provider_ids() {
@@ -461,7 +461,7 @@ mod tests {
         }
         assert!(is_acp_provider("factory_droid"));
         assert!(is_acp_provider("devin"));
-        assert!(is_acp_provider("gemini_cli"));
+        assert!(is_acp_provider("antigravity"));
         assert!(!is_acp_provider("chatgpt"));
     }
 
