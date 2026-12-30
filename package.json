@@ -1,7 +1,7 @@
 {
   "name": "gospel",
   "private": true,
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.4",
   "type": "module",
   "scripts": {
     "prepare": "sh scripts/install-hooks.sh",

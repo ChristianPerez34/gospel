@@ -6,12 +6,23 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] - Release candidate
+
+### Added
+
+- External agent sessions with Factory Droid, Devin, and Google Antigravity through the Agent Client Protocol.
+- A browser connector and quick access to recent sessions.
+- The main coding agent summarizes unspecified taste and design decisions, with considered alternatives, at the end of its response.
+
 ### Changed
 
+- The task overview can open while Gospel discovers command-line tools through your login shell.
 - Tasks and sessions unused for 7 days are automatically archived by default across workspaces (configurable in Settings under Storage & Retention).
 
 ### Fixed
 
+- Retry and Fork keep the displayed transcript and model history in sync.
+- Improved recovery of saved model preferences and unsaved MCP server settings.
 - Settings displays the running app version instead of a hard-coded version.
 - Restoring an archived session refreshes its activity timestamp so auto-archive does not immediately re-archive it.
 
@@ -62,6 +73,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - The alpha is available only for Apple Silicon Macs.
 - The DMG is ad-hoc signed and not notarized, so macOS will require the standard Gatekeeper override on first launch.
 
-[Unreleased]: https://github.com/ChristianPerez34/gospel/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/ChristianPerez34/gospel/compare/v0.1.0-alpha.4...HEAD
+[0.1.0-alpha.4]: https://github.com/ChristianPerez34/gospel/compare/v0.1.0-alpha.2...v0.1.0-alpha.4
 [0.1.0-alpha.2]: https://github.com/ChristianPerez34/gospel/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/ChristianPerez34/gospel/releases/tag/v0.1.0-alpha.1
