@@ -42,7 +42,7 @@ pub async fn start_provider_oauth(
         "grok" => start_grok(app).await,
         "factory_droid" => start_factory_droid(app).await,
         "devin" => start_devin(app).await,
-        "gemini_cli" => start_gemini(app).await,
+        "antigravity" => start_antigravity(app).await,
         other => Err(format!("Provider {} does not support OAuth", other)),
     }
 }
@@ -202,22 +202,22 @@ fn start_devin(
     })
 }
 
-fn start_gemini(
+fn start_antigravity(
     app: tauri::AppHandle,
 ) -> Pin<Box<dyn Future<Output = Result<OauthChallenge, String>> + Send>> {
     Box::pin(async move {
-        start_registered_oauth_flow(app, "gemini_cli", "Gemini CLI", move |on_prompt| {
-            if crate::acp::gemini::resolve_gemini_binary().is_none() {
+        start_registered_oauth_flow(app, "antigravity", "Antigravity", move |on_prompt| {
+            if crate::acp::antigravity::resolve_antigravity_binary().is_none() {
                 return Err(
-                    "Gemini CLI (`gemini`) was not found on PATH. Install with `npm install -g @google/gemini-cli` or set GOSPEL_GEMINI_PATH."
+                    "Antigravity CLI (`agy`) was not found on PATH. Install Antigravity CLI (https://antigravity.google/download) or set GOSPEL_ANTIGRAVITY_PATH."
                         .to_string(),
                 );
             }
             Ok(move || {
                 let on_prompt = Arc::clone(&on_prompt);
                 async move {
-                    crate::acp::gemini::authenticate_browser(move |challenge| {
-                        // Gemini CLI opens the real OAuth URL itself; forwarding the
+                    crate::acp::antigravity::authenticate_browser(move |challenge| {
+                        // Antigravity CLI opens the real OAuth URL itself; forwarding the
                         // challenge unchanged avoids opening a duplicate browser tab.
                         on_prompt(challenge);
                     })

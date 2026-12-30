@@ -32,10 +32,10 @@ export const oauthProviders: Record<string, OauthCopy> = {
     button: "Sign in with Devin",
     connecting: "Connecting to Devin...",
   },
-  gemini_cli: {
-    prompt: "Sign in with your Google account to use your Gemini subscription via Gemini CLI",
+  antigravity: {
+    prompt: "Sign in with your Google account to use your Gemini subscription via Antigravity CLI",
     button: "Sign in with Google",
-    connecting: "Connecting to Gemini CLI...",
+    connecting: "Connecting to Antigravity CLI...",
   },
 };
 
