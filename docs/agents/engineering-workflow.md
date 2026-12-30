@@ -31,6 +31,23 @@ preserve existing hooks. The doctor checks presence, not toolchain compatibility
    For slow runs, compare `Gate:` lines in commit and push logs across several runs and
    compare setup and build steps separately before changing the pipeline.
 
+## Working within resource limits
+
+- During Rust iteration, target the affected library tests, e.g.
+  `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib ipc_tests`.
+  Check that the expected tests ran. `--lib` excludes integration tests;
+  complete the required checks above before handoff.
+- Coordinate one Cargo build at a time per target directory, including hooks.
+  On a file-lock wait, check which command is running before starting another.
+  Batch filters by module and let one agent run the full gate for a shared revision.
+- Under memory pressure, prefix the command with `CARGO_BUILD_JOBS=1` to
+  serialize compilation. Expect longer builds. Check free space with
+  `bun run doctor` before starting another cold worktree build. Preserve
+  other worktrees' artifacts.
+- On provider quota or capacity errors, save the current revision, completed
+  checks and next action. Respect the provider's retry or reset time. Resume
+  from that point; avoid launching duplicate sessions while capacity is limited.
+
 ## Long campaigns only
 
 Define a promotion threshold and intended outcomes up front. At handoff, update

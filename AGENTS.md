@@ -4,7 +4,7 @@ This project uses [Bun](https://bun.sh/) as its package manager (`bun.lock` is p
 
 ## Working in this checkout
 
-At checkout or worktree changes, read the active tree's `AGENTS.md` and run `bun run doctor` (compares with local `origin/dev`). For gate selection, investigations, campaign handoffs, closure and `bun run worktrees:report`, see [engineering workflow](docs/agents/engineering-workflow.md).
+At checkout or worktree changes, read the active tree's `AGENTS.md` and run `bun run doctor` (compares with local `origin/dev`). For gate selection, resource limits, parallel builds, investigations, campaign handoffs, closure and `bun run worktrees:report`, see [engineering workflow](docs/agents/engineering-workflow.md).
 
 For independent review, apply [CODING_STANDARDS.md](CODING_STANDARDS.md). Before revisiting concurrency, persistence or recovery risks, check the [hotspot inventory](plans/harden-architecture/hotspot-inventory.md) and its linked decisions.
 
