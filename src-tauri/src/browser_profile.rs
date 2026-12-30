@@ -215,6 +215,7 @@ pub async fn ensure_running() -> Result<ProfileState, String> {
             return Ok(state);
         }
     }
+    crate::shell_environment::ready().await;
     let chrome = resolve_chrome()
         .ok_or_else(|| "no Chrome/Chromium found (set GOSPEL_BROWSER_CHROME)".to_string())?;
     let port = free_port().ok_or_else(|| "no free localhost port".to_string())?;
@@ -225,7 +226,7 @@ pub async fn ensure_running() -> Result<ProfileState, String> {
             dir.display()
         )
     })?;
-    let mut cmd = std::process::Command::new(chrome);
+    let mut cmd = crate::shell_environment::command(chrome);
     cmd.arg(format!("--user-data-dir={}", dir.display()))
         .arg(format!("--remote-debugging-port={port}"))
         .arg("--no-first-run")

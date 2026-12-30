@@ -1192,6 +1192,7 @@ pub async fn fork_acp_session(
     cwd: Option<&Path>,
 ) -> Option<String> {
     let backend = super::AcpBackend::for_provider(provider)?;
+    crate::shell_environment::ready().await;
     let binary = backend.resolve_binary()?;
     if backend.should_skip_real_binary_in_tests() {
         return None;

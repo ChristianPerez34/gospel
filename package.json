@@ -1,14 +1,14 @@
 {
   "name": "gospel",
   "private": true,
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "type": "module",
   "scripts": {
     "prepare": "sh scripts/install-hooks.sh",
     "doctor": "python3 scripts/environment.py",
     "worktrees:report": "python3 scripts/environment.py --worktrees",
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "bun scripts/build.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "version:sync": "python3 scripts/sync-version.py --dev",

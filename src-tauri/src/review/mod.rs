@@ -34,7 +34,6 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -2137,7 +2136,8 @@ async fn run_command_output(
     program: &str,
     args: &[&str],
 ) -> Result<CapturedOutput, CommandRunError> {
-    let mut command = Command::new(program);
+    crate::shell_environment::ready().await;
+    let mut command = crate::shell_environment::tokio_command(program);
     command.args(args).current_dir(workspace_path);
     let command_label = command_label(program, args);
 

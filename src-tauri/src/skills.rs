@@ -927,6 +927,7 @@ async fn execute_skill_script(
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
 
+    crate::shell_environment::ready().await;
     let mut verified_script = tempfile::Builder::new()
         .prefix("gospel-skill-")
         .suffix(&extension)
@@ -948,7 +949,7 @@ async fn execute_skill_script(
 
     let timeout_secs = timeout_seconds.unwrap_or(DEFAULT_SCRIPT_TIMEOUT);
 
-    let mut cmd = tokio::process::Command::new(interpreter_command);
+    let mut cmd = crate::shell_environment::tokio_command(interpreter_command);
     for arg in interpreter_args {
         cmd.arg(arg);
     }

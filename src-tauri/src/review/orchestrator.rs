@@ -664,7 +664,7 @@ fn git_range_resolves(workspace_path: &Path, range: &str) -> bool {
     !sides.is_empty()
         && sides.iter().all(|side| {
             !side.starts_with('-')
-                && std::process::Command::new("git")
+                && crate::shell_environment::command("git")
                     .current_dir(workspace_path)
                     .args(["rev-parse", "--verify", "--quiet"])
                     .arg(format!("{side}^{{commit}}"))
@@ -905,6 +905,7 @@ async fn try_branch_fallback_diff(workspace_path: &Path) -> Option<(String, Stri
 }
 
 async fn collect_scope(workspace_path: &Path, task: &str) -> Result<ScopedReview, String> {
+    crate::shell_environment::ready().await;
     let target = resolve_target_from_task(task, workspace_path);
     let mut warnings = Vec::new();
 

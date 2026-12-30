@@ -1,10 +1,70 @@
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use futures::channel::oneshot;
+use futures::future::Shared;
+use std::ffi::{OsStr, OsString};
+use std::sync::OnceLock;
 use tokio::process::Command;
 
+#[cfg(unix)]
+use {
+    futures::FutureExt,
+    std::os::unix::ffi::OsStringExt,
+    std::path::{Path, PathBuf},
+    std::time::Duration,
+};
+
+// The shell runs on its own thread so even synchronous tool lookups can wait
+// without depending on a free Tauri runtime worker. Never change global PATH
+// once other threads may be reading the environment.
+static LOGIN_PATH: OnceLock<Shared<oneshot::Receiver<Option<OsString>>>> = OnceLock::new();
+
+#[cfg(unix)]
 pub fn initialize() {
+    LOGIN_PATH.get_or_init(|| {
+        let (send, receive) = oneshot::channel();
+        if let Err(error) = std::thread::Builder::new().spawn(move || {
+            let _ = send.send(recover_path());
+        }) {
+            eprintln!("Warning: could not start shell PATH lookup: {error}");
+        }
+        receive.shared()
+    });
+}
+
+/// Await before the first PATH-dependent operation on an async worker.
+pub async fn ready() {
+    if let Some(path) = LOGIN_PATH.get().filter(|path| path.peek().is_none()) {
+        let _ = path.clone().await;
+    }
+}
+
+pub fn recovered_path() -> Option<&'static OsStr> {
+    let path = LOGIN_PATH.get()?;
+    if path.peek().is_none() {
+        futures::executor::block_on(ready());
+    }
+    path.peek()?.as_ref().ok()?.as_deref()
+}
+
+pub fn path() -> Option<OsString> {
+    recovered_path()
+        .map(OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+}
+
+pub fn command(program: impl AsRef<OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    if let Some(path) = recovered_path() {
+        command.env("PATH", path);
+    }
+    command
+}
+
+pub fn tokio_command(program: impl AsRef<OsStr>) -> Command {
+    Command::from(command(program))
+}
+
+#[cfg(unix)]
+fn recover_path() -> Option<OsString> {
     let default_shell = if cfg!(target_os = "macos") {
         "/bin/zsh"
     } else {
@@ -32,15 +92,14 @@ pub fn initialize() {
         .map_err(|error| error.to_string())
         .and_then(|runtime| runtime.block_on(read_path(command, Duration::from_secs(5))));
 
-    // The temporary runtime has been dropped; startup is still single-threaded.
-    match result {
-        Ok(path) => std::env::set_var("PATH", path),
-        Err(error) => {
+    result
+        .inspect_err(|error| {
             eprintln!("Warning: could not recover shell PATH; keeping inherited PATH: {error}")
-        }
-    }
+        })
+        .ok()
 }
 
+#[cfg(unix)]
 async fn read_path(command: Command, timeout: Duration) -> Result<OsString, String> {
     // Background jobs can keep pipes open even after the shell exits.
     let output = tokio::time::timeout(
@@ -74,7 +133,7 @@ async fn read_path(command: Command, timeout: Duration) -> Result<OsString, Stri
     Ok(OsString::from_vec(path.to_vec()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
@@ -82,16 +141,58 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::process::Command as StdCommand;
 
-    #[test]
+    #[tokio::test]
     #[cfg(target_os = "macos")]
-    fn startup_recovers_tools_from_login_and_interactive_shell_config() {
+    async fn startup_recovers_tools_from_login_and_interactive_shell_config() {
         if std::env::var_os("GOSPEL_PATH_TEST_CHILD").is_some() {
+            let inherited = std::env::var_os("PATH");
             initialize();
+            if std::env::var_os("SHELL").unwrap() == "/bin/false" {
+                ready().await;
+                assert_eq!(recovered_path(), None);
+                assert_eq!(path(), inherited);
+                assert!(command("sh")
+                    .args(["-c", "exit 0"])
+                    .status()
+                    .unwrap()
+                    .success());
+                return;
+            }
+            // An early probe must yield, and cancelling it must not cancel
+            // discovery for the next consumer. Only then let the shell return.
+            assert!(crate::acp::probe_auth_status("devin")
+                .now_or_never()
+                .is_none());
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            std::fs::write(home.join("continue"), "").unwrap();
+            ready().await;
+            let node = home.join("node bin/node");
+            assert_eq!(crate::mcp::resolve_executable("node"), Some(node.clone()));
+            assert_eq!(
+                crate::acp::resolve_cli_binary(
+                    "GOSPEL_PATH_TEST_OVERRIDE",
+                    "node",
+                    "node.exe",
+                    &[]
+                ),
+                Some(node.clone())
+            );
+            let config = crate::acp::client::agent_config(&node, &[], &[]);
+            assert_eq!(
+                OsStr::new(&config.environment()["PATH"]),
+                recovered_path().unwrap()
+            );
             for tool in ["bun", "node"] {
-                let output = StdCommand::new(tool).arg("--version").output().unwrap();
+                let output = command(tool).arg("--version").output().unwrap();
                 assert!(output.status.success());
                 assert_eq!(output.stdout, b"fixture-version\n");
             }
+            let mut env = tokio_command("/usr/bin/env").into_std();
+            assert_eq!(
+                env.arg("node").output().unwrap().stdout,
+                b"fixture-version\n"
+            );
+            assert_eq!(std::env::var_os("PATH"), inherited);
             return;
         }
 
@@ -105,33 +206,35 @@ mod tests {
             std::fs::write(
                 home.path().join(config),
                 format!(
-                    "export PATH=\"{}:$PATH\"\nprintf 'startup noise\\n'\n",
+                    "until [[ -f \"$HOME/continue\" ]]; do /bin/sleep 0.01; done\nexport PATH=\"{}:$PATH\"\nprintf 'startup noise\\n'\n",
                     bin.display()
                 ),
             )
             .unwrap();
         }
 
-        // A child process isolates PATH mutation from parallel tests.
-        let output = StdCommand::new(std::env::current_exe().unwrap())
+        // A child process isolates the one-time lookup from parallel tests.
+        let mut child = StdCommand::new(std::env::current_exe().unwrap());
+        child
             .args([
                 "--exact",
                 "shell_environment::tests::startup_recovers_tools_from_login_and_interactive_shell_config",
                 "--nocapture",
             ])
             .env("GOSPEL_PATH_TEST_CHILD", "1")
+            .env_remove("GOSPEL_PATH_TEST_OVERRIDE")
             .env("HOME", home.path())
             .env("ZDOTDIR", home.path())
-            .env("SHELL", "/bin/zsh")
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        for shell in ["/bin/zsh", "/bin/false"] {
+            let output = child.env("SHELL", shell).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[tokio::test]

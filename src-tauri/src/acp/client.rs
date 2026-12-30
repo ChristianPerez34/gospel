@@ -56,6 +56,11 @@ impl AcpSessionHandler for NoOpAcpHandler {}
 pub fn agent_config(binary: &Path, args: &[String], envs: &[(String, String)]) -> AcpAgentConfig {
     let mut config = AcpAgentConfig::new(binary);
     config = config.args(args.iter().cloned());
+    // The SDK accepts only UTF-8 environment values. Keep the inherited
+    // PATH if the shell's bytes cannot be represented without changes.
+    if let Some(path) = crate::shell_environment::recovered_path().and_then(|p| p.to_str()) {
+        config = config.env("PATH", path);
+    }
     for (key, value) in envs {
         config = config.env(key.clone(), value.clone());
     }

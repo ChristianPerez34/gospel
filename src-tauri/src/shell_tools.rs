@@ -1592,7 +1592,8 @@ impl CommandExecutor {
             )));
         }
 
-        let mut command = tokio::process::Command::new(program);
+        crate::shell_environment::ready().await;
+        let mut command = crate::shell_environment::tokio_command(program);
         if executable_name(program).eq_ignore_ascii_case("git") {
             // Keep ReadOnly git commands from running repo-configured core.fsmonitor
             // hooks or pagers. Global -c/--no-pager flags precede subcommand args;
