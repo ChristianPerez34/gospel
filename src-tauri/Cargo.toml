@@ -14,7 +14,10 @@ default-run = "gospel"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "gospel_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+
+# Keep file/line backtraces without duplicating full symbols in the test binaries.
+[profile.test.package.gospel]
+debug = "line-tables-only"
 
 [features]
 default = []
