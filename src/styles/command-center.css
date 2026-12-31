@@ -1713,3 +1713,36 @@
     min-width: 0;
   }
 }
+
+.task-navigation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 4px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.task-navigation button {
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+.task-navigation button:hover {
+  background: var(--surface-selected);
+  color: var(--text-primary);
+}
+.task-navigation .next-decision {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-inline-start: auto;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.next-decision span {
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
+}

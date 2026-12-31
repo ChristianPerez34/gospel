@@ -12,7 +12,7 @@ import { useWorkspaceGitContext } from "../hooks/useWorkspaceGitContext";
 import { useWorkspaces } from "../hooks/useWorkspaces";
 import { formatCount, normalizeSingleLineText } from "../lib/format";
 import { noModelCopy } from "../modelAvailabilityCopy";
-import { deriveSessionActivity, nextSessionNeedingYou } from "../sessionActivity";
+import { ACTIVITY_LABELS, deriveSessionActivity, nextSessionNeedingYou } from "../sessionActivity";
 import {
   type ApprovalDecision,
   type ArchivePolicy,
@@ -251,7 +251,7 @@ function AppShellContent() {
   const [taskCreationError, setTaskCreationError] = useState<string | null>(null);
   const creatingTaskRef = useRef(false);
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false);
-  const [taskRailCollapsed, setTaskRailCollapsed] = useState(() => window.innerWidth < 1000);
+  const [taskRailCollapsed, setTaskRailCollapsed] = useState(true);
   const [compactLayout, setCompactLayout] = useState(() => window.innerWidth < 1000);
   const [workspaceSwitcherOpen, setWorkspaceSwitcherOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -272,7 +272,7 @@ function AppShellContent() {
     const media = window.matchMedia("(max-width: 999px)");
     const update = () => {
       setCompactLayout(media.matches);
-      setTaskRailCollapsed(media.matches);
+      if (media.matches) setTaskRailCollapsed(true);
     };
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
@@ -656,16 +656,13 @@ function AppShellContent() {
     unreadSessionIds: session.unreadSessionIds,
     runStartedAtBySession: session.runStartedAtBySession,
   });
-  const needsYouCount = allSessions.filter((item) => activityBySession[item.id]?.needsYou).length;
-  const nextNeedsYouCandidate = nextSessionNeedingYou(
-    railOrderRef.current,
+  const decisions = allSessions.filter((item) => activityBySession[item.id]?.needsYou);
+  const needsYouCount = decisions.length;
+  const nextNeedsYouSession = nextSessionNeedingYou(
+    decisions,
     activityBySession,
     session.activeSessionId
   );
-  // The reported order lags a commit behind; drop a session that left the list
-  // and hand the jump the current session object, not the stale copy.
-  const nextNeedsYouSession =
-    allSessions.find((item) => item.id === nextNeedsYouCandidate?.id) ?? null;
 
   const handleSwitchWorkspace = useCallback(
     (ws: Workspace) => {
@@ -1235,6 +1232,24 @@ function AppShellContent() {
           aria-hidden={surfaceTrapOpen ? "true" : undefined}
         >
           <div className="task-detail">
+            {!overviewOpen && session.activeSessionId && (
+              <nav className="task-navigation" aria-label="Task navigation">
+                <button type="button" onClick={openOverview}>
+                  ← Command Center
+                </button>
+                {nextNeedsYouSession && (
+                  <button
+                    type="button"
+                    className="next-decision"
+                    onClick={() => selectTask(nextNeedsYouSession)}
+                  >
+                    Next decision ·{" "}
+                    {ACTIVITY_LABELS[activityBySession[nextNeedsYouSession.id].state]}
+                    <span>{nextNeedsYouSession.title || "Untitled"}</span> →
+                  </button>
+                )}
+              </nav>
+            )}
             {overviewOpen ? (
               <CommandCenter
                 sessions={allSessions}

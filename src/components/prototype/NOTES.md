@@ -121,3 +121,7 @@
 1. Start Gospel dev server: `bun run dev`
 2. Open settings via the **Settings** gear in the Top Bar — Variant D (Studio Harness) is the shipped surface.
 3. Toggle the navigation rail with `[` and the Agent Inspector with `]` or `⌘J`.
+
+## Navigation — Command Center with next decision
+
+Start with the task rail closed. Keep it available on demand for task management. Command Center, the conversation shortcut and the keyboard jump prioritize approvals, unresolved failures and unread replies in that order.
