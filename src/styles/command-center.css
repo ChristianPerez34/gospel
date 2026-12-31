@@ -543,7 +543,7 @@
   font-weight: 750;
   white-space: nowrap;
   transition:
-    transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    scale 150ms cubic-bezier(0.23, 1, 0.32, 1),
     background-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
@@ -1172,7 +1172,6 @@
 }
 
 .topbar-autonomy-badge:active:not(:disabled),
-.command-primary:active:not(:disabled),
 .topbar-session-title:active {
   transform: scale(0.98);
 }
@@ -1188,6 +1187,16 @@
   transform: scale(0.99);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .command-primary:active {
+    scale: none;
+  }
+  .inset-topbar button:active:not(:disabled),
+  .running-card:active {
+    transform: none;
+  }
+}
+
 @media (pointer: coarse) {
   .command-search input,
   .command-workspace-filter select,
@@ -1196,8 +1205,14 @@
   }
 
   .command-search input,
-  .command-workspace-filter select {
-    min-height: 36px;
+  .command-workspace-filter select,
+  .command-center-pulse > button,
+  .command-filters button,
+  .command-primary,
+  .inset-topbar button,
+  .topbar-title-input {
+    min-height: 44px;
+    min-width: 44px;
   }
 }
 
@@ -1227,7 +1242,7 @@
     display: none;
   }
   .topbar-workspace-control {
-    width: 120px;
+    flex: 0 0 120px;
     max-width: 120px;
     justify-content: space-between;
   }
@@ -1243,7 +1258,18 @@
   }
 }
 
-@media (max-width: 599px) {
+@media (max-width: 719px) {
+  .inset-topbar {
+    flex-direction: column;
+    flex-shrink: 0;
+    align-items: stretch;
+    height: auto;
+    gap: 4px;
+    padding-bottom: 4px;
+  }
+  .inset-topbar-left {
+    flex: none;
+  }
   .topbar-global-status {
     display: none;
   }
@@ -1262,6 +1288,9 @@
   .topbar-status-label {
     display: none;
   }
+}
+
+@media (max-width: 599px) {
   .command-center {
     padding: 20px max(16px, env(safe-area-inset-right, 0px))
       calc(80px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
@@ -1280,7 +1309,17 @@
     padding: 6px 9px;
     font-size: 11px;
   }
+  /* Keep the same rows when empty-state labels become live counts. */
+  .command-center-pulse {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    /* Reserve wrapped status lines without clipping enlarged text. */
+    grid-template-rows: minmax(2lh, auto) auto;
+    gap: 6px 10px;
+  }
   .command-center-pulse > button {
+    grid-column: 1 / -1;
+    justify-self: start;
     margin-inline-start: 0;
   }
   .command-filters {
@@ -1362,9 +1401,21 @@
   padding: 6px 8px;
   border-radius: 6px;
 }
-.task-navigation button:hover {
+@media (hover: hover) and (pointer: fine) {
+  .task-navigation button:hover {
+    background: var(--surface-selected);
+    color: var(--text-primary);
+  }
+}
+.task-navigation button:active,
+.task-navigation button:focus-visible {
   background: var(--surface-selected);
   color: var(--text-primary);
+}
+@media (pointer: coarse) {
+  .task-navigation button {
+    min-height: 44px;
+  }
 }
 .task-navigation .next-decision {
   display: flex;
