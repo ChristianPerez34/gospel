@@ -48,8 +48,7 @@ export function readSessionShortcut(
 }
 
 interface UseSessionShortcutsOptions {
-  /** Sessions in the order the task rail shows them, read at keypress time so
-   * digits and stepping follow the rail's live (filtered) order. */
+  /** Full Command Center order at keypress time, independent of local filters. */
   getOrder: () => Session[];
   activity: SessionActivityMap;
   activeSessionId: string | null;
@@ -60,7 +59,7 @@ interface UseSessionShortcutsOptions {
 }
 
 /**
- * Global session switching: Cmd/Ctrl+1-9 opens the Nth session in rail order,
+ * Global session switching: Cmd/Ctrl+1-9 opens the Nth session in task order,
  * Cmd/Ctrl+Shift+] and [ step through sessions, Cmd/Ctrl+J opens the next
  * session that needs you, and Cmd/Ctrl+N starts a new session.
  */

@@ -26,6 +26,7 @@
 }
 
 .gospel-mark {
+  position: relative;
   display: grid;
   place-items: center;
   width: 24px;
@@ -73,7 +74,6 @@
   flex-shrink: 0;
 }
 
-.topbar-scope,
 .topbar-workspace-control {
   display: inline-flex;
   align-items: center;
@@ -143,12 +143,6 @@
   text-transform: uppercase;
 }
 
-.topbar-scope {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.topbar-scope svg,
 .topbar-workspace-control svg {
   flex-shrink: 0;
   color: var(--text-muted);
@@ -257,7 +251,7 @@
   min-width: 72px;
 }
 
-.task-rail-toggle-count {
+.command-center-count {
   position: absolute;
   top: -2px;
   right: -2px;
@@ -277,248 +271,10 @@
   pointer-events: none;
 }
 
-/* ── Shared Task Rail Internals (Borderless, Tonal Surfaces) ─────────── */
-
-.task-rail {
-  border: 0;
-  background: var(--surface-sunken);
-}
-
-.task-rail-home {
-  padding: 0;
-}
-
-.task-rail-home button {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 34px;
-  width: 100%;
-  padding: 6px 10px;
-  border-radius: 2px;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.task-rail-home button[aria-current="page"],
 .command-filters button[aria-pressed="true"] {
   background: var(--accent-action);
   color: var(--text-inverse);
 }
-
-.task-rail-home-count {
-  margin-left: auto;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
-}
-
-.task-rail-head {
-  border: 0;
-  gap: 6px;
-  padding: 6px 12px 10px;
-}
-
-.task-rail-search-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-inline: 10px;
-  border: 0;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--surface-overlay) 48%, transparent);
-  color: var(--text-muted);
-  transition: background-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-.task-rail-search-row:focus-within {
-  background: color-mix(in srgb, var(--surface-overlay) 78%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-action) 55%, transparent);
-}
-
-.task-rail-search {
-  min-height: 32px;
-  font-size: 12px;
-}
-
-.task-rail-new {
-  min-height: 32px;
-  justify-content: start;
-  gap: 7px;
-  padding: 5px 10px;
-  border: 0;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--accent-action) 16%, var(--surface-overlay));
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.task-rail-new kbd {
-  margin-left: auto;
-  font-family: var(--font-body);
-  font-size: 10px;
-  font-weight: 400;
-  color: var(--text-muted);
-  opacity: 0.85;
-}
-
-.task-rail-group {
-  margin-bottom: 6px;
-}
-
-.task-rail-group-head {
-  font-size: 11px;
-  letter-spacing: 0.01em;
-  font-weight: 500;
-  text-transform: none;
-  padding: 12px 20px 5px;
-  color: var(--text-muted);
-}
-
-.task-rail-group-count {
-  color: var(--text-muted);
-  font-size: 10px;
-  font-family: var(--font-body);
-  font-variant-numeric: tabular-nums;
-}
-
-.task-rail-list {
-  padding-top: 2px;
-}
-
-.task-rail-row {
-  margin-inline: 10px;
-  width: calc(100% - 20px);
-  min-height: 40px;
-  border: 0;
-  border-radius: 2px;
-  gap: 9px;
-  padding: 12px 10px;
-}
-
-.task-rail-row.is-active {
-  background: var(--surface-selected);
-  box-shadow: inset 3px 0 var(--accent-action);
-}
-
-.task-rail-title {
-  font-size: 13px;
-  font-weight: 450;
-}
-
-.task-rail-row.is-active .task-rail-title {
-  font-weight: 500;
-}
-
-.task-rail-meta {
-  font-family: var(--font-body);
-  font-size: 11px;
-  gap: 5px;
-}
-
-.task-rail-dot {
-  width: 6px;
-  height: 6px;
-  margin-top: 0.38rem;
-}
-
-.task-rail-dot.is-inline {
-  margin-top: 0;
-  width: 5px;
-  height: 5px;
-}
-
-.task-rail-preview {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.task-rail-empty {
-  padding: 24px 20px;
-  text-align: left;
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.task-rail-footer {
-  padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px))
-    max(12px, env(safe-area-inset-left, 0px));
-  border-top: 0;
-}
-
-.task-rail-workspace-control {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 42px;
-  width: 100%;
-  padding: 6px 10px;
-  border: 0;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--surface-overlay) 45%, transparent);
-  font-size: 12px;
-  font-weight: 500;
-  text-align: left;
-  color: var(--text-primary);
-  transition:
-    transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
-    background-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-.task-rail-workspace-control:active {
-  transform: scale(0.98);
-}
-
-.task-rail-workspace-control > span {
-  flex: 1;
-  min-width: 0;
-}
-
-.task-rail-workspace-control svg {
-  flex-shrink: 0;
-  color: var(--text-muted);
-}
-
-.task-rail-workspace-name {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.task-rail-workspace-path {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 400;
-  margin-top: 1px;
-}
-
-.task-rail-history {
-  justify-content: start;
-  width: 100%;
-  min-height: 34px;
-  padding: 6px 10px;
-  border: 0;
-  border-radius: 7px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.task-rail-scrim {
-  display: none;
-}
-
-/* Canon: the task rail and workspace meet at a single rule. */
 
 .app-shell {
   background: var(--surface-sunken);
@@ -548,55 +304,6 @@
   justify-content: flex-end;
 }
 
-:where(.inset-brand-slot.is-rail-open) .gospel-brand-text {
-  display: none;
-}
-
-@media (min-width: 1000px) {
-  .app-shell {
-    display: grid;
-    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
-    grid-template-rows: 46px minmax(0, 1fr);
-  }
-
-  .app-shell[data-rail-collapsed="true"] {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .app-shell > .app-layout {
-    display: contents;
-  }
-
-  .app-shell .task-rail {
-    grid-column: 1;
-    grid-row: 1 / -1;
-    width: var(--sidebar-width);
-    padding-top: 4px;
-    background: var(--surface-sunken);
-    border-inline-end: 1px solid var(--surface-line);
-  }
-
-  .app-shell .inset-topbar {
-    grid-column: 2;
-    grid-row: 1;
-  }
-
-  .app-shell[data-rail-collapsed="true"] .inset-topbar {
-    grid-column: 1;
-  }
-
-  .app-shell .app-workspace {
-    grid-column: 2;
-    grid-row: 2;
-    width: auto;
-    background: var(--surface-base);
-  }
-
-  .app-shell[data-rail-collapsed="true"] .app-workspace {
-    grid-column: 1;
-  }
-}
-
 .inset-cmd-trigger {
   display: inline-flex;
   align-items: center;
@@ -621,56 +328,6 @@
   font-family: var(--font-mono);
   font-size: 10px;
   opacity: 0.7;
-}
-
-.rail-a-brand-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px 6px;
-}
-
-.rail-a-brand-mark {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding-left: 4px;
-  color: var(--text-primary);
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.35px;
-}
-
-.rail-a-brand-title {
-  font: 850 24px / 1.2 var(--font-body);
-  letter-spacing: -0.07em;
-}
-
-.task-rail-new.is-header-cta {
-  min-height: 28px;
-  padding: 4px 9px;
-  font-size: 13px;
-  border-radius: 2px;
-  gap: 5px;
-}
-
-.task-rail-new.is-header-cta kbd {
-  margin-left: 3px;
-}
-
-.task-rail-workspace {
-  margin-bottom: 8px;
-}
-
-.task-rail-workspace-label {
-  display: block;
-  padding: 2px 8px 5px;
-  color: var(--accent-structure);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.13em;
-  font-weight: 500;
 }
 
 /* ── Composer & Command Center (Cleaned of Redundant Wireframe Borders) ── */
@@ -854,8 +511,7 @@
   padding-block: 18px;
 }
 
-.command-center-eyebrow,
-.task-rail-group-name {
+.command-center-eyebrow {
   color: var(--accent-structure);
 }
 
@@ -1088,8 +744,7 @@
 .command-center-eyebrow,
 .command-filters button,
 .command-task-project,
-.task-status,
-.task-rail-group-name {
+.task-status {
   font: 600 12px var(--font-mono);
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -1104,7 +759,6 @@
   color: var(--text-muted);
 }
 
-.task-rail-home button[aria-current="page"] .task-rail-home-count,
 .command-filters button[aria-pressed="true"] span {
   color: inherit;
 }
@@ -1479,8 +1133,7 @@
   .shell-icon-button:hover,
   .topbar-session-title:hover,
   .topbar-workspace-control:hover,
-  .inset-cmd-trigger:hover,
-  .task-rail-workspace-control:hover {
+  .inset-cmd-trigger:hover {
     background: var(--surface-overlay);
     color: var(--text-primary);
   }
@@ -1490,8 +1143,7 @@
   }
 
   .command-task-row:hover,
-  .command-filters button:not([aria-pressed="true"]):hover,
-  .task-rail-home button:not([aria-current="page"]):hover {
+  .command-filters button:not([aria-pressed="true"]):hover {
     background: var(--surface-selected);
   }
 
@@ -1521,14 +1173,11 @@
 
 .topbar-autonomy-badge:active:not(:disabled),
 .command-primary:active:not(:disabled),
-.topbar-session-title:active,
-.task-rail-workspace-control:active {
+.topbar-session-title:active {
   transform: scale(0.98);
 }
 
 .command-task-row:active,
-.task-rail-row:active,
-.task-rail-home button:not([aria-current="page"]):active,
 .command-filters button:not([aria-pressed="true"]):active,
 .live-task-item:active {
   background: var(--surface-overlay);
@@ -1540,7 +1189,6 @@
 }
 
 @media (pointer: coarse) {
-  .task-rail-search,
   .command-search input,
   .command-workspace-filter select,
   .topbar-title-input {
@@ -1587,18 +1235,8 @@
     flex: 1;
     text-align: start;
   }
-  .topbar-scope {
-    max-width: 140px;
-  }
   .topbar-git-context {
     max-width: 130px;
-  }
-  .task-rail-scrim {
-    display: block;
-    position: absolute;
-    inset: 0;
-    z-index: calc(var(--z-drawers) - 1);
-    background: var(--scrim);
   }
   .command-center-pulse {
     gap: 15px;
@@ -1611,9 +1249,6 @@
   }
   .topbar-workspace-text {
     max-width: 90px;
-  }
-  .topbar-scope {
-    max-width: 106px;
   }
   .topbar-git-context {
     display: none;

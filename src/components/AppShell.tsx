@@ -12,7 +12,13 @@ import { useWorkspaceGitContext } from "../hooks/useWorkspaceGitContext";
 import { useWorkspaces } from "../hooks/useWorkspaces";
 import { formatCount, normalizeSingleLineText } from "../lib/format";
 import { noModelCopy } from "../modelAvailabilityCopy";
-import { ACTIVITY_LABELS, deriveSessionActivity, nextSessionNeedingYou } from "../sessionActivity";
+import {
+  ACTIVITY_LABELS,
+  buildRailLayout,
+  deriveSessionActivity,
+  nextSessionNeedingYou,
+  railOrder,
+} from "../sessionActivity";
 import {
   type ApprovalDecision,
   type ArchivePolicy,
@@ -30,13 +36,11 @@ import { NewTaskForm } from "./NewTaskForm";
 import { SessionDrawer } from "./SessionDrawer";
 import { SettingsModal } from "./SettingsModal";
 import { SkillOptPanel } from "./SkillOptPanel";
-import { TaskRail } from "./TaskRail";
 import { ToastContainer, useToasts } from "./Toast";
 import { TopBar } from "./TopBar";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 type SettingsTab = "general" | "models" | "data";
-type TrappedSurface = "sessions" | null;
 
 function isSkillOptPanelRequest(): boolean {
   return new URLSearchParams(window.location.search).get("panel") === "skill-opt";
@@ -251,38 +255,17 @@ function AppShellContent() {
   const [taskCreationError, setTaskCreationError] = useState<string | null>(null);
   const creatingTaskRef = useRef(false);
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false);
-  const [taskRailCollapsed, setTaskRailCollapsed] = useState(true);
-  const [compactLayout, setCompactLayout] = useState(() => window.innerWidth < 1000);
   const [workspaceSwitcherOpen, setWorkspaceSwitcherOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("models");
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [skillOptOpen, setSkillOptOpen] = useState(isSkillOptPanelRequest);
   const [findingsOpen, setFindingsOpen] = useState(false);
-  const sessionToggleRef = useRef<HTMLButtonElement>(null);
-  // The task rail reports its displayed order here so session shortcuts and
-  // the palette's needs-you jump target exactly what the user sees.
-  const railOrderRef = useRef<Session[]>([]);
+  const historyButtonRef = useRef<HTMLButtonElement>(null);
   const commandPaletteRestoreRef = useRef<HTMLElement | null>(null);
   const commandPaletteOpenRef = useRef(false);
   const chatColumnRef = useRef<HTMLDivElement>(null);
   const { themePreference, resolvedTheme, setThemePreference } = useThemePreference();
-
-  useEffect(() => {
-    const media = window.matchMedia("(max-width: 999px)");
-    const update = () => {
-      setCompactLayout(media.matches);
-      if (media.matches) setTaskRailCollapsed(true);
-    };
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
-  const closeTaskRail = useCallback(() => {
-    setTaskRailCollapsed(true);
-    sessionToggleRef.current?.focus();
-  }, []);
-
-  const trappedSurface: TrappedSurface = sessionDrawerOpen ? "sessions" : null;
 
   const openSettings = useCallback((tab: SettingsTab = "models") => {
     if (creatingTaskRef.current) return;
@@ -416,21 +399,18 @@ function AppShellContent() {
   const selectTask = (target: Session) => {
     if (creatingTaskRef.current || archiveBatchInFlightRef.current) return;
     setOverviewOpen(false);
-    if (window.innerWidth < 1000) setTaskRailCollapsed(true);
     void session.handleSessionSelect(target);
   };
   const newTask = () => {
     if (creatingTaskRef.current) return;
     setTaskCreationError(null);
     setOverviewOpen(false);
-    if (window.innerWidth < 1000) setTaskRailCollapsed(true);
     session.handleNewSession();
   };
   const openOverview = () => {
     if (creatingTaskRef.current) return;
     session.handleNewSession();
     setOverviewOpen(true);
-    if (window.innerWidth < 1000) setTaskRailCollapsed(true);
   };
   const liveTurns = {
     ...session.liveTurnsBySession,
@@ -1019,14 +999,13 @@ function AppShellContent() {
     selectedModel?.model ||
     "No model";
   const noModels = noModelCopy(availabilitySnapshot);
-  const surfaceTrapOpen = trappedSurface !== null || (compactLayout && !taskRailCollapsed);
   const modalSurfaceOpen = commandPaletteOpen || settingsOpen || workspaceSwitcherOpen;
 
   useSessionShortcuts({
-    getOrder: () => railOrderRef.current,
+    getOrder: () => railOrder(buildRailLayout(allSessions, activityBySession)),
     activity: activityBySession,
     activeSessionId: overviewOpen ? null : session.activeSessionId,
-    paused: modalSurfaceOpen || surfaceTrapOpen || skillOptOpen || creatingTask,
+    paused: modalSurfaceOpen || sessionDrawerOpen || skillOptOpen || creatingTask,
     onSelect: selectTask,
     onNewSession: newTask,
   });
@@ -1080,10 +1059,6 @@ function AppShellContent() {
     setSessionDrawerOpen((open) => !open);
   }, []);
 
-  const toggleTaskRail = useCallback(() => {
-    setTaskRailCollapsed((collapsed) => !collapsed);
-  }, []);
-
   const openHistoryDrawer = useCallback(() => {
     if (creatingTaskRef.current) return;
     setShowArchivedSessions(true);
@@ -1093,11 +1068,11 @@ function AppShellContent() {
   useEffect(() => {
     const target = chatColumnRef.current as (HTMLDivElement & { inert?: boolean }) | null;
     if (!target) return;
-    target.inert = surfaceTrapOpen;
+    target.inert = sessionDrawerOpen;
     return () => {
       target.inert = false;
     };
-  }, [surfaceTrapOpen]);
+  }, [sessionDrawerOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = resolvedTheme;
@@ -1149,7 +1124,6 @@ function AppShellContent() {
       data-theme={resolvedTheme}
       data-theme-preference={themePreference}
       data-view={overviewOpen ? "overview" : "conversation"}
-      data-rail-collapsed={taskRailCollapsed ? "true" : "false"}
     >
       <TopBar
         workspace={activeWorkspace ?? { id: "", name: "No workspace", path: "", sessionCount: 0 }}
@@ -1163,73 +1137,24 @@ function AppShellContent() {
         onToggleAutonomy={() => setAutonomyMode(autonomyMode === "auto" ? "ask" : "auto")}
         allowedRuleCount={autonomyPolicy.allowed_patterns.length}
         runningTaskCount={session.streamingSessionIds.length}
-        showWorkspaceSwitch={taskRailCollapsed}
         needsYouCount={needsYouCount}
         onWorkspaceSwitch={() => {
           if (creatingTaskRef.current) return;
           setWorkspaceSwitcherOpen(true);
         }}
-        onToggleSessions={toggleTaskRail}
+        onOpenHistory={openHistoryDrawer}
         onOpenSettings={openSettings}
-        sessionsOpen={!taskRailCollapsed}
-        sessionToggleRef={sessionToggleRef}
+        historyButtonRef={historyButtonRef}
         overviewOpen={overviewOpen}
         onOpenOverview={openOverview}
         taskSetupOpen={!overviewOpen && !session.activeSessionId}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
       />
-      <div
-        className="app-layout"
-        data-session-drawer-open={sessionDrawerOpen ? "true" : "false"}
-        data-task-rail-collapsed={taskRailCollapsed ? "true" : "false"}
-      >
-        <TaskRail
-          // Remount on collapse so a hidden rail keeps no stale search or
-          // pointer-held layout; shortcuts then follow the full order.
-          key={taskRailCollapsed ? "collapsed" : "open"}
-          sessions={allSessions}
-          activeSessionId={session.activeSessionId}
-          activityBySession={activityBySession}
-          workspaces={workspaces}
-          workspaceNames={workspaceNames}
-          activeWorkspaceId={activeWorkspace?.id}
-          onSelect={selectTask}
-          onPrefetchSession={session.prefetchSession}
-          onNewTask={newTask}
-          onWorkspaceSwitch={() => {
-            if (creatingTaskRef.current) return;
-            setWorkspaceSwitcherOpen(true);
-          }}
-          onOpenOverview={openOverview}
-          overviewOpen={overviewOpen}
-          liveTurnsBySession={liveTurns}
-          trapFocus={
-            compactLayout &&
-            !taskRailCollapsed &&
-            !modalSurfaceOpen &&
-            !sessionDrawerOpen &&
-            !skillOptOpen
-          }
-          onClose={closeTaskRail}
-          onOpenHistory={openHistoryDrawer}
-          onDisplayedOrderChange={(order) => {
-            railOrderRef.current = order;
-          }}
-          collapsed={taskRailCollapsed}
-        />
-        {!taskRailCollapsed && (
-          <button
-            type="button"
-            tabIndex={-1}
-            className="task-rail-scrim"
-            aria-label="Close task navigation"
-            onClick={closeTaskRail}
-          />
-        )}
+      <div className="app-layout" data-session-drawer-open={sessionDrawerOpen ? "true" : "false"}>
         <div
           className="app-workspace"
           ref={chatColumnRef}
-          aria-hidden={surfaceTrapOpen ? "true" : undefined}
+          aria-hidden={sessionDrawerOpen ? "true" : undefined}
         >
           <div className="task-detail">
             {!overviewOpen && session.activeSessionId && (
@@ -1375,8 +1300,8 @@ function AppShellContent() {
         }}
         onClose={closeSessionDrawer}
         open={sessionDrawerOpen}
-        triggerRef={sessionToggleRef}
-        trapPaused={modalSurfaceOpen || trappedSurface !== "sessions"}
+        triggerRef={historyButtonRef}
+        trapPaused={modalSurfaceOpen || !sessionDrawerOpen}
       />
       {workspaceSwitcherOpen && (
         <WorkspaceSwitcher

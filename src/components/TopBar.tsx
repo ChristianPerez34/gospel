@@ -3,9 +3,8 @@ import {
   ChevronRight,
   Cpu,
   Folder,
+  History,
   Layers,
-  LayoutDashboard,
-  PanelLeft,
   Settings2,
   Shield,
   Sparkles,
@@ -30,16 +29,14 @@ interface TopBarProps {
   allowedRuleCount?: number;
   onWorkspaceSwitch: () => void;
   onSessionTitleChange: (title: string) => void;
-  onToggleSessions: () => void;
+  onOpenHistory: () => void;
   onOpenSettings: () => void;
-  sessionsOpen: boolean;
   needsYouCount?: number;
-  sessionToggleRef?: RefObject<HTMLButtonElement>;
+  historyButtonRef?: RefObject<HTMLButtonElement>;
   overviewOpen?: boolean;
   taskSetupOpen?: boolean;
   onOpenOverview?: () => void;
   runningTaskCount?: number;
-  showWorkspaceSwitch?: boolean;
   onOpenCommandPalette?: () => void;
 }
 
@@ -118,14 +115,10 @@ function SessionTitleControl({
 }
 
 function WorkspaceScopeControl({
-  showWorkspaceSwitch,
-  overviewOpen,
   workspace,
   workspaceLoading = false,
   onWorkspaceSwitch,
 }: {
-  showWorkspaceSwitch: boolean;
-  overviewOpen: boolean;
   workspace: Workspace;
   workspaceLoading?: boolean;
   onWorkspaceSwitch: () => void;
@@ -134,41 +127,23 @@ function WorkspaceScopeControl({
     workspaceLoading && !workspace.id
       ? "Loading…"
       : normalizeSingleLineText(workspace.name) || "No workspace";
-  if (showWorkspaceSwitch) {
-    return (
-      <button
-        type="button"
-        className="topbar-workspace-control"
-        onClick={onWorkspaceSwitch}
-        aria-label={workspaceLoading && !workspace.id ? "Loading workspace" : "Switch workspace"}
-        title={workspace.path || "Choose a workspace"}
-      >
-        <Folder size={14} strokeWidth={1.6} aria-hidden="true" />
-        <span
-          className={`topbar-workspace-text${workspaceLoading && !workspace.id ? " text-text-muted" : ""}`}
-          dir="auto"
-        >
-          {workspaceLabel}
-        </span>
-        <ChevronDown size={12} aria-hidden="true" />
-      </button>
-    );
-  }
-  if (overviewOpen) {
-    return (
-      <span className="topbar-scope">
-        <LayoutDashboard size={14} strokeWidth={1.6} aria-hidden="true" />
-        All workspaces
-      </span>
-    );
-  }
   return (
-    <span className="topbar-scope" title={workspace.path}>
+    <button
+      type="button"
+      className="topbar-workspace-control"
+      onClick={onWorkspaceSwitch}
+      aria-label={workspaceLoading && !workspace.id ? "Loading workspace" : "Switch workspace"}
+      title={workspace.path || "Choose a workspace"}
+    >
       <Folder size={14} strokeWidth={1.6} aria-hidden="true" />
-      <span className="topbar-workspace-text" dir="auto">
+      <span
+        className={`topbar-workspace-text${workspaceLoading && !workspace.id ? " text-text-muted" : ""}`}
+        dir="auto"
+      >
         {workspaceLabel}
       </span>
-    </span>
+      <ChevronDown size={12} aria-hidden="true" />
+    </button>
   );
 }
 
@@ -184,51 +159,37 @@ export function TopBar({
   allowedRuleCount = 0,
   onWorkspaceSwitch,
   onSessionTitleChange,
-  onToggleSessions,
+  onOpenHistory,
   onOpenSettings,
-  sessionsOpen,
   needsYouCount = 0,
-  sessionToggleRef,
+  historyButtonRef,
   overviewOpen = false,
   taskSetupOpen = false,
   onOpenOverview,
   runningTaskCount = 0,
-  showWorkspaceSwitch = true,
   onOpenCommandPalette,
 }: TopBarProps) {
   const needsYouText = needsYouLabel(needsYouCount);
-  const taskButtonLabel = needsYouCount > 0 ? `Toggle tasks, ${needsYouText}` : "Toggle tasks";
   const globalView = overviewOpen || taskSetupOpen;
   return (
-    <header className="app-topbar inset-topbar" data-navigation-open={sessionsOpen}>
+    <header className="app-topbar inset-topbar">
       <div className="inset-topbar-left">
-        <button
-          type="button"
-          ref={sessionToggleRef}
-          className="shell-icon-button topbar-navigation-toggle"
-          onClick={onToggleSessions}
-          aria-label={taskButtonLabel}
-          aria-pressed={sessionsOpen}
-          title={sessionsOpen ? "Hide task navigation" : "Show task navigation"}
-        >
-          <PanelLeft size={16} strokeWidth={1.6} aria-hidden="true" />
-          {needsYouCount > 0 && (
-            <span className="task-rail-toggle-count" aria-hidden="true">
-              {needsYouCount > 9 ? "9+" : needsYouCount}
-            </span>
-          )}
-        </button>
-
         {onOpenOverview && (
-          <div className={`inset-brand-slot${sessionsOpen ? " is-rail-open" : ""}`}>
+          <div className="inset-brand-slot">
             <button
               type="button"
               className="gospel-brand"
               onClick={onOpenOverview}
               aria-label="Gospel command center"
+              title={needsYouCount ? needsYouText : "Gospel command center"}
             >
               <span className="gospel-mark">
                 <Layers size={15} strokeWidth={1.7} aria-hidden="true" />
+                {needsYouCount > 0 && (
+                  <span className="command-center-count" aria-hidden="true">
+                    {needsYouCount > 9 ? "9+" : needsYouCount}
+                  </span>
+                )}
               </span>
               <span className="gospel-brand-text">gospel</span>
             </button>
@@ -237,8 +198,6 @@ export function TopBar({
 
         <div className="topbar-primary">
           <WorkspaceScopeControl
-            showWorkspaceSwitch={showWorkspaceSwitch}
-            overviewOpen={overviewOpen}
             workspace={workspace}
             workspaceLoading={workspaceLoading}
             onWorkspaceSwitch={onWorkspaceSwitch}
@@ -317,6 +276,16 @@ export function TopBar({
             <StatusIndicator status={status} />
           </>
         )}
+        <button
+          type="button"
+          ref={historyButtonRef}
+          className="shell-icon-button"
+          aria-label="History & archive"
+          title="History & archive"
+          onClick={onOpenHistory}
+        >
+          <History size={16} aria-hidden="true" />
+        </button>
         {onOpenCommandPalette && (
           <button
             type="button"
