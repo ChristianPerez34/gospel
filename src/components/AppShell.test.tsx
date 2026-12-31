@@ -1,13 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render as mount,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspacesProvider } from "../hooks/useWorkspaces";
@@ -83,11 +75,14 @@ function handleCommonInvoke(
   return undefined;
 }
 
-// Existing rail flows explicitly opt into the task list.
-function render(ui: React.ReactElement) {
-  const view = mount(ui);
-  fireEvent.click(screen.getByRole("button", { name: /^Toggle tasks/ }));
-  return view;
+function openOverview() {
+  if (!screen.queryByRole("main", { name: "Command center" }))
+    fireEvent.click(screen.getByRole("button", { name: "Gospel command center" }));
+}
+async function openTask(title: string) {
+  openOverview();
+  const list = await screen.findByRole("list", { name: "All workspace tasks" });
+  fireEvent.click(await within(list).findByText(title));
 }
 
 async function openTaskSetup() {
@@ -96,9 +91,8 @@ async function openTaskSetup() {
       sampleWorkspace.name
     )
   );
-  fireEvent.click(
-    within(screen.getByTestId("task-rail")).getByRole("button", { name: "New task" })
-  );
+  openOverview();
+  fireEvent.click(screen.getByRole("button", { name: "New task" }));
   await waitFor(() =>
     expect(
       (screen.getByRole("button", { name: "Continue to chat" }) as HTMLButtonElement).disabled
@@ -158,12 +152,12 @@ describe("AppShell task flow", () => {
         };
       return handleCommonInvoke(cmd, args);
     });
-    mount(
+    render(
       <WorkspacesProvider>
         <AppShell />
       </WorkspacesProvider>
     );
-    expect(screen.queryByTestId("task-rail")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Toggle tasks/ })).toBeNull();
     fireEvent.click(await screen.findByText("First task"));
     fireEvent.click(
       await screen.findByRole("button", { name: /Next decision.*Failed.*Retry migration/ })
@@ -237,7 +231,7 @@ describe("AppShell task flow", () => {
         <AppShell />
       </WorkspacesProvider>
     );
-    const switcher = screen.getByRole("button", { name: "Switch workspace" });
+    const switcher = await screen.findByRole("button", { name: "Switch workspace" });
     await waitFor(() => expect(switcher.textContent).toContain(sampleWorkspace.name));
     fireEvent.click(switcher);
     fireEvent.click(await screen.findByRole("button", { name: /^Other Workspace/ }));
@@ -717,7 +711,7 @@ describe("AppShell task flow", () => {
         <AppShell />
       </WorkspacesProvider>
     );
-    fireEvent.click(await within(screen.getByTestId("task-rail")).findByText(record.title));
+    await openTask(record.title);
     const chat = () => within(screen.getByRole("main"));
     await chat().findByText("Same answer");
     fireEvent.change(screen.getByRole("textbox", { name: "Message input" }), {
@@ -727,7 +721,7 @@ describe("AppShell task flow", () => {
     await waitFor(() => expect(runId).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Gospel command center" }));
     await act(async () => triggerEvent("sessions-auto-archived", 1));
-    fireEvent.click(within(screen.getByTestId("task-rail")).getByText(record.title));
+    await openTask(record.title);
     expect(chat().getByText("Second question")).toBeDefined();
     expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "get_session")).toHaveLength(1);
     transcript.push(
@@ -785,15 +779,14 @@ describe("AppShell task flow", () => {
         <AppShell />
       </WorkspacesProvider>
     );
-    const rail = screen.getByTestId("task-rail");
-    fireEvent.click(await within(rail).findByText("Existing task"));
+    await openTask("Existing task");
     const input = (await screen.findByRole("textbox", {
       name: "Message input",
     })) as HTMLTextAreaElement;
     await waitFor(() => expect(reads).toBe(1));
     listed = false;
     await act(async () => triggerEvent("sessions-auto-archived", 1));
-    await waitFor(() => expect(within(rail).queryByText("Existing task")).toBeNull());
+    expect(screen.getByRole("textbox", { name: "Message input" })).toBe(input);
     expect(screen.queryByText("What can I help you with?")).toBeNull();
     expect(input.disabled).toBe(true);
     fireEvent.click(await screen.findByRole("button", { name: "Retry loading messages" }));
@@ -857,8 +850,7 @@ describe("AppShell task flow", () => {
       </WorkspacesProvider>
     );
 
-    const rail = screen.getByTestId("task-rail");
-    fireEvent.click(await within(rail).findByText(staleRecord.title));
+    await openTask(staleRecord.title);
     expect(await screen.findByText("Old question")).toBeDefined();
 
     archived = true;
@@ -866,7 +858,7 @@ describe("AppShell task flow", () => {
       triggerEvent("sessions-auto-archived", 1);
     });
 
-    await waitFor(() => expect(within(rail).queryByText(staleRecord.title)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(staleRecord.title)).toBeNull());
     expect(screen.queryByText("Old question")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "History & archive" }));
@@ -949,10 +941,13 @@ describe("AppShell task flow", () => {
       );
       await screen.findByRole("textbox", { name: "Message input" });
 
-      const rows = within(screen.getByRole("list", { name: "Recent" })).getAllByRole("button");
-      expect(rows.map((row) => row.getAttribute("title"))).toEqual([
-        "New chat — Test Workspace",
-        "Older backend task — Test Workspace",
+      openOverview();
+      const rows = within(screen.getByRole("list", { name: "All workspace tasks" })).getAllByRole(
+        "button"
+      );
+      expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+        "Open New chat in Test Workspace",
+        "Open Older backend task in Test Workspace",
       ]);
     } finally {
       vi.unstubAllEnvs();
@@ -1188,9 +1183,8 @@ describe("AppShell task flow", () => {
       for (const finish of finishRefresh) finish([]);
     });
     expect(screen.getByRole("button", { name: "Edit session title" }).textContent).toBe("New chat");
-    expect(
-      within(screen.getByTestId("task-rail")).getByRole("button", { name: /New chat/ })
-    ).toBeDefined();
+    openOverview();
+    expect(screen.getByRole("button", { name: /Open New chat in/ })).toBeDefined();
     expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "complete_streaming")).toBe(false);
   });
 
@@ -1227,7 +1221,7 @@ describe("AppShell task flow", () => {
 
     // Control plane: switching workspaces never blocks on streams. The view
     // resets to the new workspace draft while the running task stays live in
-    // the task rail.
+    // the background.
     await act(async () => {
       fireEvent.click(otherWorkspaceButton);
     });
@@ -1239,10 +1233,7 @@ describe("AppShell task flow", () => {
     expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
       "Other Workspace"
     );
-    const rail = screen.getByTestId("task-rail");
-    expect(within(rail).getByRole("list", { name: "Running" }).textContent).toContain(
-      "streaming prompt"
-    );
+    expect(screen.getByText("1 running")).toBeDefined();
     // The new workspace's draft is free to send while the task runs elsewhere.
     expect(screen.getByRole("main", { name: "New task setup" })).toBeDefined();
 
@@ -1250,17 +1241,10 @@ describe("AppShell task flow", () => {
       triggerEvent("llm-done", { response: "live token" });
     });
     // The completed turn landed in the background task record and waits for you.
-    expect(within(rail).queryByRole("list", { name: "Running" })).toBeNull();
-    expect(within(rail).getByRole("list", { name: "Needs you" }).textContent).toContain(
-      "streaming prompt"
-    );
-    expect(screen.getByRole("button", { name: "Toggle tasks, 1 session needs you" })).toBeDefined();
-
-    fireEvent.click(screen.getByTitle("streaming prompt — Test Workspace — New reply"));
-    await waitFor(() => {
-      expect(within(rail).queryByRole("list", { name: "Needs you" })).toBeNull();
-      expect(screen.getByRole("button", { name: "Toggle tasks" })).toBeDefined();
-    });
+    expect(screen.getByTitle("1 session needs you")).toBeDefined();
+    await openTask("streaming prompt");
+    await screen.findByRole("textbox", { name: "Message input" });
+    expect(screen.queryByTitle("1 session needs you")).toBeNull();
   });
 
   it("starts and switches sessions from the keyboard while another session runs", async () => {
@@ -1288,23 +1272,14 @@ describe("AppShell task flow", () => {
       act(() => {
         fireEvent.keyDown(document, { key: "n", metaKey: true });
       });
-      const rail = screen.getByTestId("task-rail");
-      const runningRow = within(within(rail).getByRole("list", { name: "Running" })).getByTitle(
-        "streaming prompt — Test Workspace — Running"
-      );
-      expect(runningRow.getAttribute("aria-current")).toBeNull();
+      expect(screen.getByText("1 running")).toBeDefined();
       expect(within(screen.getByRole("main")).queryByText("live token")).toBeNull();
       expect(screen.getByRole("main", { name: "New task setup" })).toBeDefined();
 
       await act(async () => {
         triggerEvent("llm-done", { response: "live token" });
       });
-      expect(within(rail).getByRole("list", { name: "Needs you" }).textContent).toContain(
-        "streaming prompt"
-      );
-      expect(
-        screen.getByRole("button", { name: "Toggle tasks, 1 session needs you" })
-      ).toBeDefined();
+      expect(screen.getByTitle("1 session needs you")).toBeDefined();
 
       // Session shortcuts stand down while the command palette owns the keyboard.
       await act(async () => {
@@ -1314,9 +1289,7 @@ describe("AppShell task flow", () => {
       act(() => {
         fireEvent.keyDown(document, { key: "j", metaKey: true });
       });
-      expect(
-        screen.getByRole("button", { name: "Toggle tasks, 1 session needs you" })
-      ).toBeDefined();
+      expect(screen.getByTitle("1 session needs you")).toBeDefined();
       act(() => {
         fireEvent.keyDown(palette, { key: "Escape" });
       });
@@ -1328,12 +1301,8 @@ describe("AppShell task flow", () => {
       await act(async () => {
         fireEvent.keyDown(document, { key: "j", metaKey: true });
       });
-      await waitFor(() => {
-        expect(screen.getByRole("button", { name: "Toggle tasks" })).toBeDefined();
-      });
-      expect(
-        screen.getByTitle("streaming prompt — Test Workspace").getAttribute("aria-current")
-      ).toBe("true");
+      await screen.findByRole("textbox", { name: "Message input" });
+      expect(screen.queryByTitle("1 session needs you")).toBeNull();
       expect(screen.getByText("live token")).toBeDefined();
     } finally {
       platform.mockRestore();
@@ -1373,7 +1342,7 @@ describe("AppShell task flow", () => {
     );
     expect(screen.queryByRole("main", { name: "Command center" })).toBeNull();
     expect(within(screen.getByRole("main")).getByText("Working in the background")).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Toggle tasks, 1 session needs you" })).toBeNull();
+    expect(screen.queryByTitle("1 session needs you")).toBeNull();
   });
 
   it("keeps activity from concurrent runs out of a new chat while choosing its workspace", async () => {
@@ -1411,14 +1380,13 @@ describe("AppShell task flow", () => {
     await screen.findByRole("textbox", { name: "Message input" });
     expect(within(screen.getByRole("main")).getByText("What can I help you with?")).toBeDefined();
 
-    const rail = within(screen.getByTestId("task-rail"));
     for (const [title, runId, ownTool, otherTool] of [
       ["First running task", firstRun, /read file/i, /list files/i],
       ["Second running task", secondRun, /list files/i, /read file/i],
     ] as const) {
       const reply = `${title} live response`;
       act(() => triggerEvent("llm-token", { runId, token: reply }));
-      fireEvent.click(rail.getByRole("button", { name: new RegExp(title) }));
+      await openTask(title);
       const chat = within(screen.getByRole("main"));
       await chat.findByText(reply);
       const activity = chat.getByTestId("inline-tool-activity-list").textContent;
@@ -1837,9 +1805,8 @@ describe("AppShell task flow", () => {
         )
       );
 
-      fireEvent.click(
-        within(screen.getByTestId("task-rail")).getByRole("button", { name: "New task" })
-      );
+      openOverview();
+      fireEvent.click(screen.getByRole("button", { name: "New task" }));
       await waitFor(() =>
         expect(
           (screen.getByRole("button", { name: "Continue to chat" }) as HTMLButtonElement).disabled
@@ -2198,8 +2165,7 @@ describe("AppShell task flow", () => {
           <AppShell />
         </WorkspacesProvider>
       );
-      const rail = within(screen.getByTestId("task-rail"));
-      fireEvent.click(await rail.findByText(record.title));
+      await openTask(record.title);
       const select = (await screen.findByLabelText("Select agent")) as HTMLSelectElement;
       await waitFor(() => expect(select.disabled).toBe(false));
       expect(select.value).toBe("reviewer");
@@ -2211,7 +2177,7 @@ describe("AppShell task flow", () => {
         agentId: null,
       });
       await act(async () => release());
-      await rail.findByText("Updated title");
+      await screen.findByText("Updated title");
       expect(select.value).toBe("");
     });
 

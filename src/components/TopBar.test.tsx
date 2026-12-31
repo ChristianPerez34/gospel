@@ -19,9 +19,8 @@ function renderTopBar(overrides: Partial<ComponentProps<typeof TopBar>> = {}) {
       status="idle"
       onWorkspaceSwitch={vi.fn()}
       onSessionTitleChange={vi.fn()}
-      onToggleSessions={vi.fn()}
+      onOpenHistory={vi.fn()}
       onOpenSettings={vi.fn()}
-      sessionsOpen={false}
       {...overrides}
     />
   );
@@ -44,11 +43,10 @@ describe("TopBar", () => {
   it("shows global scope and activity on the homepage without session controls", () => {
     renderTopBar({
       overviewOpen: true,
-      showWorkspaceSwitch: false,
       runningTaskCount: 2,
       status: "acting",
     });
-    expect(screen.getByText("All workspaces")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Switch workspace" })).toBeDefined();
     expect(screen.getByText("Overview")).toBeDefined();
     expect(screen.getByText("2 running")).toBeDefined();
     expect(screen.queryByText("gpt-5")).toBeNull();
@@ -141,27 +139,11 @@ describe("TopBar", () => {
     expect(screen.queryByRole("textbox", { name: "Session title" })).not.toBeNull();
   });
 
-  it("counts sessions that need you on the tasks button", () => {
-    renderTopBar({ needsYouCount: 2 });
-    expect(
-      screen.getByRole("button", { name: "Toggle tasks, 2 sessions need you" }).textContent
-    ).toBe("2");
-
-    cleanup();
-    renderTopBar({ needsYouCount: 1 });
-    expect(screen.getByRole("button", { name: "Toggle tasks, 1 session needs you" })).toBeDefined();
-
-    cleanup();
-    renderTopBar({ needsYouCount: 12 });
-    expect(
-      screen.getByRole("button", { name: "Toggle tasks, 12 sessions need you" }).textContent
-    ).toBe("9+");
-
-    cleanup();
-    renderTopBar();
-    expect(screen.getByRole("button", { name: "Toggle tasks" }).textContent).toBe("");
+  it("shows pending decisions on Command Center instead of a sidebar toggle", () => {
+    renderTopBar({ needsYouCount: 12, onOpenOverview: vi.fn() });
+    expect(screen.getByTitle("12 sessions need you").textContent).toContain("9+");
+    expect(screen.queryByRole("button", { name: /Toggle tasks/ })).toBeNull();
   });
-
   it("renders autonomy mode badge and triggers onToggleAutonomy on click", () => {
     const onToggleAutonomy = vi.fn();
     renderTopBar({
