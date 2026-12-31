@@ -33,6 +33,12 @@ preserve existing hooks. The doctor checks presence, not toolchain compatibility
 
 ## Working within resource limits
 
+- Bound non-mutating GitHub CLI reads with
+  `python3 scripts/gh_read.py <gh read arguments>` (for example,
+  `python3 scripts/gh_read.py run list --limit 10`). It supports common list,
+  view, status, search and non-watch check reads, exits 124 after 15 seconds by
+  default, and deliberately rejects mutations and watches. Retry explicitly after
+  checking connectivity rather than letting one network stall occupy a tool call.
 - During Rust iteration, target the affected library tests, e.g.
   `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib ipc_tests`.
   Check that the expected tests ran. `--lib` excludes integration tests;
