@@ -28,6 +28,7 @@ import { useModelSelection } from "./useModelSelection";
 export interface SessionManagerStreamOptions {
   provider: string;
   prompt: string;
+  image?: string;
   model: string;
   variant?: string | null;
   sessionId: string | null;
@@ -102,7 +103,8 @@ export interface UseSessionManagerResult {
   handleSend: (
     message: string,
     invokedSkill?: { name: string; args?: string },
-    delegatedAgent?: { name: string; task: string }
+    delegatedAgent?: { name: string; task: string },
+    image?: string
   ) => Promise<void>;
   handleSessionSelect: (session: Session) => Promise<void>;
   handleNewSession: () => void;
@@ -570,7 +572,8 @@ export function useSessionManager({
     async (
       message: string,
       invokedSkill?: { name: string; args?: string },
-      delegatedAgent?: { name: string; task: string }
+      delegatedAgent?: { name: string; task: string },
+      image?: string
     ) => {
       if (
         saving ||
@@ -590,6 +593,7 @@ export function useSessionManager({
       const userMsg: Message = {
         id: `m-${Date.now()}-user`,
         role: "user",
+        image,
         content: invokedSkill
           ? `/${invokedSkill.name}${invokedSkill.args ? ` ${invokedSkill.args}` : ""}`
           : message,
@@ -694,6 +698,7 @@ export function useSessionManager({
         await startStream({
           provider: selectedModel.provider,
           prompt: message,
+          image,
           model: selectedModel.model,
           variant: selectedModel.variant ?? null,
           sessionId: streamSessionId,
@@ -1118,6 +1123,7 @@ export function useSessionManager({
         void startStream({
           ...selectedModel,
           prompt: userMessage.content,
+          image: userMessage.image,
           sessionId: source.id,
           runSessionId: source.id,
           agentId: source.agentId ?? null,

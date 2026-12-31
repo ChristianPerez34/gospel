@@ -676,6 +676,7 @@ async fn run_exploration_agent(
 pub async fn stream_completion<F>(
     provider: &str,
     prompt: &str,
+    image: Option<&str>,
     model: &str,
     variant: Option<&str>,
     api_key: &str,
@@ -755,7 +756,7 @@ where
         tracing::debug!(profile = ?profile.summary(), "resolved Main Harness Profile");
         profile
     };
-    crate::agent_runtime::run(
+    crate::agent_runtime::run_with_image(
         crate::agent_runtime::RunRequest {
             session_id: session_id.map(str::to_owned),
             model: completion_model(provider, model, api_key, session_id).await?,
@@ -768,6 +769,7 @@ where
             reasoning: variant_resolution.effort,
             subagents: Some(subagents),
         },
+        image,
         on_event,
     )
     .await
@@ -989,6 +991,7 @@ mod tests {
         let error = stream_completion(
             "openai",
             "hello",
+            None,
             "gpt-4o-mini",
             None,
             "",

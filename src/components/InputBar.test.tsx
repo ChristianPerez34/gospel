@@ -772,3 +772,71 @@ describe("InputBar", () => {
     });
   });
 });
+
+afterEach(cleanup);
+
+it("previews a clipboard image and sends it separately from text", async () => {
+  const onSend = vi.fn();
+  renderInputBar({ onSend });
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "What is this?" } });
+  fireEvent.paste(input, {
+    clipboardData: { files: [new File(["abc"], "shot.png", { type: "image/png" })] },
+  });
+  await screen.findByAltText("Pasted attachment");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledWith(
+    "What is this?",
+    undefined,
+    undefined,
+    "data:image/png;base64,YWJj"
+  );
+  expect(screen.queryByAltText("Pasted attachment")).toBeNull();
+});
+
+it("leaves text paste alone and lets the user remove an image before sending", async () => {
+  const onSend = vi.fn();
+  renderInputBar({ onSend });
+  const input = screen.getByRole("textbox");
+  expect(fireEvent.paste(input, { clipboardData: { files: [] } })).toBe(true);
+  fireEvent.paste(input, {
+    clipboardData: { files: [new File(["abc"], "shot.png", { type: "image/png" })] },
+  });
+  fireEvent.click(await screen.findByText("Remove image"));
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("sends an image without typed text", async () => {
+  const onSend = vi.fn();
+  renderInputBar({ onSend });
+  const input = screen.getByRole("textbox");
+  fireEvent.paste(input, {
+    clipboardData: { files: [new File(["abc"], "shot.png", { type: "image/png" })] },
+  });
+  await screen.findByAltText("Pasted attachment");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledWith(
+    "Describe this image.",
+    undefined,
+    undefined,
+    "data:image/png;base64,YWJj"
+  );
+});
+
+it.each([
+  [
+    "oversized",
+    [new File([new Uint8Array(5 * 1024 * 1024 + 1)], "large.png", { type: "image/png" })],
+  ],
+  ["unsupported", [new File(["abc"], "shot.gif", { type: "image/gif" })]],
+  ["multiple", ["a", "b"].map((name) => new File([name], name, { type: "image/png" }))],
+] as const)("rejects %s clipboard images", (_, files) => {
+  const onSend = vi.fn();
+  renderInputBar({ onSend });
+  const input = screen.getByRole("textbox");
+  fireEvent.paste(input, { clipboardData: { files } });
+  expect(screen.getByRole("alert").textContent).toMatch(/5 MiB|one image/);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).not.toHaveBeenCalled();
+});

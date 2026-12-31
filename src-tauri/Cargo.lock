@@ -3869,11 +3869,13 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
  "futures",
  "globset",
  "http",
+ "image",
  "nix",
  "regex",
  "reqwest 0.12.28",

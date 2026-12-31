@@ -318,13 +318,64 @@ where
 
 pub(crate) async fn run<F>(
     request: RunRequest,
+    on_event: F,
+) -> Result<StreamCompletionResult, LlmError>
+where
+    F: FnMut(StreamEvent),
+{
+    run_with_image(request, None, on_event).await
+}
+
+fn user_message(prompt: &str, image: Option<&str>) -> Result<Message, LlmError> {
+    use rig::completion::message::{ImageMediaType, UserContent};
+    let mut message = Message::user(prompt);
+    let Some(url) = image else { return Ok(message) };
+    let invalid = || {
+        LlmError::ProviderError(
+            "Invalid image attachment. Use PNG, JPEG or WebP up to 5 MiB.".into(),
+        )
+    };
+    let (header, data) = url.split_once(',').ok_or_else(invalid)?;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{ImageFormat, ImageReader, Limits};
+    const MAX_BYTES: usize = 5 * 1024 * 1024;
+    let (mime, format) = match header {
+        "data:image/png;base64" => (ImageMediaType::PNG, ImageFormat::Png),
+        "data:image/jpeg;base64" => (ImageMediaType::JPEG, ImageFormat::Jpeg),
+        "data:image/webp;base64" => (ImageMediaType::WEBP, ImageFormat::WebP),
+        _ => return Err(invalid()),
+    };
+    if data.len() > MAX_BYTES.div_ceil(3) * 4 {
+        return Err(invalid());
+    }
+    let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
+    if bytes.len() > MAX_BYTES {
+        return Err(invalid());
+    }
+    // Decode using the declared format, bounding expansion of compressed images.
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    reader.limits(limits);
+    reader.decode().map_err(|_| invalid())?;
+    if let Message::User { content } = &mut message {
+        content.push(UserContent::image_base64(data.to_owned(), Some(mime), None));
+    }
+    Ok(message)
+}
+
+pub(crate) async fn run_with_image<F>(
+    request: RunRequest,
+    image: Option<&str>,
     mut on_event: F,
 ) -> Result<StreamCompletionResult, LlmError>
 where
     F: FnMut(StreamEvent),
 {
     match request.guards.deadline {
-        Some(deadline) => tokio::time::timeout(deadline, drive(request, &mut on_event))
+        Some(deadline) => tokio::time::timeout(deadline, drive(request, image, &mut on_event))
             .await
             .map_err(|_| {
                 LlmError::ControlledStop(format!(
@@ -332,11 +383,15 @@ where
                     deadline.as_secs()
                 ))
             })?,
-        None => drive(request, &mut on_event).await,
+        None => drive(request, image, &mut on_event).await,
     }
 }
 
-async fn drive<F>(request: RunRequest, on_event: &mut F) -> Result<StreamCompletionResult, LlmError>
+async fn drive<F>(
+    request: RunRequest,
+    image: Option<&str>,
+    on_event: &mut F,
+) -> Result<StreamCompletionResult, LlmError>
 where
     F: FnMut(StreamEvent),
 {
@@ -369,7 +424,7 @@ where
             .map(llm::estimate_message_tokens)
             .sum::<usize>();
     let mut history = request.history;
-    history.push(Message::user(request.prompt.clone()));
+    history.push(user_message(&request.prompt, image)?);
 
     // The relay holds a weak ref; the sender must outlive the run.
     let (sender, mut received) = unbounded_channel();

@@ -44,6 +44,13 @@ export function MessageBlock({ message, showActions = true }: MessageBlockProps)
       <div
         className={`message-body ${bodyRole} min-w-0 text-body leading-relaxed text-text-primary rounded-lg [overflow-wrap:anywhere] ${bodyBg} px-3 py-3 prose`}
       >
+        {message.image && (
+          <img
+            src={message.image}
+            alt="Sent attachment"
+            className="mb-2 h-32 max-w-full object-contain"
+          />
+        )}
         <Streamdown
           mode="static"
           plugins={{ code: codePlugin }}

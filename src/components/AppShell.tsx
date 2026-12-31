@@ -1225,6 +1225,7 @@ function AppShellContent() {
             )}
             {!overviewOpen && session.activeSessionId && (
               <InputBar
+                key={session.activeSessionId}
                 models={models}
                 selectedModel={selectedModelId}
                 selectedVariant={selectedModel?.variant ?? null}
@@ -1236,9 +1237,9 @@ function AppShellContent() {
                 selectedAgentId={activeSession?.agentId}
                 onAgentChange={handleAgentChange}
                 onReloadAgents={reloadAgents}
-                onSend={(message, skill, delegatedAgent) => {
+                onSend={(message, skill, delegatedAgent, image) => {
                   setOverviewOpen(false);
-                  session.handleSend(message, skill, delegatedAgent);
+                  session.handleSend(message, skill, delegatedAgent, image);
                 }}
                 onCancelStream={() => void session.cancelStream()}
                 isStreaming={session.isStreaming}
