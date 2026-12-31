@@ -47,6 +47,11 @@ preserve existing hooks. The doctor checks presence, not toolchain compatibility
   serialize compilation. Expect longer builds. Check free space with
   `bun run doctor` before starting another cold worktree build. Preserve
   other worktrees' artifacts.
+- When several independent PRs are waiting for required checks, run
+  `sh scripts/watch-pr-checks.sh <pr> [pr ...]` once instead of sequential
+  `gh pr checks --watch` calls. It preserves each PR's output and turns total
+  waiting time into the slowest watch rather than the sum. Do not batch PRs whose
+  reviews or merges depend on one another.
 - On provider quota or capacity errors, save the current revision, completed
   checks and next action. Respect the provider's retry or reset time. Resume
   from that point; avoid launching duplicate sessions while capacity is limited.
