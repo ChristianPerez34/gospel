@@ -48,7 +48,12 @@ export function MessageActions({
           aria-label="Copy message"
           className="message-actions-copy"
         >
-          {copied ? "Copied" : "Copy"}
+          <span
+            className={copied ? "min-w-[6ch] feedback-enter" : "min-w-[6ch]"}
+            aria-live="polite"
+          >
+            {copied ? "Copied" : "Copy"}
+          </span>
         </Button>
         {message.role === "agent" && (
           <>

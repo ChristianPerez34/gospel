@@ -39,6 +39,7 @@ interface ChatViewProps extends MessageActionCallbacks {
 }
 
 interface AgentTurnBlockProps extends MessageActionCallbacks {
+  replacesPlaceholder?: boolean;
   message?: Message;
   currentTurn?: CurrentTurn;
   isThinking: boolean;
@@ -291,11 +292,22 @@ function VerificationRow({ message }: { message: Message }) {
   );
 }
 
-function AgentTextBlock({ block, live }: { block: TextTurnBlock; live: boolean }) {
+function AgentTextBlock({
+  block,
+  live,
+  onMount,
+}: {
+  block: TextTurnBlock;
+  live: boolean;
+  onMount: (node: HTMLDivElement | null) => void;
+}) {
   if (!block.text) return null;
 
   return (
-    <div className="agent-text-block ml-16 w-[calc(100%-3.25rem)] min-w-0 max-w-[680px] rounded-lg border border-surface-overlay bg-surface-base px-3 py-3 text-body leading-relaxed text-text-primary [overflow-wrap:anywhere] prose">
+    <div
+      ref={live && block.text.trimStart() ? onMount : undefined}
+      className="agent-text-block ml-16 w-[calc(100%-3.25rem)] min-w-0 max-w-[680px] rounded-lg border border-surface-overlay bg-surface-base px-3 py-3 text-body leading-relaxed text-text-primary [overflow-wrap:anywhere] prose"
+    >
       <Streamdown animated={live} plugins={{ code: codePlugin }} linkSafety={linkSafety}>
         {block.text}
       </Streamdown>
@@ -347,6 +359,7 @@ function AgentTurnBlock({
   onRetry,
   onFork,
   actionsDisabled,
+  replacesPlaceholder,
 }: AgentTurnBlockProps) {
   const turnId = currentTurn?.id ?? message?.id ?? "agent-turn";
   const fallbackTimestampRef = useRef<Date | null>(null);
@@ -366,6 +379,13 @@ function AgentTurnBlock({
   // leftover reasoning or approval blocks from finalized messages.
   const blocks = liveBlocks.filter((block) => isRenderedTurnBlock(block, isLive));
   const showThinkingIndicator = blocks.length === 0 && isThinking;
+  // Consume the reveal on the first committed text node, even if the stream later clears it.
+  const revealPending = useRef(isLive && (showThinkingIndicator || replacesPlaceholder));
+  const revealFirstText = useCallback((node: HTMLDivElement | null) => {
+    if (!node || !revealPending.current) return;
+    revealPending.current = false;
+    node.classList.add("response-enter");
+  }, []);
   const toolBlocks = blocks.filter((block): block is ToolTurnBlock => block.kind === "tool");
   const showActions = Boolean(message && !currentTurn);
   const segments = useMemo(() => coalesceBlocks(blocks), [blocks]);
@@ -381,19 +401,26 @@ function AgentTurnBlock({
       {showThinkingIndicator ? (
         <ThinkingIndicator />
       ) : (
-        segments.map((segment) =>
-          segment.kind === "text" ? (
-            <AgentTextBlock block={segment.block} live={isLive} key={segment.block.id} />
-          ) : segment.kind === "reasoning" ? (
-            <ReasoningBlock block={segment.block} key={segment.block.id} />
-          ) : (
-            <ToolTimeline
-              blocks={segment.blocks}
-              key={`tools-${segment.blocks[0].id}`}
-              onResolveApproval={onResolveApproval}
-            />
-          )
-        )
+        <div className="contents">
+          {segments.map((segment) =>
+            segment.kind === "text" ? (
+              <AgentTextBlock
+                block={segment.block}
+                live={isLive}
+                onMount={revealFirstText}
+                key={segment.block.id}
+              />
+            ) : segment.kind === "reasoning" ? (
+              <ReasoningBlock block={segment.block} key={segment.block.id} />
+            ) : (
+              <ToolTimeline
+                blocks={segment.blocks}
+                key={`tools-${segment.blocks[0].id}`}
+                onResolveApproval={onResolveApproval}
+              />
+            )
+          )}
+        </div>
       )}
       {message && !currentTurn && <VerificationRow message={message} />}
       {message?.error && <ErrorBlock message={message.error} />}
@@ -444,6 +471,11 @@ export function ChatView({
     }
     return turns;
   }, [messages, currentTurn, isThinking]);
+  const hadPlaceholder = useRef(false);
+  const hasPlaceholder = visibleTurns.at(-1)?.type === "thinking";
+  useLayoutEffect(() => {
+    hadPlaceholder.current = hasPlaceholder;
+  }, [hasPlaceholder]);
   const firstMessageIdRef = useRef<string | null>(null);
   const lastScrollHeightRef = useRef(0);
   const updateShouldFollow = useCallback(() => {
@@ -542,6 +574,7 @@ export function ChatView({
               <AgentTurnBlock
                 key={turn.currentTurn.id}
                 currentTurn={turn.currentTurn}
+                replacesPlaceholder={hadPlaceholder.current}
                 isThinking={isThinking}
                 onResolveApproval={onResolveApproval}
               />

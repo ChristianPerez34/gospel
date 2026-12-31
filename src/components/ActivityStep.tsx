@@ -320,7 +320,7 @@ export function ActivityStep({ card, className }: ActivityStepProps) {
     <li className={classNames("activity-step relative", className)} data-type={card.type}>
       <button
         type="button"
-        className="activity-step-trigger grid min-h-9 w-full grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-2 rounded-sm py-1.5 pl-3 pr-2 text-left text-body-sm text-text-secondary transition-[background-color,transform] duration-150 ease-out-quart enabled:active:scale-[0.99] hover:bg-surface-overlay focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-action disabled:cursor-default motion-reduce:transition-none"
+        className="activity-step-trigger grid min-h-9 w-full grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-2 rounded-sm py-1.5 pl-3 pr-2 text-left text-body-sm text-text-secondary transition-[background-color,transform,scale] duration-150 ease-out-quart enabled:active:scale-[0.99] hover:bg-surface-overlay focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-action disabled:cursor-default motion-reduce:transition-none"
         onClick={() => setExpanded((value) => !value)}
         aria-expanded={expanded}
         aria-label={ariaLabel}

@@ -175,7 +175,7 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
             <button
               type="button"
               onClick={toggleExpanded}
-              className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-80 transition-[color,background-color,opacity,transform] duration-150 ease-out-quart hover:bg-surface-overlay hover:text-text-primary hover:opacity-100 focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
+              className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-80 transition-[color,background-color,opacity,transform,scale] duration-150 ease-out-quart hover:bg-surface-overlay hover:text-text-primary hover:opacity-100 focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
               title={expanded ? "Collapse command" : "Expand full command"}
               aria-label={expanded ? "Collapse command" : "Expand full command"}
               aria-expanded={expanded}
@@ -190,15 +190,14 @@ export function ApprovalCard({ block, onResolve }: ApprovalCardProps) {
           <button
             type="button"
             onClick={copySummary}
-            className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-0 [@media(hover:none)]:opacity-80 transition-[color,background-color,opacity,transform] duration-150 ease-out-quart hover:bg-surface-overlay hover:text-text-primary focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
+            className="flex h-6 w-6 items-center justify-center rounded text-text-muted opacity-0 [@media(hover:none)]:opacity-80 transition-[color,background-color,opacity,transform,scale] duration-150 ease-out-quart hover:bg-surface-overlay hover:text-text-primary focus-visible:opacity-100 group-hover/cmd:opacity-100 active:scale-[0.95]"
             title={copied ? "Copied" : "Copy command"}
             aria-label={copied ? "Copied" : "Copy command"}
           >
-            {copied ? (
-              <Check className="h-3.5 w-3.5 text-status-success" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" />
-            )}
+            <span className="icon-swap" data-active={copied} aria-hidden="true">
+              <Copy className="size-3.5" />
+              <Check className="size-3.5 text-status-success" />
+            </span>
           </button>
         </div>
       </div>

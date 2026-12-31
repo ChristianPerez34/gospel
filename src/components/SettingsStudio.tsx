@@ -153,7 +153,7 @@ function PolicyControls({
               <button
                 key={option.value}
                 type="button"
-                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97] ${
                   selected
                     ? "bg-surface-elevated text-accent-structure shadow-sm font-semibold"
                     : "text-text-muted hover:text-text-secondary"
@@ -178,7 +178,7 @@ function PolicyControls({
               <button
                 key={option.value}
                 type="button"
-                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex-1 min-h-8 px-2 rounded-md text-xs font-mono transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97] ${
                   selected
                     ? "bg-surface-elevated text-accent-structure shadow-sm font-semibold"
                     : "text-text-muted hover:text-text-secondary"
@@ -551,7 +551,7 @@ ${
                   return nextCollapsed;
                 });
               }}
-              className="p-1.5 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-elevated/70 transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] shrink-0"
+              className="p-1.5 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-elevated/70 transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.95] shrink-0"
               title={isNavCollapsed ? "Expand sidebar ([)" : "Collapse sidebar ([)"}
               aria-label={isNavCollapsed ? "Expand settings sidebar" : "Collapse settings sidebar"}
             >
@@ -593,7 +593,7 @@ ${
               <button
                 type="button"
                 onClick={() => setPersonaFilter("all")}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium tabular-nums transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium tabular-nums transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97] ${
                   personaFilter === "all"
                     ? "bg-surface-elevated text-text-primary shadow-sm"
                     : "text-text-muted hover:text-text-secondary"
@@ -605,7 +605,7 @@ ${
               <button
                 type="button"
                 onClick={() => setPersonaFilter("developer")}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97] ${
                   personaFilter === "developer"
                     ? "bg-surface-elevated text-accent-structure shadow-sm"
                     : "text-text-muted hover:text-text-secondary"
@@ -617,7 +617,7 @@ ${
               <button
                 type="button"
                 onClick={() => setPersonaFilter("agent")}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] ${
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97] ${
                   personaFilter === "agent"
                     ? "bg-surface-elevated text-accent-action shadow-sm"
                     : "text-text-muted hover:text-text-secondary"
@@ -631,7 +631,7 @@ ${
             {/* Sync Button with active press scale */}
             <button
               type="button"
-              className="flex items-center justify-center gap-1.5 text-xs h-7 px-2 sm:px-2.5 sm:min-w-[96px] rounded-lg bg-surface-elevated/60 hover:bg-surface-elevated text-text-secondary hover:text-text-primary transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] shrink-0"
+              className="flex items-center justify-center gap-1.5 text-xs h-7 px-2 sm:px-2.5 sm:min-w-[96px] rounded-lg bg-surface-elevated/60 hover:bg-surface-elevated text-text-secondary hover:text-text-primary transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97] shrink-0"
               onClick={() => void onRefreshAvailability(true)}
               disabled={isRefreshingModels}
               aria-label={isRefreshingModels ? "Syncing providers" : "Sync providers"}
@@ -663,7 +663,7 @@ ${
                   return nextOpen;
                 });
               }}
-              className={`flex items-center gap-1.5 h-7 px-2 sm:px-2.5 rounded-lg text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97] shrink-0 ${
+              className={`flex items-center gap-1.5 h-7 px-2 sm:px-2.5 rounded-lg text-xs font-medium transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97] shrink-0 ${
                 isSidecarOpen
                   ? "bg-accent-action/15 text-accent-structure"
                   : "bg-surface-elevated/60 text-text-muted hover:text-text-secondary"
@@ -683,7 +683,7 @@ ${
             <button
               type="button"
               onClick={onClose}
-              className="text-xs h-7 px-2 sm:px-2.5 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-elevated/60 transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] shrink-0"
+              className="text-xs h-7 px-2 sm:px-2.5 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-elevated/60 transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.95] shrink-0"
               title="Close Settings (Esc)"
             >
               Esc
@@ -749,7 +749,7 @@ ${
                         type="button"
                         onClick={() => setSelectedCategory(cat.id)}
                         title={`${cat.name} — ${cat.description}`}
-                        className={`w-full flex items-center justify-center p-2.5 rounded-xl transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] ${
+                        className={`w-full flex items-center justify-center p-2.5 rounded-xl transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.95] ${
                           isSelected
                             ? "bg-surface-elevated text-text-primary shadow-sm"
                             : "text-text-muted hover:text-text-primary hover:bg-surface-elevated/40"
@@ -779,7 +779,7 @@ ${
                           setIsNavCollapsed(true);
                         }
                       }}
-                      className={`w-full flex items-center justify-between p-2 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
+                      className={`w-full flex items-center justify-between p-2 rounded-xl text-left transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.98] ${
                         isSelected
                           ? "bg-surface-elevated text-text-primary shadow-sm"
                           : "text-text-secondary hover:bg-surface-elevated/40 hover:text-text-primary"
@@ -854,7 +854,7 @@ ${
                   <button
                     type="button"
                     onClick={() => void autonomy.setMode("ask")}
-                    className={`p-4 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
+                    className={`p-4 rounded-xl text-left transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.98] ${
                       autonomy.mode === "ask"
                         ? "bg-surface-elevated text-text-primary shadow-md ring-1 ring-accent-action/50"
                         : "bg-surface-sunken/40 text-text-muted hover:bg-surface-sunken/70 hover:text-text-secondary"
@@ -880,7 +880,7 @@ ${
                   <button
                     type="button"
                     onClick={() => void autonomy.setMode("auto")}
-                    className={`p-4 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
+                    className={`p-4 rounded-xl text-left transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.98] ${
                       autonomy.mode === "auto"
                         ? "bg-surface-elevated text-text-primary shadow-md ring-1 ring-accent-signal/50"
                         : "bg-surface-sunken/40 text-text-muted hover:bg-surface-sunken/70 hover:text-text-secondary"
@@ -933,7 +933,7 @@ ${
                             if (!alreadyAdded) void autonomy.addRejectRule(preset);
                           }}
                           disabled={alreadyAdded}
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-mono transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] ${
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-mono transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.95] ${
                             alreadyAdded
                               ? "bg-surface-sunken/30 text-text-muted/40 cursor-not-allowed"
                               : "bg-surface-sunken/80 text-text-secondary hover:bg-surface-overlay hover:text-text-primary cursor-pointer"
@@ -958,7 +958,7 @@ ${
                         <button
                           type="button"
                           onClick={() => void autonomy.removeRule(rule)}
-                          className="h-6 px-1.5 shrink-0 text-[10px] text-text-muted hover:text-status-error opacity-85 group-hover:opacity-100 transition-[color,opacity,transform] duration-150 ease-out-quart active:scale-[0.95]"
+                          className="h-6 px-1.5 shrink-0 text-[10px] text-text-muted hover:text-status-error opacity-85 group-hover:opacity-100 transition-[color,opacity,transform,scale] duration-150 ease-out-quart active:scale-[0.95]"
                         >
                           Remove
                         </button>
@@ -993,7 +993,7 @@ ${
                           setNewDenyRule("");
                         }
                       }}
-                      className="flex items-center gap-1 shrink-0 text-xs h-8 px-3 rounded-lg bg-surface-overlay/80 hover:bg-surface-overlay text-text-secondary hover:text-text-primary transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.97]"
+                      className="flex items-center gap-1 shrink-0 text-xs h-8 px-3 rounded-lg bg-surface-overlay/80 hover:bg-surface-overlay text-text-secondary hover:text-text-primary transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.97]"
                     >
                       <Plus size={12} />
                       <span>Add Rule</span>
@@ -1025,7 +1025,7 @@ ${
                           <button
                             type="button"
                             onClick={() => void autonomy.removeRule(pattern)}
-                            className="text-[10px] text-text-muted hover:text-status-error opacity-85 group-hover:opacity-100 transition-[color,opacity,transform] duration-150 ease-out-quart active:scale-[0.95] shrink-0"
+                            className="text-[10px] text-text-muted hover:text-status-error opacity-85 group-hover:opacity-100 transition-[color,opacity,transform,scale] duration-150 ease-out-quart active:scale-[0.95] shrink-0"
                           >
                             Remove
                           </button>
@@ -1096,7 +1096,7 @@ ${
                         type="button"
                         aria-pressed={themePreference === mode}
                         onClick={() => onThemePreferenceChange(mode)}
-                        className={`p-3.5 rounded-xl text-left transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.98] ${
+                        className={`p-3.5 rounded-xl text-left transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.98] ${
                           themePreference === mode
                             ? "bg-surface-overlay text-text-primary ring-1 ring-accent-action/50 shadow-sm"
                             : "bg-surface-sunken/60 text-text-muted hover:text-text-secondary hover:bg-surface-sunken/90"
@@ -1216,7 +1216,7 @@ ${
                             type="button"
                             onClick={() => void onClearWorkspaceArchivePolicy?.()}
                             disabled={archivePolicySaving || !onClearWorkspaceArchivePolicy}
-                            className="shrink-0 text-xs text-accent-structure hover:text-text-primary px-2 py-1 rounded bg-surface-overlay/80 transition-[color,transform] duration-150 ease-out-quart active:scale-[0.97]"
+                            className="shrink-0 text-xs text-accent-structure hover:text-text-primary px-2 py-1 rounded bg-surface-overlay/80 transition-[color,transform,scale] duration-150 ease-out-quart active:scale-[0.97]"
                           >
                             Use Global
                           </button>
@@ -1361,7 +1361,7 @@ ${
                     <button
                       type="button"
                       onClick={() => setSidecarTab("tester")}
-                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] ${
+                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.95] ${
                         sidecarTab === "tester"
                           ? "bg-surface-elevated text-text-primary font-medium shadow-sm"
                           : "text-text-muted hover:text-text-secondary"
@@ -1372,7 +1372,7 @@ ${
                     <button
                       type="button"
                       onClick={() => setSidecarTab("preamble")}
-                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95] ${
+                      className={`px-2 py-0.5 rounded-md transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.95] ${
                         sidecarTab === "preamble"
                           ? "bg-surface-elevated text-text-primary font-medium shadow-sm"
                           : "text-text-muted hover:text-text-secondary"
@@ -1384,7 +1384,7 @@ ${
                   <button
                     type="button"
                     onClick={() => setIsSidecarOpen(false)}
-                    className="p-1 rounded-md text-text-muted hover:text-text-primary hover:bg-surface-elevated/60 transition-[color,background-color,transform] duration-150 ease-out-quart active:scale-[0.95]"
+                    className="p-1 rounded-md text-text-muted hover:text-text-primary hover:bg-surface-elevated/60 transition-[color,background-color,transform,scale] duration-150 ease-out-quart active:scale-[0.95]"
                     title="Collapse Inspector (] or ⌘J)"
                   >
                     <PanelRightClose size={13} />
@@ -1420,7 +1420,7 @@ ${
                           key={chip.label}
                           type="button"
                           onClick={() => setTestCommand(chip.cmd)}
-                          className="px-1.5 py-0.5 rounded bg-surface-sunken/80 text-[10px] font-mono text-text-muted hover:text-text-primary hover:bg-surface-overlay active:scale-[0.95] transition-[color,background-color,transform] duration-150 ease-out-quart"
+                          className="px-1.5 py-0.5 rounded bg-surface-sunken/80 text-[10px] font-mono text-text-muted hover:text-text-primary hover:bg-surface-overlay active:scale-[0.95] transition-[color,background-color,transform,scale] duration-150 ease-out-quart"
                         >
                           {chip.label}
                         </button>
@@ -1468,7 +1468,7 @@ ${
                           key={chip.label}
                           type="button"
                           onClick={() => setTestPrompt(chip.prompt)}
-                          className="px-1.5 py-0.5 rounded bg-surface-sunken/80 text-[10px] text-text-muted hover:text-text-primary hover:bg-surface-overlay active:scale-[0.95] transition-[color,background-color,transform] duration-150 ease-out-quart"
+                          className="px-1.5 py-0.5 rounded bg-surface-sunken/80 text-[10px] text-text-muted hover:text-text-primary hover:bg-surface-overlay active:scale-[0.95] transition-[color,background-color,transform,scale] duration-150 ease-out-quart"
                         >
                           {chip.label}
                         </button>
@@ -1520,13 +1520,12 @@ ${
                     <button
                       type="button"
                       onClick={handleCopyPreamble}
-                      className="flex items-center justify-end gap-1 text-[10px] font-mono text-accent-structure hover:text-text-primary transition-[color,transform] duration-150 ease-out-quart active:scale-[0.95]"
+                      className="flex items-center justify-end gap-1 text-[10px] font-mono text-accent-structure hover:text-text-primary transition-[color,transform,scale] duration-150 ease-out-quart active:scale-[0.95]"
                     >
-                      {copiedPreamble ? (
-                        <Check size={11} className="text-status-success" />
-                      ) : (
+                      <span className="icon-swap" data-active={copiedPreamble} aria-hidden="true">
                         <Copy size={11} />
-                      )}
+                        <Check size={11} className="text-status-success" />
+                      </span>
                       <span className="min-w-[7ch] text-left">
                         {copiedPreamble ? "Copied!" : "Copy"}
                       </span>

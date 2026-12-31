@@ -14,8 +14,8 @@ const STATUS_LABELS: Record<AgentStatus, string> = {
 
 const DOT_CLASSES: Record<AgentStatus, string> = {
   idle: "bg-text-muted",
-  thinking: "bg-accent-action animate-pulse motion-reduce:animate-none",
-  acting: "bg-accent-structure animate-pulse motion-reduce:animate-none",
+  thinking: "bg-accent-action",
+  acting: "bg-accent-structure",
   error: "bg-status-error",
   connected: "bg-status-success",
 };

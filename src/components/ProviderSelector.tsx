@@ -69,7 +69,7 @@ export function ProviderVisibilitySwitch({
 }) {
   return (
     <button
-      className={`hit-target relative w-9 h-5 border-none rounded-full p-0 transition-[background-color,transform] duration-150 ease-out-quart shrink-0 ${
+      className={`hit-target relative w-9 h-5 border-none rounded-full p-0 transition-[background-color,transform,scale] duration-150 ease-out-quart shrink-0 ${
         visible ? "bg-accent-action" : "bg-surface-overlay"
       } ${disabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer active:scale-95"}`}
       onClick={onToggle}
@@ -415,7 +415,7 @@ export function ProviderSelector({
                     }`}
                     title={provider.testMessage}
                   >
-                    <span aria-hidden="true">
+                    <span key={provider.status} className="feedback-enter" aria-hidden="true">
                       {isTesting ? "…" : isSuccess ? "✓" : isError ? "✕" : null}
                     </span>
                     <span className="sr-only">{provider.testMessage}</span>
