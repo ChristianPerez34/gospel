@@ -26,7 +26,10 @@ preserve existing hooks. The doctor checks presence, not toolchain compatibility
    warnings against the diff; an aggregate diagnostic score alone is advisory.
 3. Let commit and push hooks perform the full local checks. Run a complete gate
    manually to investigate failures, changed gates or environment concerns.
-   Follow [failure handling](../../AGENTS.md#running-tests). CI also builds the
+   A successful push gate may be reused for up to 15 minutes only when the
+   workspace files, relevant tool versions and tool environments are unchanged;
+   the log explicitly says when this local shortcut is used, and CI remains
+   authoritative. Follow [failure handling](../../AGENTS.md#running-tests). CI also builds the
    frontend. Check required CI and the reviewed head SHA before authorized merge.
    For slow runs, compare `Gate:` lines in commit and push logs across several runs and
    compare setup and build steps separately before changing the pipeline.
