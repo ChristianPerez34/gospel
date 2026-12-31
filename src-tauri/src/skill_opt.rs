@@ -231,6 +231,7 @@ impl StudentLlm for StreamCompletionStudentLlm {
         let result = crate::llm::stream_completion(
             &self.provider,
             prompt,
+            None,
             &self.model,
             self.variant.as_deref(),
             &self.api_key,
@@ -452,6 +453,7 @@ impl SkillOptimizer for StreamCompletionSkillOptimizer {
         let result = crate::llm::stream_completion(
             &self.provider,
             prompt,
+            None,
             &self.model,
             self.variant.as_deref(),
             &self.api_key,

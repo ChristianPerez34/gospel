@@ -1345,6 +1345,7 @@ mod workspace_validation_tests {
 }
 
 struct TauriSessionTurnAdapters<'a> {
+    image: Option<String>,
     app: &'a tauri::AppHandle,
     app_config: &'a AppConfigState,
     session_store_state: &'a SessionStoreState,
@@ -1521,6 +1522,11 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
                 .broker()
                 .expect("approval broker is installed during app setup");
             if providers::is_acp_provider(request.provider) {
+                if self.image.is_some() {
+                    return Err(LlmError::ProviderError(
+                        "Image attachments require a non-ACP vision model.".into(),
+                    ));
+                }
                 if request.custom_profile.is_some() {
                     return Err(LlmError::ProviderError(
                         "ACP providers do not support custom agent profiles with Rig-managed toolsets. Select a non-ACP provider for that agent."
@@ -1594,6 +1600,7 @@ impl session_turn::SessionTurnLlm for TauriSessionTurnAdapters<'_> {
             llm::stream_completion(
                 request.provider,
                 request.prompt,
+                self.image.as_deref(),
                 request.model,
                 request.variant,
                 request.api_key,
@@ -1813,6 +1820,7 @@ async fn complete_streaming(
     invoked_skill: Option<session_turn::InvokedSkillRequest>,
     agent_id: Option<String>,
     delegated_agent: Option<session_turn::DelegatedAgentRequest>,
+    image: Option<String>,
     run_id: String,
     on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<String, llm::LlmErrorDto> {
@@ -1821,6 +1829,7 @@ async fn complete_streaming(
 
     let on_event = Arc::new(on_event);
     let adapters = TauriSessionTurnAdapters {
+        image,
         app: &app,
         app_config: app_config.inner(),
         session_store_state: session_store_state.inner(),

@@ -185,6 +185,7 @@ export interface User {
 }
 
 export interface Message {
+  image?: string;
   id: string;
   role: MessageRole;
   content: string;

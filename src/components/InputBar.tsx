@@ -50,7 +50,8 @@ interface InputBarProps {
   onSend: (
     message: string,
     invokedSkill?: { name: string; args?: string },
-    delegatedAgent?: { name: string; task: string }
+    delegatedAgent?: { name: string; task: string },
+    image?: string
   ) => void;
   onCancelStream?: () => void;
   isStreaming?: boolean;
@@ -182,6 +183,40 @@ export function InputBar({
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [unknownSkill, setUnknownSkill] = useState<string | null>(null);
+  const [image, setImage] = useState<string>();
+  const [reading, setReading] = useState(false);
+  const [imageError, setImageError] = useState<string>();
+  const sendText = value.trim() || (image ? "Describe this image." : "");
+
+  function pasteImage(event: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const files = Array.from(event.clipboardData.files ?? []).filter((file) =>
+      file.type.startsWith("image/")
+    );
+    const item = Array.from(event.clipboardData.items ?? []).find(
+      (item) => item.kind === "file" && item.type.startsWith("image/")
+    );
+    if (!files.length && !item) return;
+    event.preventDefault();
+    const file = files[0] ?? item?.getAsFile();
+    if (image || reading || files.length > 1) return setImageError("Attach one image at a time.");
+    if (
+      !file?.size ||
+      !["image/png", "image/jpeg", "image/webp"].includes(file.type) ||
+      file.size > 5 * 1024 * 1024
+    ) {
+      return setImageError("Paste a PNG, JPEG or WebP image up to 5 MiB.");
+    }
+    setReading(true);
+    setImageError(undefined);
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      setReading(false);
+      if (typeof reader.result === "string") setImage(reader.result);
+      else setImageError("Could not read the pasted image.");
+    };
+    reader.readAsDataURL(file);
+  }
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const pickerRef = useRef<HTMLDivElement>(null);
   const variantPickerRef = useRef<HTMLDivElement>(null);
@@ -206,7 +241,7 @@ export function InputBar({
     [skills, slashName]
   );
   const sendDisabled =
-    disabled || !currentModel || currentModel.configured === false || selectionPending;
+    reading || disabled || !currentModel || currentModel.configured === false || selectionPending;
   const variantDisabled = disabled || currentModel?.configured === false;
   const currentModelConfigured = currentModel?.configured !== false;
   const modelStatus = selectionPending
@@ -441,6 +476,16 @@ export function InputBar({
     [activeMention, value]
   );
 
+  const send = useCallback(
+    (...args: Parameters<InputBarProps["onSend"]>) => {
+      if (image) onSend(args[0], args[1], args[2], image);
+      else onSend(...args);
+      setImage(undefined);
+      setImageError(undefined);
+    },
+    [image, onSend]
+  );
+
   const doSend = useCallback(
     (text: string) => {
       const firstLine = text.split("\n")[0] ?? text;
@@ -452,7 +497,7 @@ export function InputBar({
         const knownSkill = skills.find((s) => s.name.toLowerCase() === skillName.toLowerCase());
         if (knownSkill) {
           const promptMessage = [args, rest].filter(Boolean).join("\n");
-          onSend(promptMessage || "", { name: knownSkill.name, args: args || undefined });
+          send(promptMessage || "", { name: knownSkill.name, args: args || undefined });
         } else {
           setUnknownSkill(skillName);
           return;
@@ -460,9 +505,9 @@ export function InputBar({
       } else {
         const delegated = extractDelegatedAgent(text, agents, pickedMentionAgentRef.current);
         if (delegated) {
-          onSend(text, undefined, delegated);
+          send(text, undefined, delegated);
         } else {
-          onSend(text);
+          send(text);
         }
       }
       pickedMentionAgentRef.current = null;
@@ -475,7 +520,7 @@ export function InputBar({
         textareaRef.current.style.height = "auto";
       }
     },
-    [agents, skills, onSend]
+    [agents, skills, send]
   );
 
   const handleKeyDown = useCallback(
@@ -532,7 +577,7 @@ export function InputBar({
       if (e.key === "Escape" && unknownSkill) {
         e.preventDefault();
         if (sendDisabled) return;
-        onSend(value);
+        send(value);
         setValue("");
         setUnknownSkill(null);
         if (textareaRef.current) {
@@ -543,20 +588,21 @@ export function InputBar({
 
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        if (value.trim() && !sendDisabled) {
-          doSend(value.trim());
+        if (sendText && !sendDisabled) {
+          doSend(sendText);
         }
       }
     },
     [
       value,
       sendDisabled,
+      sendText,
       doSend,
       showSlashMenu,
       skills,
       handleSlashSelect,
       unknownSkill,
-      onSend,
+      send,
       showMentionMenu,
       filteredAgents,
       activeMentionIndexClamped,
@@ -1005,9 +1051,32 @@ export function InputBar({
               </span>
             )}
           </div>
+          {reading && <span role="status">Reading image…</span>}
+          {image && (
+            <div className="flex items-center gap-2 pt-2">
+              <img
+                src={image}
+                alt="Pasted attachment"
+                className="size-16 rounded-md object-contain"
+              />
+              <button
+                type="button"
+                className="p-2 text-text-secondary hover:text-text-primary"
+                onClick={() => {
+                  setImage(undefined);
+                  setImageError(undefined);
+                  textareaRef.current?.focus();
+                }}
+              >
+                Remove image
+              </button>
+            </div>
+          )}
+          {imageError && <div role="alert">{imageError}</div>}
           <div className="flex items-end gap-2 pt-2">
             <textarea
               ref={textareaRef}
+              onPaste={pasteImage}
               className="composer-input min-h-12 max-h-[200px] flex-1 resize-none overflow-y-auto overscroll-contain rounded-md bg-transparent px-2 py-2 font-body text-body leading-relaxed text-text-primary placeholder:text-text-muted disabled:opacity-50"
               enterKeyHint="send"
               placeholder={
@@ -1032,10 +1101,10 @@ export function InputBar({
               className={`size-10 rounded-md text-text-inverse hover:opacity-90 disabled:opacity-30 ${
                 stopStream ? "bg-status-error" : "bg-accent-action"
               }`}
-              disabled={!stopStream && (sendDisabled || !value.trim())}
+              disabled={!stopStream && (sendDisabled || !sendText)}
               onClick={() => {
                 if (stopStream) stopStream();
-                else if (value.trim() && !sendDisabled) doSend(value.trim());
+                else if (sendText && !sendDisabled) doSend(sendText);
               }}
               aria-label={stopStream ? "Stop streaming" : "Send message"}
             >

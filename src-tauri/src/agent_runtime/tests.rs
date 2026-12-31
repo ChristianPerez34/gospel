@@ -736,3 +736,32 @@ async fn subagent_steps_stream_while_the_tool_is_still_running() {
     gate.notify_one();
     assert_eq!(task.await.unwrap().unwrap().full_response, "Done");
 }
+
+#[test]
+fn attachment_is_a_separate_image_part() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use rig::completion::message::UserContent;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let data = STANDARD.encode(png.into_inner());
+    assert!(user_message("look", Some(&format!("data:image/jpeg;base64,{data}"))).is_err());
+    let Message::User { content } =
+        user_message("look", Some(&format!("data:image/png;base64,{data}"))).unwrap()
+    else {
+        panic!()
+    };
+    let mut parts = content.iter();
+    assert!(matches!(parts.next(), Some(UserContent::Text(t)) if t.text == "look"));
+    assert!(matches!(parts.next(), Some(UserContent::Image(_))));
+    assert!(user_message("look", Some("data:image/svg+xml;base64,YWJj")).is_err());
+    assert!(user_message("look", Some("https://example.com/img.png")).is_err());
+}
+
+#[test]
+fn rejects_malformed_attachments() {
+    for data in ["AA=A", "YWJj", "iVBORw0KGgo="] {
+        assert!(user_message("look", Some(&format!("data:image/png;base64,{data}"))).is_err());
+    }
+}

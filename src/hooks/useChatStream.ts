@@ -252,6 +252,7 @@ function markApprovalResolved(
 interface StartStreamOptions {
   provider: string;
   prompt: string;
+  image?: string;
   model: string;
   variant?: string | null;
   sessionId: string | null;
@@ -1156,6 +1157,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         await invoke<string>("complete_streaming", {
           provider: opts.provider,
           prompt: opts.prompt,
+          ...(opts.image ? { image: opts.image } : {}),
           model: opts.model,
           variant: opts.variant ?? null,
           sessionId: opts.sessionId ?? null,
