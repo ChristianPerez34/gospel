@@ -65,6 +65,12 @@ class CheckCacheTest(unittest.TestCase):
             self.assertEqual(third.returncode, 0, third.stderr + third.stdout)
             self.assertIn("bun run clippy", log.read_text())
 
+            (root / "source.txt").unlink()
+            log.write_text("")
+            fourth = gate()
+            self.assertEqual(fourth.returncode, 0, fourth.stderr + fourth.stdout)
+            self.assertIn("bun run clippy", log.read_text())
+
     def test_marker_freshness_expires(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "marker"

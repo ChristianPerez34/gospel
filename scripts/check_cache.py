@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
@@ -22,6 +23,9 @@ DEPENDENCY_MARKERS = [
     "node_modules/.modules.yaml",
     "node_modules/.package-lock.json",
     "node_modules/.pnpm-workspace-state-v1.json",
+    "node_modules/.bin/biome",
+    "node_modules/.bin/tsc",
+    "node_modules/.bin/vitest",
 ]
 
 
@@ -57,18 +61,30 @@ def workspace_digest(root):
     ).stdout
     for marker in DEPENDENCY_MARKERS:
         marker_path = root / marker
+        digest.update(marker.encode() + b"\0")
         if marker_path.is_file():
-            digest.update(marker.encode() + b"\0" + marker_path.read_bytes() + b"\0")
+            digest.update(b"present\0" + marker_path.read_bytes() + b"\0")
+        else:
+            digest.update(b"missing\0")
     for raw_path in sorted(path for path in listing.split(b"\0") if path):
         digest.update(raw_path + b"\0")
         path = root / os.fsdecode(raw_path)
         try:
-            if path.is_symlink():
+            metadata = path.lstat()
+        except OSError:
+            digest.update(b"missing\0")
+            continue
+        digest.update(str(stat.S_IMODE(metadata.st_mode)).encode() + b"\0")
+        try:
+            if stat.S_ISLNK(metadata.st_mode):
                 digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
-            elif path.is_file():
+            elif stat.S_ISREG(metadata.st_mode):
+                digest.update(b"file\0")
                 with path.open("rb") as source:
                     while chunk := source.read(1024 * 1024):
                         digest.update(chunk)
+            else:
+                digest.update(b"other\0")
         except OSError as error:
             digest.update(b"unreadable\0" + str(error).encode() + b"\0")
     return digest.hexdigest()
