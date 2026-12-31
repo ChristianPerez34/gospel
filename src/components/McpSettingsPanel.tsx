@@ -693,7 +693,7 @@ function ToolChips({ inventory }: { inventory: McpServer["inventory"] }) {
         <button
           type="button"
           onClick={() => setExpanded(true)}
-          className="rounded-sm bg-surface-base px-1.5 py-0.5 font-mono text-caption text-text-secondary transition-[color,background-color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-[0.97] cursor-pointer"
+          className="rounded-sm bg-surface-base px-1.5 py-0.5 font-mono text-caption text-text-secondary transition-[color,background-color,transform,scale] duration-150 ease-out-quart hover:text-text-primary active:scale-[0.97] cursor-pointer"
         >
           +{formatCount(hiddenCount)} more
         </button>
@@ -702,7 +702,7 @@ function ToolChips({ inventory }: { inventory: McpServer["inventory"] }) {
         <button
           type="button"
           onClick={() => setExpanded(false)}
-          className="rounded-sm bg-surface-base px-1.5 py-0.5 font-mono text-caption text-text-muted transition-[color,background-color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-[0.97] cursor-pointer"
+          className="rounded-sm bg-surface-base px-1.5 py-0.5 font-mono text-caption text-text-muted transition-[color,background-color,transform,scale] duration-150 ease-out-quart hover:text-text-primary active:scale-[0.97] cursor-pointer"
         >
           Show less
         </button>

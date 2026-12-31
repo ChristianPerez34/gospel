@@ -640,6 +640,38 @@ describe("ChatView block timeline rendering", () => {
     expect(screen.getByTestId("agent-turn-turn-stable")).toBe(liveContainer);
   });
 
+  it("reveals the first response once across streamed updates", () => {
+    const messages = [userMessage];
+    const { container, rerender } = renderChat({ messages, isThinking: true, currentTurn: null });
+    const renderToken = (text: string) => (
+      <ChatView
+        messages={messages}
+        workspacePath="/workspace"
+        isThinking={false}
+        currentTurn={{
+          id: "response",
+          createdAt: new Date(0),
+          blocks:
+            text === ""
+              ? []
+              : text === "thinking"
+                ? [{ kind: "reasoning", id: "thought", text, phase: "delta" }]
+                : [{ kind: "text", id: "first", text }],
+        }}
+      />
+    );
+    rerender(renderToken("thinking"));
+    expect(container.querySelector(".response-enter")).toBeNull();
+    rerender(renderToken("One"));
+    const response = container.querySelector(".response-enter");
+    expect(response).not.toBeNull();
+    rerender(renderToken("One two"));
+    expect(container.querySelector(".response-enter")).toBe(response);
+    rerender(renderToken(""));
+    rerender(renderToken("Restored"));
+    expect(container.querySelector(".response-enter")).toBeNull();
+  });
+
   it("renders a thinking placeholder during the latency gap before the first stream event", () => {
     const { container } = renderChat({
       messages: [userMessage],

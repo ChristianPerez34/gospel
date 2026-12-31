@@ -199,6 +199,12 @@ export function InputBar({
     ? selectedModel.split("::").slice(1).join(" · ")
     : "";
   const noModels = models.length === 0;
+  const stopStream = isStreaming ? onCancelStream : undefined;
+  const slashName = value.trimStart().split("\n", 1)[0].match(SLASH_REGEX)?.[1]?.toLowerCase();
+  const activeSkill = useMemo(
+    () => slashName && skills.find((skill) => skill.name.toLowerCase() === slashName),
+    [skills, slashName]
+  );
   const sendDisabled =
     disabled || !currentModel || currentModel.configured === false || selectionPending;
   const variantDisabled = disabled || currentModel?.configured === false;
@@ -768,7 +774,7 @@ export function InputBar({
                                   </button>
                                   <button
                                     type="button"
-                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
+                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform,scale] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
                                     aria-label={
                                       isFavorite
                                         ? `Remove ${m.name} from favorites`
@@ -790,7 +796,7 @@ export function InputBar({
                                   </button>
                                   <button
                                     type="button"
-                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
+                                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform,scale] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
                                     aria-label={`Hide ${m.name} from picker`}
                                     title="Hide from picker"
                                     onClick={(event) => {
@@ -848,7 +854,7 @@ export function InputBar({
                                     </div>
                                     <button
                                       type="button"
-                                      className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
+                                      className="flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,transform,scale] duration-150 ease-out-quart hover:text-text-primary active:scale-95"
                                       aria-label={`Show ${m.name} in picker`}
                                       title="Show in picker"
                                       onClick={() => modelPreferences.onToggleHidden(m.id)}
@@ -967,6 +973,13 @@ export function InputBar({
                 </div>
               )}
             </div>
+            <span
+              className="composer-skill-chip rounded-md bg-surface-overlay px-2 py-1 text-caption text-text-secondary"
+              data-active={Boolean(activeSkill)}
+              aria-hidden={!activeSkill}
+            >
+              Skill selected
+            </span>
             {!noModels && (
               <span
                 role="status"
@@ -1013,34 +1026,24 @@ export function InputBar({
               rows={1}
               aria-label="Message input"
             />
-            {isStreaming && onCancelStream ? (
-              <Button
-                variant="default"
-                size="icon"
-                className="size-10 rounded-md bg-status-error text-text-inverse hover:opacity-90"
-                onClick={() => {
-                  onCancelStream();
-                }}
-                aria-label="Stop streaming"
-              >
-                <Square className="size-4" aria-hidden="true" />
-              </Button>
-            ) : (
-              <Button
-                variant="default"
-                size="icon"
-                className="size-10 rounded-md bg-accent-action text-text-inverse hover:opacity-90 disabled:opacity-30"
-                disabled={sendDisabled || !value.trim()}
-                onClick={() => {
-                  if (value.trim() && !sendDisabled) {
-                    doSend(value.trim());
-                  }
-                }}
-                aria-label="Send message"
-              >
-                <Send className="size-4" aria-hidden="true" />
-              </Button>
-            )}
+            <Button
+              variant="default"
+              size="icon"
+              className={`size-10 rounded-md text-text-inverse hover:opacity-90 disabled:opacity-30 ${
+                stopStream ? "bg-status-error" : "bg-accent-action"
+              }`}
+              disabled={!stopStream && (sendDisabled || !value.trim())}
+              onClick={() => {
+                if (stopStream) stopStream();
+                else if (value.trim() && !sendDisabled) doSend(value.trim());
+              }}
+              aria-label={stopStream ? "Stop streaming" : "Send message"}
+            >
+              <span className="icon-swap" data-active={Boolean(stopStream)} aria-hidden="true">
+                <Send className="size-4" />
+                <Square className="size-4" />
+              </span>
+            </Button>
           </div>
         </div>
       </div>

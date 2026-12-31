@@ -557,6 +557,10 @@ describe("InputBar", () => {
     fireEvent.keyDown(textarea, { key: "Tab" });
 
     expect(textarea.value).toBe("/review-animations");
+    const chip = screen.getByText("Skill selected");
+    expect(chip.getAttribute("data-active")).toBe("true");
+    fireEvent.change(textarea, { target: { value: "regular prompt" } });
+    expect(chip.getAttribute("data-active")).toBe("false");
   });
 
   it("closes slash command menu when typing arguments with space", () => {

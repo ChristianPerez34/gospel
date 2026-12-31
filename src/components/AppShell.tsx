@@ -285,7 +285,7 @@ function AppShellContent() {
     loadFailed: workspaceLoadFailed,
     refresh: refreshWorkspaces,
   } = useWorkspaces();
-  const { toasts, dismissToast, showError, showSuccess } = useToasts();
+  const { toasts, dismissToast, showError, showSuccess, showInfo } = useToasts();
   useEffect(() => {
     if (workspaceLoadFailed && !workspacesLoading) {
       showError("Could not confirm the active workspace.", {
@@ -358,11 +358,16 @@ function AppShellContent() {
   const handleResolveApproval = useCallback(
     async (id: string, decision: ApprovalDecision) => {
       await session.resolveApproval(id, decision);
+      if (decision === "approve" || decision === "always_allow") {
+        showSuccess("Request allowed");
+      } else {
+        showInfo("Request denied");
+      }
       if (decision === "always_allow" || decision === "always_deny") {
         void refreshAutonomyPolicy();
       }
     },
-    [refreshAutonomyPolicy, session]
+    [refreshAutonomyPolicy, session, showInfo, showSuccess]
   );
 
   const handleAgentChange = useCallback(
