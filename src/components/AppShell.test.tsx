@@ -1,5 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render as mount,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspacesProvider } from "../hooks/useWorkspaces";
@@ -75,6 +83,13 @@ function handleCommonInvoke(
   return undefined;
 }
 
+// Existing rail flows explicitly opt into the task list.
+function render(ui: React.ReactElement) {
+  const view = mount(ui);
+  fireEvent.click(screen.getByRole("button", { name: /^Toggle tasks/ }));
+  return view;
+}
+
 async function openTaskSetup() {
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Switch workspace" }).textContent).toContain(
@@ -119,6 +134,44 @@ describe("AppShell task flow", () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it("opens the next failure without the rail and keeps it in Command Center after viewing", async () => {
+    const common = {
+      provider: "openai",
+      model: "gpt-4o",
+      workspace_id: sampleWorkspace.id,
+      updated_at: "2026-11-01 15:18:26",
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_sessions")
+        return [
+          { ...common, id: "first", title: "First task", status: "active" },
+          { ...common, id: "failed", title: "Retry migration", status: "error" },
+        ];
+      if (cmd === "get_session")
+        return {
+          id: (args as { sessionId: string }).sessionId,
+          display_transcript: "[]",
+          transcript_start: 0,
+          transcript_total: 0,
+        };
+      return handleCommonInvoke(cmd, args);
+    });
+    mount(
+      <WorkspacesProvider>
+        <AppShell />
+      </WorkspacesProvider>
+    );
+    expect(screen.queryByTestId("task-rail")).toBeNull();
+    fireEvent.click(await screen.findByText("First task"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Next decision.*Failed.*Retry migration/ })
+    );
+    await waitFor(() => expect(screen.queryByText(/Next decision/)).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "← Command Center" }));
+    expect(await screen.findByText(/1 needs you/)).toBeDefined();
+    expect(screen.getByText("Retry migration")).toBeDefined();
   });
 
   it("keeps newly synced models when another provider is hidden during sync", async () => {

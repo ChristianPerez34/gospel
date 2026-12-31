@@ -84,7 +84,7 @@ describe("deriveSessionActivity", () => {
     expect(activity.a).toEqual({ state: "running", needsYou: false, runStartedAt: 1_000 });
   });
 
-  it("keeps a failure that arrived in the background in needs you until it is opened", () => {
+  it("keeps a viewed failure in needs you until it resolves", () => {
     const sessions = [makeSession("a")];
     const failed = { ...baseInput, statusBySession: { a: "error" as const } };
 
@@ -93,7 +93,7 @@ describe("deriveSessionActivity", () => {
     );
     expect(deriveSessionActivity(sessions, failed).a).toMatchObject({
       state: "failed",
-      needsYou: false,
+      needsYou: true,
     });
   });
 
@@ -123,6 +123,21 @@ describe("buildRailLayout", () => {
     run: { state: "running", needsYou: false },
     approval: { state: "needs-approval", needsYou: true },
   };
+
+  it("puts persisted failures ahead of replies until live status supersedes them", () => {
+    const failed = { ...makeSession("error"), status: "error" as const };
+    const list = [...sessions, failed];
+    const derived = deriveSessionActivity(list, baseInput);
+    expect(ids(buildRailLayout(list, { ...derived, ...activity }).needsYou)).toEqual([
+      "approval",
+      "error",
+      "reply",
+    ]);
+    expect(
+      deriveSessionActivity(list, { ...baseInput, statusBySession: { error: "connected" } }).error
+        .needsYou
+    ).toBe(false);
+  });
 
   it("puts approvals, then replies, then running sessions above recent sessions", () => {
     const layout = buildRailLayout(sessions, activity);
@@ -233,7 +248,17 @@ describe("session navigation", () => {
     expect(stepSession([], "a", 1)).toBeNull();
   });
 
-  it("finds the next session that needs you after the current one", () => {
+  it("returns to an approval from a failure instead of advancing to an unread reply", () => {
+    const activity: SessionActivityMap = {
+      a: { state: "needs-approval", needsYou: true },
+      b: { state: "failed", needsYou: true },
+      c: { state: "new-reply", needsYou: true },
+    };
+    expect(nextSessionNeedingYou(order, activity, "b")?.id).toBe("a");
+    expect(nextSessionNeedingYou(order, activity, "a")?.id).toBe("b");
+  });
+
+  it("skips the current session and ignores tasks that need no action", () => {
     const activity: SessionActivityMap = {
       a: { state: "new-reply", needsYou: true },
       c: { state: "needs-approval", needsYou: true },
@@ -241,7 +266,7 @@ describe("session navigation", () => {
 
     expect(nextSessionNeedingYou(order, activity, "a")?.id).toBe("c");
     expect(nextSessionNeedingYou(order, activity, "c")?.id).toBe("a");
-    expect(nextSessionNeedingYou(order, activity, null)?.id).toBe("a");
+    expect(nextSessionNeedingYou(order, activity, null)?.id).toBe("c");
     expect(nextSessionNeedingYou(order, { a: { state: "new-reply", needsYou: true } }, "a")).toBe(
       null
     );

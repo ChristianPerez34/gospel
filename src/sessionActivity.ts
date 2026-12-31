@@ -6,8 +6,7 @@ export type SessionActivityState = "needs-approval" | "failed" | "new-reply" | "
 
 export interface SessionActivity {
   state: SessionActivityState;
-  /** Waiting on the user: a pending approval, or a reply or failure that
-   * arrived while another session was open. */
+  /** Waiting on the user: a pending approval, unresolved failure or unread reply. */
   needsYou: boolean;
   /** Epoch ms when the current run started; only set while running. */
   runStartedAt?: number;
@@ -94,16 +93,22 @@ export function deriveSessionActivity(
   const streaming = new Set(input.streamingSessionIds);
   const unreadIds = new Set(input.unreadSessionIds);
   const activity: SessionActivityMap = {};
-  for (const { id } of sessions) {
+  for (const { id, status } of sessions) {
     // The focused session's live turn is `currentTurn`; its liveTurnsBySession
     // entry can be a stale stash from before it was focused.
     const turn = id === input.activeSessionId ? input.currentTurn : input.liveTurnsBySession[id];
     const needsApproval = hasPendingApproval(turn);
     const running = streaming.has(id);
     const unread = unreadIds.has(id);
+    const state = stateFor(
+      needsApproval,
+      running,
+      (input.statusBySession[id] ?? status) === "error",
+      unread
+    );
     activity[id] = {
-      state: stateFor(needsApproval, running, input.statusBySession[id] === "error", unread),
-      needsYou: needsApproval || (unread && !running),
+      state,
+      needsYou: state === "needs-approval" || state === "failed" || state === "new-reply",
       runStartedAt: running ? input.runStartedAtBySession?.[id] : undefined,
     };
   }
@@ -122,12 +127,13 @@ function sessionTime(session: Session): number {
 }
 
 /**
- * Sessions waiting on the user come first (approvals ahead of replies), then
+ * Sessions waiting on the user come first (approvals, failures, then replies), then
  * running sessions, then recent sessions, each ordered most recent first and
  * preserving input order on equal timestamps.
  */
 export function buildRailLayout(sessions: Session[], activity: SessionActivityMap): RailLayout {
   const approvals: Session[] = [];
+  const failures: Session[] = [];
   const otherNeedsYou: Session[] = [];
   const running: Session[] = [];
   const recent: Session[] = [];
@@ -135,7 +141,9 @@ export function buildRailLayout(sessions: Session[], activity: SessionActivityMa
   for (const session of [...sessions].sort((a, b) => sessionTime(b) - sessionTime(a) || 0)) {
     const { state, needsYou } = activityFor(activity, session.id);
     if (needsYou) {
-      (state === "needs-approval" ? approvals : otherNeedsYou).push(session);
+      if (state === "needs-approval") approvals.push(session);
+      else if (state === "failed") failures.push(session);
+      else otherNeedsYou.push(session);
       continue;
     }
     if (state === "running") {
@@ -145,7 +153,7 @@ export function buildRailLayout(sessions: Session[], activity: SessionActivityMa
     recent.push(session);
   }
 
-  return { needsYou: [...approvals, ...otherNeedsYou], running, recent };
+  return { needsYou: [...approvals, ...failures, ...otherNeedsYou], running, recent };
 }
 
 /** Top-to-bottom order of the rail, used for keyboard navigation. */
@@ -184,20 +192,14 @@ export function stepSession(
   return order[(index + step + order.length) % order.length];
 }
 
-/** The next session after the current one that needs you, wrapping around. */
+/** Start at the highest priority, even when the current task is lower in the queue. */
 export function nextSessionNeedingYou(
   order: Session[],
   activity: SessionActivityMap,
   currentId: string | null | undefined
 ): Session | null {
-  const start = order.findIndex((session) => session.id === currentId);
-  for (let offset = 1; offset <= order.length; offset += 1) {
-    const candidate = order[(start + offset + order.length) % order.length];
-    if (candidate.id !== currentId && activityFor(activity, candidate.id).needsYou) {
-      return candidate;
-    }
-  }
-  return null;
+  const pending = order.filter((item) => item.id !== currentId && activity[item.id]?.needsYou);
+  return buildRailLayout(pending, activity).needsYou[0] ?? null;
 }
 
 const MINUTE = 60 * 1000;
