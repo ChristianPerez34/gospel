@@ -38,7 +38,7 @@ case "${1:-}" in
     check spock spec/
     check bun run version:check
     if [ -n "$cache_file" ]; then
-      python3 scripts/check_cache.py write "$cache_file" "$cache_key"
+      python3 scripts/check_cache.py write "$cache_file" "$cache_key" || true
     fi
     ;;
   *) echo "Expected commit or push" >&2; exit 2 ;;
